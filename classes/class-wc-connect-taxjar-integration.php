@@ -1363,7 +1363,20 @@ class WC_Connect_TaxJar_Integration {
 
 		$this->reset_rate_row_memory();
 
-		$address    = $this->fill_missing_backend_street( $this->get_backend_address(), $order );
+		// WooCommerce taxes an order at the store address, or at a Block checkout pickup
+		// location, when it uses local pickup or taxes are based on the store, whatever
+		// address the form posted, and taxes its fees there. Its products are asked about
+		// there too, as the REST path does. That is decided on the order as core taxes it:
+		// with the shipping methods the form posted, and without the lines being deleted.
+		// Recalculate and a deletion post an address, even an empty one, and tax the order
+		// after this hook. Save posts none: nothing is asked then.
+		$address     = $this->get_backend_address();
+		$taxed_order = isset( $_POST['country'] ) ? $this->get_backend_order_to_tax( $order ) : null; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Core verified the nonce and capability before woocommerce_before_save_order_items.
+		if ( $taxed_order && 'base' === $this->get_order_tax_location_type( $taxed_order ) ) {
+			$address = $this->get_backend_store_tax_address( $taxed_order );
+		} else {
+			$address = $this->fill_missing_backend_street( $address, $order );
+		}
 		$line_items = $this->get_backend_line_items( $order );
 		if ( method_exists( $order, 'get_shipping_total' ) ) {
 			$shipping = $order->get_shipping_total(); // Woo 3.0+
@@ -1754,6 +1767,83 @@ class WC_Connect_TaxJar_Integration {
 		$address['to_street'] = $saved->street();
 
 		return $address;
+	}
+
+	/**
+	 * The order as WooCommerce taxes it after the order screen saves its items.
+	 *
+	 * Recalculate and a deletion post the items form, and WooCommerce saves it before it
+	 * taxes the order, so a shipping method changed in the form decides where the order
+	 * is taxed: WC_Abstract_Order::get_tax_location() and woocommerce_order_get_tax_location
+	 * read the saved methods. A deletion then deletes its lines before it taxes the
+	 * order. This runs before that save, so it returns a copy of the order with the
+	 * posted methods set on copies of their lines and the lines being deleted left out.
+	 * The order and its lines are not changed. With nothing to change, the order itself
+	 * is returned.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return WC_Order
+	 */
+	private function get_backend_order_to_tax( $order ) {
+		$posted = array();
+		// Core verified the nonce and capability before woocommerce_before_save_order_items.
+		if ( isset( $_POST['items'] ) && is_string( $_POST['items'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			$items = array();
+			parse_str( wp_unslash( $_POST['items'] ), $items ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Parsed like core's wc_save_order_items() input; each value is cleaned below.
+			if ( isset( $items['shipping_method'] ) && is_array( $items['shipping_method'] ) ) {
+				$posted = $items['shipping_method'];
+			}
+		}
+
+		$copy = null;
+		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
+			$method_id = isset( $posted[ $item_id ] ) && is_string( $posted[ $item_id ] ) ? wc_clean( $posted[ $item_id ] ) : $item->get_method_id();
+			if ( $method_id === $item->get_method_id() ) {
+				continue;
+			}
+			$copy = $copy ?? clone $order;
+			$line = clone $item;
+			$line->set_method_id( $method_id );
+			$copy->add_item( $line );
+		}
+
+		foreach ( $this->get_backend_deleted_item_ids() as $item_id ) {
+			$copy = $copy ?? clone $order;
+			$copy->remove_item( $item_id );
+		}
+
+		return $copy ?? $order;
+	}
+
+	/**
+	 * Ids of the order lines being deleted from the order screen in this request.
+	 *
+	 * WC_AJAX::remove_order_item() saves the posted form, deletes these lines, then
+	 * taxes the order.
+	 *
+	 * @return int[]
+	 */
+	private function get_backend_deleted_item_ids() {
+		// Core verified the nonce and capability before woocommerce_before_save_order_items.
+		if ( ! doing_action( 'wp_ajax_woocommerce_remove_order_item' ) || ! isset( $_POST['order_item_ids'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			return array();
+		}
+
+		return array_map( 'absint', array_filter( (array) wp_unslash( $_POST['order_item_ids'] ), 'is_scalar' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each id is cast with absint().
+	}
+
+	/**
+	 * The address WooCommerce taxes an order at on the order screen when it is taxed at the store.
+	 *
+	 * WC_Abstract_Order::get_tax_location() takes the store address, then applies
+	 * woocommerce_order_get_tax_location. A Block checkout pickup order is moved there
+	 * to its pickup location (the _pickup_location_address on its shipping line).
+	 *
+	 * @param WC_Order $order The order as core taxes it; see get_backend_order_to_tax().
+	 * @return array Address in the `to_*` shape of get_backend_address().
+	 */
+	private function get_backend_store_tax_address( $order ) {
+		return $this->filter_order_tax_address( Address::from_store_settings( $this->get_store_settings() ), $order )->to_legacy_options();
 	}
 
 	/**
