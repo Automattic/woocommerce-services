@@ -912,6 +912,125 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Update an order through the REST API.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $body  Request body.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_update( WC_Order $order, array $body ) {
+		$request = new WP_REST_Request( 'PUT', '/wc/v3/orders/' . $order->get_id() );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( wp_json_encode( $body ) );
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertSame( 200, $response->get_status(), 'REST request failed: ' . wp_json_encode( $response->get_data() ) );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * A REST edit that recalculates the order and changes nothing its tax is based on.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_rename_customer( WC_Order $order ) {
+		return $this->rest_update( $order, array( 'billing' => array( 'first_name' => 'Ann' ) ) );
+	}
+
+	/**
+	 * @testdox An unpaid order placed while the tax service did not answer is looked up again on its next recalculation, and not after it is answered.
+	 *
+	 * @dataProvider provide_saved_rate_or_not
+	 *
+	 * @param bool $saved_rate Whether a saved rate taxed it at checkout.
+	 */
+	public function test_unpaid_checkout_order_during_an_outage_is_looked_up_again( $saved_rate ) {
+		if ( $saved_rate ) {
+			$this->save_colorado_rate();
+		}
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$this->assertEqualsWithDelta( $saved_rate ? 6.0 : 0.0, (float) $order->get_total_tax(), 0.001, 'Checkout tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Once answered, it is not asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * Whether a saved rate applies.
+	 *
+	 * @return array
+	 */
+	public function provide_saved_rate_or_not() {
+		return array(
+			'no saved rate' => array( false ),
+			'saved rate'    => array( true ),
+		);
+	}
+
+	/**
+	 * @testdox A paid order placed while the tax service did not answer keeps the tax it was charged: an edit does not ask again.
+	 */
+	public function test_paid_checkout_order_during_an_outage_is_not_looked_up_again() {
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$order->payment_complete();
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_update(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => current( $order->get_items() )->get_id(),
+						'quantity' => 2,
+						'subtotal' => '200.00',
+						'total'    => '200.00',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( $lookups, $this->lookups, 'The tax service is not asked' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax charged' );
+	}
+
+	/**
+	 * @testdox An unpaid order Recalculate taxed from a saved rate because the tax service did not answer is looked up again on its next recalculation.
+	 */
+	public function test_unpaid_order_recalculated_during_an_outage_is_looked_up_again() {
+		$this->save_colorado_rate();
+		$order        = $this->admin_order();
+		$this->taxjar = 503;
+		$order        = $this->press_recalculate( $order );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the saved rate' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001 );
+	}
+	/**
 	 * @testdox An order taxed since its note is noted again when a later outage leaves it with no tax.
 	 */
 	public function test_order_taxed_since_its_note_is_noted_again_in_a_later_outage() {

@@ -4233,6 +4233,245 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * An order TaxJar taxed none of, with a merchant's Colorado row, to which a $100
+	 * taxable item was added while the tax service did not answer: it stays at no tax.
+	 * The tax service answers again afterwards.
+	 *
+	 * @return array{order: WC_Order, a: int, b: int, added: int}
+	 */
+	private function add_an_item_while_the_tax_service_does_not_answer() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+		// A merchant's Colorado row, so WooCommerce's own calculation would add tax.
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 3,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$this->forget_created_in_request();
+		// The next edit is a later request: it does not remember this request's failure.
+		$property = new ReflectionProperty( $this->integration, 'failed_lookups_in_request' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
+		$fixture['order'] = $order;
+		$fixture['added'] = max( array_keys( $order->get_items() ) );
+
+		return $fixture;
+	}
+
+	/**
+	 * Set the quantity of an order's line over REST, with its amount.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $item_id  The line.
+	 * @param int      $quantity Its new quantity.
+	 * @param float    $price    Its unit price.
+	 * @return WC_Order
+	 */
+	private function rest_set_quantity( WC_Order $order, $item_id, $quantity, $price ) {
+		$amount = wc_format_decimal( $quantity * $price, 2 );
+
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'quantity' => $quantity,
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * @testdox On an unpaid order, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the $0 tax.
+	 */
+	public function test_edit_after_a_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_asks_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the 2 x $100 item; the Zero rate items stay untaxed.
+		$this->assert_order_tax( $order, 16.00, 0.0, 246.00 );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered' );
+
+		$this->requests = array();
+		$order          = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
+
+		$this->assertCount( 0, $this->requests, 'Once answered, an edit uses the order\'s rates again' );
+		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
+	}
+
+	/**
+	 * @testdox While the tax service still does not answer, each edit that changes an unpaid order's tax asks once, and the order stays at no tax until it answers.
+	 */
+	public function test_edit_while_the_tax_service_still_does_not_answer_asks_once_per_edit() {
+		$fixture           = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assertStringStartsWith( 'Tax could not be calculated', $this->tax_notes( $order )[0] );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$order             = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the 3 x $100 item.
+		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
+	}
+
+	/**
+	 * @testdox After a lookup the tax service did not answer, any recalculation of the unpaid order asks again, also one that changes nothing the tax is based on.
+	 */
+	public function test_any_recalculation_after_a_failed_lookup_asks_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$body    = array(
+			'billing'    => array( 'first_name' => 'Ann' ),
+			'line_items' => array(
+				array(
+					'id'       => $fixture['added'],
+					'quantity' => 1,
+				),
+			),
+		);
+
+		$order = $this->rest_update( $fixture['order']->get_id(), $body );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the $100 item.
+		$this->assert_order_tax( $order, 8.00, 0.0, 138.00 );
+
+		$this->requests = array();
+		$order          = $this->rest_update( $order->get_id(), $body );
+
+		$this->assertCount( 0, $this->requests, 'Once answered, the same edit asks nothing' );
+		$this->assert_order_tax( $order, 8.00, 0.0, 138.00 );
+	}
+
+	/**
+	 * @testdox Recalculate asks TaxJar after a lookup the tax service did not answer, and the order gets the tax.
+	 */
+	public function test_recalculate_after_a_failed_lookup_asks_taxjar() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Recalculate posts Denver: 6% on the $100 item.
+		$this->assert_order_tax( $order, 6.00, 0.0, 136.00 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered' );
+	}
+
+	/**
+	 * @testdox A paid order keeps the no tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
+	 */
+	public function test_paid_order_after_a_failed_lookup_is_not_looked_up_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$fixture['order']->set_status( 'processing' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 0, $this->requests, 'An edit does not ask TaxJar' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assertCount( 1, $this->locked_order_notes( $order ), 'The locked order note' );
+
+		$order = $this->admin_recalculate( $order );
+
+		$this->assertCount( 0, $this->requests, 'Recalculate does not ask TaxJar' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+	}
+
+	/**
+	 * @testdox A lookup marked on one order does not count on a copy of its meta, as a renewal order gets.
+	 */
+	public function test_copied_unanswered_lookup_mark_does_not_count() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$mark    = $fixture['order']->get_meta( '_wc_connect_taxjar_lookup_unanswered' );
+		$this->assertNotSame( '', $mark, 'The failed lookup is marked' );
+
+		$copy = $this->rest_create_exempt_without_shipping();
+		$copy['order']->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', $mark );
+		$copy['order']->save();
+
+		$order = $this->rest_set_quantity( $copy['order'], $copy['b'], 2, 20 );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 50.00 );
+	}
+
+	/**
+	 * @testdox After TaxJar did not answer for a line alone in its tax class and set back, the next edit that changes the tax asks again and taxes the line.
+	 */
+	public function test_edit_after_a_failed_lookup_for_a_line_alone_in_its_class_asks_again() {
+		$fixture           = $this->rest_create_with_a_reduced_line_at_zero();
+		$this->taxjar_down = true;
+		$order             = $this->rest_set_line_to_100( $fixture['order'], $fixture['reduced'] );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$order             = $this->rest_set_quantity( $order, $fixture['standard'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on 2 x $100 Standard and the $100 Reduced line, and on $10 shipping.
+		$this->assert_order_tax( $order, 24.00, 0.80, 334.80 );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $fixture['reduced'] ), 0.001, 'The line set back' );
+	}
+
+	/**
+	 * @testdox Recalculate asks TaxJar about an unpaid order it taxed none of, and the order stays at no tax when TaxJar still taxes none of it.
+	 */
+	public function test_recalculate_of_an_order_taxjar_taxed_none_of_asks_taxjar() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
+	}
+
+	/**
 	 * @testdox A taxable item added to a paid order TaxJar taxed none of keeps it at no tax, with the locked order's note naming the item.
 	 */
 	public function test_taxable_item_added_to_a_paid_order_taxjar_taxed_none_of_keeps_no_tax_and_is_noted() {

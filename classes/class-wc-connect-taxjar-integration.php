@@ -292,6 +292,15 @@ class WC_Connect_TaxJar_Integration {
 	private $orders_looked_up_in_request = array();
 
 	/**
+	 * Orders whose latest lookup in this request got no answer from the tax service, by
+	 * order id. An answer earlier in the request then does not remove the order's mark.
+	 * See mark_unanswered_lookup().
+	 *
+	 * @var array<int, true>
+	 */
+	private $orders_unanswered_in_request = array();
+
+	/**
 	 * Order items a cart's TaxJar answer was applied to in this request, by
 	 * spl_object_id(). Checkout taxes a new order's items before the order is saved,
 	 * so they have no order id yet. See order_was_answered().
@@ -306,6 +315,16 @@ class WC_Connect_TaxJar_Integration {
 	 * again as for a new order. See record_no_tax_charged().
 	 */
 	private const NO_TAX_CHARGED_META_KEY = '_wc_connect_taxjar_no_tax_charged';
+
+	/**
+	 * Order meta set when the tax service did not answer a lookup of an order's tax: at
+	 * checkout, on Recalculate, or when the order was edited. The tax the lookup was for
+	 * is still unknown, so while the order is unpaid its next recalculation asks again
+	 * (see order_needs_tax_lookup()). A paid order keeps the tax it was charged. Holds
+	 * the order's id, so a copy on another order, as Subscriptions makes on a renewal,
+	 * does not count. Removed once a lookup for the order is answered.
+	 */
+	private const LOOKUP_UNANSWERED_META_KEY = '_wc_connect_taxjar_lookup_unanswered';
 
 	/**
 	 * The tax class each order line item was sent to TaxJar in.
@@ -683,6 +702,8 @@ class WC_Connect_TaxJar_Integration {
 		}
 		add_action( 'woocommerce_checkout_order_created', Closure::fromCallable( array( $this, 'note_untaxed_checkout_order' ) ), 10, 1 );
 		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'note_untaxed_checkout_order' ) ), 10, 1 );
+		add_action( 'woocommerce_checkout_order_created', Closure::fromCallable( array( $this, 'mark_unanswered_checkout_order' ) ), 10, 1 );
+		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'mark_unanswered_checkout_order' ) ), 10, 1 );
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'start_unanswered_recalculation' ) ), 10, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'note_unanswered_recalculation' ) ), 30, 2 );
 		$forget_untaxed_order_noted = Closure::fromCallable( array( $this, 'forget_untaxed_order_noted' ) );
@@ -1470,6 +1491,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->admin_recalculation_rate_ids[ (int) $order_id ] = array();
 		if ( is_array( $taxes ) ) {
 			$this->orders_answered_in_request[ (int) $order_id ] = true;
+			unset( $this->orders_unanswered_in_request[ (int) $order_id ] );
 		}
 		if ( is_array( $taxes ) && ! empty( $taxes['rate_ids'] ) ) {
 			foreach ( $line_items as $item_key => $line_item ) {
@@ -4795,6 +4817,8 @@ class WC_Connect_TaxJar_Integration {
 		$snapshot                   = $this->find_what_no_tax_record_does_not_cover( $order, $snapshot );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
+		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
+
 		// A locked order is not looked up again: its tax stays at what was charged.
 		$snapshot['lookup'] = ! $snapshot['locked'] && $this->order_needs_tax_lookup( $snapshot );
 
@@ -5024,8 +5048,14 @@ class WC_Connect_TaxJar_Integration {
 		// Everything to say about this recalculation goes in one note.
 		$notes = array();
 
+		// The tax service did not answer: the next recalculation asks again.
+		if ( $this->unanswered_lookups > $unanswered_before ) {
+			$this->mark_unanswered_lookup( $order );
+		}
+
 		if ( is_array( $lookup ) ) {
 			$this->orders_answered_in_request[ $order_id ] = true;
+			unset( $this->orders_unanswered_in_request[ $order_id ] );
 
 			$notes = $this->apply_looked_up_order_taxes( $order, $lookup, $snapshot );
 		} elseif ( empty( $snapshot['tax_lines'] ) ) {
@@ -6713,6 +6743,37 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Mark an order placed from a cart whose lookup got no answer, so that its next
+	 * recalculation asks the tax service again while it is unpaid. See
+	 * LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * Hooked to woocommerce_checkout_order_created and
+	 * woocommerce_store_api_checkout_order_processed by init().
+	 *
+	 * @param WC_Order|mixed $order The order placed.
+	 */
+	private function mark_unanswered_checkout_order( $order ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() ) {
+			return;
+		}
+
+		$this->mark_unanswered_lookup( $order );
+		// Saved now: a checkout does not save the order again after it is placed.
+		$order->save_meta_data();
+	}
+
+	/**
+	 * Record on an order that the tax service did not answer a lookup of its tax. Saved
+	 * with the order. See LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 */
+	private function mark_unanswered_lookup( WC_Order $order ) {
+		$this->orders_unanswered_in_request[ (int) $order->get_id() ] = true;
+		$order->update_meta_data( self::LOOKUP_UNANSWERED_META_KEY, (string) $order->get_id() );
+	}
+
+	/**
 	 * Mark a Recalculate whose lookup got no answer as reaching WooCommerce's tax calculation.
 	 *
 	 * WooCommerce totals the order once while it saves its items, before it calculates
@@ -6745,6 +6806,9 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		unset( $this->unanswered_recalculations[ (int) $order->get_id() ] );
+
+		// Its tax came from the saved rates, or is none: the next recalculation asks again.
+		$this->mark_unanswered_lookup( $order );
 
 		if ( $this->order_got_no_tax( $order ) ) {
 			$this->note_untaxed_order( $order );
@@ -7567,6 +7631,9 @@ class WC_Connect_TaxJar_Integration {
 	 * tax yet and its items changed. A new order counts: its items are first saved in
 	 * the same request. Also when a line gets an amount again with no rates of its own,
 	 * or shipping does and the order has no shipping rates (see find_unrated_lines()).
+	 * And when the tax service did not answer the order's last lookup, at checkout or
+	 * since: the tax that lookup was for is still unknown, so the $0 or the saved rates
+	 * it left are not kept. One request per recalculation, until the service answers.
 	 * Everything else re-uses the rates recorded on the order, with no request.
 	 *
 	 * @param array $snapshot Snapshot with base_changes and address_before.
@@ -7585,6 +7652,10 @@ class WC_Connect_TaxJar_Integration {
 		// A line that gets an amount again, with no rates of its own. See
 		// find_unrated_lines().
 		if ( ! empty( $snapshot['unrated_lines'] ) ) {
+			return true;
+		}
+
+		if ( ! empty( $snapshot['lookup_unanswered'] ) ) {
 			return true;
 		}
 
@@ -8265,7 +8336,13 @@ class WC_Connect_TaxJar_Integration {
 
 		// Kept for the request: the admin Recalculate totals the order once while saving its
 		// items and again after taxing them.
-		$this->update_no_tax_charged( $order, $this->order_was_answered( $order ) );
+		$answered = $this->order_was_answered( $order );
+		$this->update_no_tax_charged( $order, $answered );
+
+		// The tax service answered, so no earlier lookup is left to ask again.
+		if ( $answered && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) && $order->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) ) {
+			$order->delete_meta_data( self::LOOKUP_UNANSWERED_META_KEY );
+		}
 	}
 
 	/**
@@ -8335,5 +8412,16 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function order_records_no_tax_charged( WC_Order $order ) {
 		return 'yes' === $order->get_meta( self::NO_TAX_CHARGED_META_KEY );
+	}
+
+	/**
+	 * Whether the tax service did not answer the last lookup of this order's tax. See
+	 * LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return bool
+	 */
+	private function order_records_unanswered_lookup( WC_Order $order ) {
+		return $order->get_id() && (string) $order->get_id() === (string) $order->get_meta( self::LOOKUP_UNANSWERED_META_KEY );
 	}
 }
