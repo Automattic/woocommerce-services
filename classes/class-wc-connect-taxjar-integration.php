@@ -5483,11 +5483,11 @@ class WC_Connect_TaxJar_Integration {
 	 * share at the class's rates, also the ones the shipping was not charged at (a row
 	 * with Shipping unticked). Here they are: if the order has items in that class, the
 	 * rates those items were charged at (none at all: an exempt product and untaxed
-	 * shipping take no tax off); if it has none, the rates WooCommerce finds for the class
-	 * at the order's tax location, as WC_Order_Item_Fee::calculate_taxes() does. Either
-	 * way, plus the rates the shipping was charged at whose row is in that class, each
-	 * rate once. A rate the shipping was charged at in another class, or whose row is
-	 * gone, is left out: WooCommerce does not find it for the class. A rate the order
+	 * shipping take no tax off), plus the rates the shipping was charged at whose row is
+	 * in that class, each rate once; if it has none, only the rates WooCommerce finds for
+	 * the class at the order's tax location, as WC_Order_Item_Fee::calculate_taxes() does.
+	 * A rate the shipping was charged at in another class, or whose row is gone, is left
+	 * out: WooCommerce does not find it for the class. A rate the order
 	 * records keeps its recorded percent. An order charged no tax at all takes none off.
 	 *
 	 * @param WC_Order          $order             The order.
@@ -5536,8 +5536,7 @@ class WC_Connect_TaxJar_Integration {
 			$found[ (int) $rate_id ] = $rates[ (int) $rate_id ] ?? $rate;
 		}
 
-		// A rate both lists hold is taken off once.
-		return $found + $shipping_rates;
+		return $found;
 	}
 
 	/**

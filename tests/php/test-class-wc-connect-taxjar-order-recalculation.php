@@ -3210,6 +3210,56 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A new negative fee on an unpaid order with no Standard line leaves out the shipping's Standard rate that WooCommerce does not find for the address.
+	 */
+	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_not_found_without_line_in_class() {
+		// A $20 Reduced rate product at 2%, and $10 shipping charged at a Standard 4% row.
+		// The merchant's Standard 6% row has the same priority and comes first, so it is the
+		// only Standard rate WooCommerce finds for the address. No line is Standard.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced  = $this->insert_reduced_rate_row();
+		$shipping = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '4.0000',
+				'tax_rate_name'     => 'Shipping',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture  = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array( $shipping => '0.4' ),
+			array( array( $reduced, 2.0 ), array( $shipping, 4.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
+		// -$3.333333 share at the 6% WooCommerce finds for the address, as Recalculate takes
+		// it off. The 4% the shipping was charged is not found, so it is left out: taking the
+		// share off at it as well gives -0.13 more.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the rate WooCommerce finds only'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard 6% -0.20.
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 20.47, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.40' );
+	}
+
+	/**
 	 * @testdox A negative fee changed on an unpaid order with no Standard line taxes the shipping's share at the Standard rate the order recorded.
 	 */
 	public function test_shipping_share_of_changed_negative_fee_keeps_recorded_standard_rate() {
