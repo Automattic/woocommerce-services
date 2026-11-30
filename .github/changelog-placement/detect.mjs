@@ -1,5 +1,6 @@
 // Vendored from woocommerce/escargot-dev-environment tools/changelog-sweep/detect.mjs at 7473416bca7870fa7dc9fbadeaa369546c9641b3.
 // Do not edit here; change the source and copy it again (see .github/workflows/changelog-placement.yml).
+// Plus the WOOTAX-469 heading regex fix from woocommerce/escargot-dev-environment#27; copy the file again once that is on trunk.
 /**
  * Pure detection logic for misplaced changelog entries.
  *
@@ -18,6 +19,11 @@
  *   "= 5.3.6 - 2026-xx-xx ="          (services, shipping, shipstation, box-packer)
  * A trailing "=" is optional in the second form.
  *
+ * The heading end is written "\s*(?:=\s*)?$", never "\s*=?\s*$". Both match
+ * the same lines, but in the second two "\s*" can split one run of spaces
+ * between them, so a heading followed by many spaces and one non-space
+ * backtracks quadratically (CWE-1333). A PR author controls this text.
+ *
  * A section is RELEASED when its date carries no "x" placeholder.
  */
 const HEADING_PATTERNS = [
@@ -27,7 +33,7 @@ const HEADING_PATTERNS = [
 		date: ( m ) => `${ m[ 1 ] }-${ m[ 2 ] }-${ m[ 3 ] }`,
 	},
 	{
-		re: /^=\s*(\S+)\s+-\s+(\d{4}|x{4})-(\d{2}|xx)-(\d{2}|xx)\s*=?\s*$/i,
+		re: /^=\s*(\S+)\s+-\s+(\d{4}|x{4})-(\d{2}|xx)-(\d{2}|xx)\s*(?:=\s*)?$/i,
 		version: ( m ) => m[ 1 ],
 		date: ( m ) => `${ m[ 2 ] }-${ m[ 3 ] }-${ m[ 4 ] }`,
 	},
