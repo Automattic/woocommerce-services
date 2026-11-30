@@ -1641,6 +1641,79 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox With taxes based on the store, Recalculate after changing a Block checkout pickup line to delivery in the form asks at the store, not at the old pickup location.
+	 */
+	public function test_recalculate_with_block_pickup_changed_to_delivery_in_form_asks_at_store() {
+		$this->move_store_to_boulder();
+		update_option( 'woocommerce_tax_based_on', 'base' );
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$fee_id      = $this->add_discount_fee( wc_get_order( $fixture['order']->get_id() ) );
+		$order       = wc_get_order( $fixture['order']->get_id() );
+		$shipping_id = array_keys( $order->get_shipping_methods() )[0];
+		$items       = self::shipping_form_fields( $order );
+
+		$items['shipping_method'][ $shipping_id ] = 'flat_rate';
+
+		$order = $this->admin_recalculate( $order, $items );
+
+		$this->assertSame( 'flat_rate', $order->get_item( $shipping_id )->get_method_id(), 'core saved the posted method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: A 0.80, B 1.60, fee -0.80, shipping 0.80; 30 + 10 - 10 + 1.60 + 0.80.
+		$this->assertEqualsWithDelta( -0.80, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 0.80, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assert_order_tax( $order, 1.60, 0.80, 32.40 );
+	}
+
+	/**
+	 * @testdox Deleting a product line after changing a Block checkout pickup line to delivery in the form, with a local pickup line left, asks at the store, where core taxes the fee.
+	 */
+	public function test_deleting_product_with_block_pickup_changed_to_delivery_in_form_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$order  = wc_get_order( $fixture['order']->get_id() );
+		$pickup = new WC_Order_Item_Shipping();
+		$pickup->set_method_title( 'Local pickup' );
+		$pickup->set_method_id( 'local_pickup' );
+		$pickup->set_total( '0' );
+		$order->add_item( $pickup );
+		$order->save();
+		$fee_id    = $this->add_discount_fee( wc_get_order( $order->get_id() ) );
+		$order     = wc_get_order( $order->get_id() );
+		$block_id  = array_keys( $order->get_shipping_methods() )[0];
+		$pickup_id = $pickup->get_id();
+		$items     = array(
+			'shipping_method_id'    => array( $block_id, $pickup_id ),
+			'shipping_method'       => array(
+				$block_id  => 'flat_rate',
+				$pickup_id => 'local_pickup',
+			),
+			'shipping_method_title' => array(
+				$block_id  => 'Pickup',
+				$pickup_id => 'Local pickup',
+			),
+			'shipping_cost'         => array(
+				$block_id  => '10',
+				$pickup_id => '0',
+			),
+		);
+
+		$order = $this->admin_delete_item( $order->get_id(), $fixture['a'], $items );
+
+		$this->assertFalse( $order->get_item( $fixture['a'] ), 'core deleted the line' );
+		$this->assertSame( 'flat_rate', $order->get_item( $block_id )->get_method_id(), 'core saved the posted method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: B 1.60, fee -0.80, shipping 0.80; 20 - 10 + 10 + 0.80 + 0.80.
+		$this->assertEqualsWithDelta( -0.80, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assert_order_tax( $order, 0.80, 0.80, 21.60 );
+	}
+
+	/**
 	 * @testdox A woocommerce_order_get_tax_location filter decides where the order is taxed, as in core.
 	 */
 	public function test_order_tax_location_filter_is_honoured() {
