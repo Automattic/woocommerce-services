@@ -273,6 +273,11 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 			array( 'woocommerce_order_item_after_calculate_taxes', 'drop_untaxed_order_fee_taxes', 10, 1 ),
 			array( 'woocommerce_order_item_fee_after_calculate_taxes', 'drop_untaxed_order_fee_taxes', 10, 1 ),
 			array( 'woocommerce_order_after_calculate_totals', 'record_no_tax_charged', 20, 2 ),
+			array( 'woocommerce_order_before_calculate_taxes', 'remember_order_calculating_taxes', 5, 2 ),
+			array( 'woocommerce_order_item_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20, 1 ),
+			array( 'woocommerce_order_item_fee_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20, 1 ),
+			array( 'woocommerce_order_item_shipping_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 30, 1 ),
+			array( 'woocommerce_order_after_calculate_totals', 'forget_order_calculating_taxes', PHP_INT_MIN, 2 ),
 			array( 'woocommerce_checkout_create_order', 'record_no_tax_charged_at_checkout', 10, 1 ),
 			// Registered by some versions of the fix only.
 			array( 'woocommerce_order_item_shipping_after_calculate_taxes', 'override_order_shipping_taxes', 10, 2 ),
@@ -1978,5 +1983,70 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 		$this->assertGreaterThan( 0, $lookups['failed'], 'The main cart was looked up' );
 		$this->assertEqualsWithDelta( 8.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
 		$this->assertEqualsWithDelta( 0.8, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+	}
+
+	/**
+	 * Michigan does not tax shipping. A $100 product, $10 shipping and a taxable -$10
+	 * discount fee: the cart splits the fee as WooCommerce does, and classic and block
+	 * checkout keep the cart's split. Recalculate on the unpaid order, with TaxJar's
+	 * answer, takes off only the tax that was charged: the product's 6%, on its share.
+	 * A paid order keeps the tax it was charged.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_on_recalculate_with_taxjar_answer() {
+		$this->ship_to( self::$places['MI']['to'] );
+		$this->hook( $this->taxjar( 'MI' ) );
+		$add_fee = static function ( $cart ) {
+			$cart->add_fee( 'Discount', -10, true );
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fee );
+
+		try {
+			$product = $this->product();
+			$this->calculate_cart( array( $product ) );
+			$fees = array_values( WC()->cart->get_fees() );
+			$this->assertCount( 1, $fees );
+			$cart_fee_tax = (float) $fees[0]->tax;
+			$this->assertEqualsWithDelta( 6.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
+			$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+
+			// Block checkout builds a new order from the cart and totals it before it has an id.
+			$customer = WC()->customer;
+			$block    = new WC_Order();
+			$block->set_shipping_country( $customer->get_shipping_country() );
+			$block->set_shipping_state( $customer->get_shipping_state() );
+			$block->set_shipping_postcode( $customer->get_shipping_postcode() );
+			$block->set_shipping_city( $customer->get_shipping_city() );
+			WC()->checkout->create_order_line_items( $block, WC()->cart );
+			WC()->checkout->create_order_fee_lines( $block, WC()->cart );
+			WC()->checkout->create_order_shipping_lines( $block, WC()->session->get( 'chosen_shipping_methods' ), WC()->shipping()->get_packages() );
+			$block->calculate_totals();
+			$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $block->get_fees() )[0]->get_total_tax(), 0.001, 'Block checkout keeps the cart\'s split' );
+
+			$order = $this->classic_checkout_order();
+			$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $order->get_fees() )[0]->get_total_tax(), 0.001, 'Classic checkout keeps the cart\'s split' );
+
+			$this->calculate_cart( array( $product ) );
+			$paid = $this->classic_checkout_order();
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fee );
+		}
+
+		// The order costs $110 and was charged $6.00, all on the product: the fee takes
+		// off -10 x 6 / 110 = -0.545455. The shipping's share was charged nothing.
+		// Tax 6.00 - 0.55 = 5.45; total 100 + 10 - 10 + 5.45.
+		$order     = $this->admin_recalculate( $order, 'MI' );
+		$fee_taxes = array_values( $order->get_fees() )[0]->get_taxes()['total'];
+		$this->assertEqualsWithDelta( -0.545455, array_sum( array_map( 'floatval', $fee_taxes ) ), 0.000001, 'Fee tax after Recalculate' );
+		$this->assertEqualsWithDelta( 5.45, (float) $order->get_total_tax(), 0.001, 'Order tax after Recalculate' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Shipping tax after Recalculate' );
+		$this->assertEqualsWithDelta( 105.45, (float) $order->get_total(), 0.001, 'Order total after Recalculate' );
+
+		// Paid: the tax it was charged at checkout stays.
+		$paid->set_status( 'processing' );
+		$paid->save();
+		$charged = (float) $paid->get_total_tax();
+		$paid    = $this->admin_recalculate( $paid, 'MI' );
+		$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $paid->get_fees() )[0]->get_total_tax(), 0.001, 'Paid order: the fee keeps its tax' );
+		$this->assertEqualsWithDelta( $charged, (float) $paid->get_total_tax(), 0.001, 'Paid order: the tax stays' );
 	}
 }
