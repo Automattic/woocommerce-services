@@ -5,7 +5,7 @@ Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
 Tested up to: 7.2
-WC requires at least: 11.1
+WC requires at least: 11.2
 WC tested up to: 11.4
 Stable tag: 3.7.7
 License: GPLv2 or later
