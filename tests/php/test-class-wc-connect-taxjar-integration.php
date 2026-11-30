@@ -6476,8 +6476,8 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	 * Recalculate saves only the tax items WooCommerce builds from the looked-up rates.
 	 *
 	 * Each saved tax item names a rate row and carries its label, and no notice is
-	 * raised along the way. The lookup writes four rows; the order's one tax line is
-	 * the state's, under its own name, as TaxJar answered the other three at 0%.
+	 * raised along the way. The order's tax lines are the four rows the lookup wrote,
+	 * under their own names.
 	 */
 	public function test_admin_recalculate_saves_no_tax_item_without_a_rate() {
 		$this->require_taxes_controller();
@@ -6499,21 +6499,19 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		}
 		$this->assertSame( 4, $this->count_tax_rate_rows() );
 
-		// One tax item for the state (priority 4), under its own row's name. A tax item
-		// saved without a rate gets id 1 and the fallback label "Tax", so a name check is
-		// what tells it apart when the component happens to be row 1.
-		$state_id = $component_ids[3];
-		$this->assertEqualsCanonicalizing(
-			array(
-				array(
-					'rate_id' => $state_id,
-					'label'   => $this->tax_rate_snapshot( $state_id )['name'],
-				),
-			),
-			$saved->getArrayCopy()
-		);
+		// One tax item per component, each under its own row's name. A tax item saved
+		// without a rate gets id 1 and the fallback label "Tax", so a name check is
+		// what tells it apart when the first component happens to be row 1.
+		$expected = array();
+		foreach ( $component_ids as $rate_id ) {
+			$expected[] = array(
+				'rate_id' => $rate_id,
+				'label'   => $this->tax_rate_snapshot( $rate_id )['name'],
+			);
+		}
+		$this->assertEqualsCanonicalizing( $expected, $saved->getArrayCopy() );
 
-		$this->assertEqualsCanonicalizing( array( $state_id ), $this->order_tax_rate_ids( $order ) );
+		$this->assertEqualsCanonicalizing( $component_ids, $this->order_tax_rate_ids( $order ) );
 		foreach ( $order->get_taxes() as $tax ) {
 			$this->assertSame( $this->tax_rate_snapshot( $tax->get_rate_id() )['name'], $tax->get_label() );
 		}
