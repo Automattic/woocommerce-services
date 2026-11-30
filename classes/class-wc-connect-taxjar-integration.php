@@ -311,8 +311,8 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Order meta set when TaxJar answered for an order and taxed none of it. Such an order
-	 * has no tax lines, and its next edit keeps it at no tax instead of asking TaxJar
-	 * again as for a new order. See record_no_tax_charged().
+	 * has no tax lines, and a recalculation that changes nothing, or whose lookup gets
+	 * no answer, keeps it at no tax. See record_no_tax_charged().
 	 */
 	private const NO_TAX_CHARGED_META_KEY = '_wc_connect_taxjar_no_tax_charged';
 
@@ -4722,17 +4722,18 @@ class WC_Connect_TaxJar_Integration {
 	 * share of a negative fee when the order has no item in the shipping's tax class
 	 * (see get_negative_fee_shipping_share_rates()).
 	 *
-	 * The rate is fixed when the order is placed; the amount follows the order. If no
-	 * item, fee or shipping amount changed, the recorded tax is restored exactly (so a
-	 * plain re-save moves nothing, and a hand-typed figure survives it). If some did,
-	 * the rates recorded on the order's tax lines are re-applied to the items that
-	 * changed, and the order gets a note with the old and new tax. See
-	 * restore_order_taxes_after_recalculation().
+	 * If no item, fee or shipping amount changed, the recorded tax is restored exactly
+	 * (so a plain re-save moves nothing, and a hand-typed figure survives it), and
+	 * TaxJar is not asked.
 	 *
-	 * Two cases ask TaxJar for fresh rates instead, once the totals are recalculated:
-	 * the address the order is taxed on changed (a stored rate belongs to the old
-	 * address), or the order has no tax yet and its items changed, as a new order's
-	 * have (there is no rate to re-use). See lookup_order_taxes().
+	 * Until the order is paid its tax is not final, so an edit that changes what the
+	 * tax is based on asks TaxJar once the totals are recalculated, as checkout does
+	 * for every cart change: a stored rate can be wrong for the new amount (New York
+	 * taxes clothing only over $110), and a new item or shipping may have none. See
+	 * order_needs_tax_lookup() and lookup_order_taxes(). If TaxJar doesn't answer, the
+	 * rates recorded on the order's tax lines are re-applied to the items that changed,
+	 * the order gets a note, and its next recalculation asks again. See
+	 * restore_order_taxes_after_recalculation().
 	 *
 	 * An order whose tax is locked (see order_tax_is_locked()) is different: the tax it
 	 * was charged stays exactly as it is, whatever the edit, TaxJar is not asked, and the
@@ -4814,7 +4815,6 @@ class WC_Connect_TaxJar_Integration {
 		$snapshot['base_changes']   = $this->find_order_tax_base_changes( $order );
 		$snapshot['address_before'] = $this->find_order_tax_address_change( $order );
 		$snapshot['no_tax_charged'] = empty( $snapshot['tax_lines'] ) && $this->order_records_no_tax_charged( $order );
-		$snapshot                   = $this->find_what_no_tax_record_does_not_cover( $order, $snapshot );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
 		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
@@ -4822,10 +4822,10 @@ class WC_Connect_TaxJar_Integration {
 		// A locked order is not looked up again: its tax stays at what was charged.
 		$snapshot['lookup'] = ! $snapshot['locked'] && $this->order_needs_tax_lookup( $snapshot );
 
-		// A refund records its tax against the order's rate ids. TaxJar's rates for a new
-		// address are stored under other ids, so after a lookup the refunded tax would
-		// belong to rates the order no longer has. Keep the recorded rates instead; the
-		// admin does not let a refunded order be edited at all.
+		// A refund records its tax against the order's rate ids. TaxJar's rates can be
+		// stored under other ids (always for a new address), so after a lookup the
+		// refunded tax would belong to rates the order no longer has. Keep the recorded
+		// rates instead; the admin does not let a refunded order be edited at all.
 		$snapshot['kept_for_refunds'] = $snapshot['lookup'] && ! empty( $snapshot['tax_lines'] ) && 0.0 !== (float) $order->get_total_tax_refunded();
 		if ( $snapshot['kept_for_refunds'] ) {
 			$snapshot['lookup'] = false;
@@ -4998,16 +4998,17 @@ class WC_Connect_TaxJar_Integration {
 	 * restores each from its own snapshot.
 	 *
 	 * - Nothing taxable changed: the recorded tax is restored exactly.
-	 * - Something changed: the order's recorded rates are re-applied to the changed
-	 *   items (see reapply_order_tax_rates()).
+	 * - Something taxable or the taxed address changed (see order_needs_tax_lookup()):
+	 *   TaxJar is asked and its rates replace the order's tax. If that fails, the cases
+	 *   below apply, and a note says the tax could not be updated.
+	 * - Something changed and TaxJar was not asked or did not answer: the order's
+	 *   recorded rates are re-applied to the changed items (see
+	 *   reapply_order_tax_rates()).
 	 * - Something changed but the order does not record its rates (orders from before
 	 *   WC 3.7): the recorded tax is restored and a note says it was not updated.
-	 * - The taxed address changed, or a new order has no tax yet: TaxJar is asked and
-	 *   its rates replace the order's tax. If that fails, the cases above apply as if
-	 *   no lookup was due, and a note says the tax could not be updated.
-	 * - The taxed address changed on an order with refunded tax: TaxJar is not asked,
-	 *   so the refunds keep matching the order's rates. The cases above apply, and a
-	 *   note says why the tax was not updated.
+	 * - Something changed on an order with refunded tax: TaxJar is not asked, so the
+	 *   refunds keep matching the order's rates. The cases above apply, and a note
+	 *   about a new address says why the tax was not updated for it.
 	 * - The order's tax is locked (see order_tax_is_locked()): none of the above. The tax
 	 *   charged stays exactly as it was, and an edit gets a note that says what changed
 	 *   and what to do next (see keep_charged_order_tax()).
@@ -5095,7 +5096,7 @@ class WC_Connect_TaxJar_Integration {
 		// A note about the new address says what was done instead, with the tax change.
 		if ( ! is_array( $lookup ) && null !== $lookup && ! empty( $snapshot['tax_lines'] ) && null !== $snapshot['address_before'] ) {
 			$notes[] = $this->get_failed_order_tax_update_note( $order, $lookup, $reapplied );
-		} elseif ( ! empty( $snapshot['kept_for_refunds'] ) ) {
+		} elseif ( ! empty( $snapshot['kept_for_refunds'] ) && null !== $snapshot['address_before'] ) {
 			$notes[] = $this->get_kept_order_tax_note(
 				$order,
 				__( 'Tax was not updated for the new address, because this order has refunded tax.', 'woocommerce-services' ),
@@ -7627,16 +7628,22 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether TaxJar should be asked for this order's rates once it is recalculated.
 	 *
-	 * Asked when the address the order is taxed on changed, or when the order has no
-	 * tax yet and its items changed. A new order counts: its items are first saved in
-	 * the same request. Also when a line gets an amount again with no rates of its own,
-	 * or shipping does and the order has no shipping rates (see find_unrated_lines()).
-	 * And when the tax service did not answer the order's last lookup, at checkout or
-	 * since: the tax that lookup was for is still unknown, so the $0 or the saved rates
-	 * it left are not kept. One request per recalculation, until the service answers.
-	 * Everything else re-uses the rates recorded on the order, with no request.
+	 * Until an order is paid its tax is not final, and a correct tax wins over saving a
+	 * request, as at checkout. So TaxJar is asked whenever the recalculation changes
+	 * what the tax is based on: a line's amount, quantity, tax class or tax status, a
+	 * line, fee or shipping added or removed (see find_order_tax_base_changes()), or the
+	 * address the order is taxed on. A stored rate can be wrong for a new amount (New
+	 * York taxes clothing only over $110), and a new item or shipping may have none. A
+	 * new order counts: its items are first saved in the same request. Also when the
+	 * tax service did not answer the order's last lookup, at checkout or since: the tax
+	 * that lookup was for is still unknown.
 	 *
-	 * @param array $snapshot Snapshot with base_changes and address_before.
+	 * A recalculation that changes none of these re-uses the order's recorded tax, with
+	 * no request. The same request within the hour is answered from the cache (see
+	 * smartcalcs_cache_request()). A paid order is never asked about (see
+	 * complete_order_tax_snapshot()).
+	 *
+	 * @param array $snapshot Snapshot with base_changes, address_before, unrated_lines and lookup_unanswered.
 	 * @return bool
 	 */
 	private function order_needs_tax_lookup( array $snapshot ) {
@@ -7645,80 +7652,10 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		if ( null !== $snapshot['address_before'] ) {
-			return true;
-		}
-
-		// A line that gets an amount again, with no rates of its own. See
-		// find_unrated_lines().
-		if ( ! empty( $snapshot['unrated_lines'] ) ) {
-			return true;
-		}
-
-		if ( ! empty( $snapshot['lookup_unanswered'] ) ) {
-			return true;
-		}
-
-		if ( ! empty( $snapshot['tax_lines'] ) ) {
-			return false;
-		}
-
-		// TaxJar already answered for an order with no tax lines, and taxed none of it.
-		// Something taxable it did not answer for is asked about, as on an order with no
-		// tax yet. See find_what_no_tax_record_does_not_cover().
-		if ( ! empty( $snapshot['no_tax_charged'] ) && empty( $snapshot['not_covered_by_record'] ) ) {
-			return false;
-		}
-
-		return ! empty( $snapshot['base_changes']['has_changes'] );
-	}
-
-	/**
-	 * Find the taxable items an order's "no tax charged" record says nothing about.
-	 *
-	 * The record holds TaxJar's answer for the items the order had then. It does not
-	 * cover a line or shipping added since, a line whose tax class or tax status
-	 * changed, or one that was $0 then: TaxJar answers a $0 line as taxing nothing,
-	 * whatever its rate. A line whose amount changed otherwise stays covered. Fees are
-	 * left out: a fee is taxed as the order's products are, which TaxJar answered for.
-	 *
-	 * The order is looked up again for such an item. A locked order is not: it keeps
-	 * the no tax it was charged.
-	 *
-	 * @param WC_Order $order    The order about to be recalculated.
-	 * @param array    $snapshot Snapshot with locked, no_tax_charged and base_changes.
-	 * @return array The snapshot with not_covered_by_record: the items' names, keyed by
-	 *               spl_object_id().
-	 */
-	private function find_what_no_tax_record_does_not_cover( $order, array $snapshot ) {
-		$snapshot['not_covered_by_record'] = array();
-
-		if ( empty( $snapshot['no_tax_charged'] ) || ! empty( $snapshot['locked'] ) ) {
-			return $snapshot;
-		}
-
-		$names = array();
-		foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
-			if ( 'taxable' !== $item->get_tax_status() || 0 >= (float) $item->get_total() ) {
-				continue;
-			}
-
-			$item_id = (int) $item->get_id();
-			$is_new  = ! $item_id || isset( $this->order_items_created_in_request['ids'][ $item_id ] );
-
-			if ( ! $is_new && ! isset( $snapshot['base_changes']['reclassed'][ $item_id ] ) ) {
-				$moved = in_array( $item_id, $snapshot['base_changes']['changed_ids'] ?? array(), true ) ? $this->order_item_tax_base_moved( $item ) : array();
-				if ( ! array_key_exists( 'total', $moved ) || 0.0 !== (float) $moved['total'] ) {
-					continue;
-				}
-			}
-
-			$names[ spl_object_id( $item ) ] = $item->get_name();
-		}
-
-		$snapshot['not_covered_by_record'] = $names;
-
-		return $snapshot;
+		return null !== $snapshot['address_before']
+			|| ! empty( $snapshot['unrated_lines'] )
+			|| ! empty( $snapshot['lookup_unanswered'] )
+			|| ! empty( $snapshot['base_changes']['has_changes'] );
 	}
 
 	/**
@@ -8316,10 +8253,12 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Record on an order that TaxJar answered for it and taxed none of it.
 	 *
-	 * Such an order has no tax lines, so its next edit would ask TaxJar again as for a
-	 * new order. With this record the edit keeps it at no tax, as its 0% tax lines did
-	 * before items that are not taxed stopped getting them. The record goes once the
-	 * order has tax.
+	 * Such an order has no tax lines, so WooCommerce's rate table would tax it on its
+	 * next recalculation. With this record, a recalculation that changes nothing, or
+	 * whose lookup gets no answer, keeps it at no tax, as its 0% tax lines did before
+	 * items that are not taxed stopped getting them. An edit that changes what the tax
+	 * is based on asks TaxJar, as on any unpaid order. The record goes once the order
+	 * has tax.
 	 *
 	 * @internal Hooked to woocommerce_order_after_calculate_totals, after
 	 *           restore_order_taxes_after_recalculation().

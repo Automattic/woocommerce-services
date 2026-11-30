@@ -78,6 +78,21 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	private $taxes_nothing = false;
 
 	/**
+	 * When true the fake TaxJar exempts lines under $110 from every rate, as New York
+	 * does clothing.
+	 *
+	 * @var bool
+	 */
+	private $exempt_under_110 = false;
+
+	/**
+	 * When true the fake TaxJar does not tax shipping, as in a state that doesn't.
+	 *
+	 * @var bool
+	 */
+	private $shipping_not_taxed = false;
+
+	/**
 	 * Rate id the fixture order was taxed with.
 	 *
 	 * @var int
@@ -118,11 +133,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		update_option( 'woocommerce_store_postcode', '80202' );
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
 
-		$this->requests         = array();
-		$this->taxjar_down      = false;
-		$this->zip_not_in_state = false;
-		$this->state_threshold  = false;
-		$this->taxes_nothing    = false;
+		$this->requests           = array();
+		$this->taxjar_down        = false;
+		$this->zip_not_in_state   = false;
+		$this->state_threshold    = false;
+		$this->taxes_nothing      = false;
+		$this->exempt_under_110   = false;
+		$this->shipping_not_taxed = false;
 
 		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
 		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_taxjar' ) );
@@ -203,7 +220,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
 			$line_rates = $rates;
-			if ( $this->taxes_nothing || '99999' === (string) $line_item['product_tax_code'] ) {
+			if ( $this->taxes_nothing || '99999' === (string) $line_item['product_tax_code'] || ( $this->exempt_under_110 && (float) $line_item['unit_price'] < 110 ) ) {
 				$line_rates = array_map( '__return_zero', $rates );
 			} elseif ( $this->state_threshold && (float) $line_item['unit_price'] >= 20 ) {
 				$line_rates['state_tax_rate'] = 0;
@@ -222,7 +239,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		}
 
 		$breakdown = array( 'line_items' => $line_items );
-		if ( ! $this->taxes_nothing ) {
+		if ( ! $this->taxes_nothing && ! $this->shipping_not_taxed ) {
 			$breakdown['shipping'] = array_merge( $rates, array( 'combined_tax_rate' => $combined ) );
 		}
 
@@ -233,7 +250,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 					'tax' => array(
 						'rate'            => $combined,
 						'has_nexus'       => true,
-						'freight_taxable' => ! $this->taxes_nothing,
+						'freight_taxable' => ! $this->taxes_nothing && ! $this->shipping_not_taxed,
 						'jurisdictions'   => array(
 							'country' => 'US',
 							'state'   => 'CO',
@@ -944,9 +961,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A quantity change alone re-uses the recorded rate and makes no request.
+	 * @testdox A quantity change on an unpaid order asks TaxJar.
 	 */
-	public function test_amount_change_alone_makes_no_request() {
+	public function test_quantity_change_asks_taxjar() {
 		$fixture = $this->create_placed_order();
 
 		$order = $this->rest_update(
@@ -963,7 +980,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 1.20, B 1.20, shipping 0.60.
 		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
 	}
 
@@ -1877,9 +1895,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The item hook runs again only for items whose tax was set here, not for unchanged ones.
+	 * @testdox After a lookup, the item hook runs once more for each item re-taxed from the answer.
 	 */
-	public function test_item_tax_hook_runs_again_only_for_retaxed_items() {
+	public function test_item_hook_runs_again_for_items_retaxed_from_a_lookup() {
 		$fixture        = $this->rest_create_with_exempt_b();
 		$this->requests = array();
 		$this->forget_created_in_request();
@@ -1908,18 +1926,21 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			remove_action( 'woocommerce_order_item_after_calculate_taxes', $spy, 30 );
 		}
 
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$counts = array_count_values( $runs );
-		$this->assertSame( 1, $counts[ $fixture['a'] ], 'A did not change: only WooCommerce ran the hook' );
+		$this->assertSame( 2, $counts[ $fixture['a'] ], 'A was re-taxed from the answer: the hook ran again on that tax' );
 		$this->assertSame( 2, $counts[ $fixture['b'] ], 'B was re-taxed: the hook ran again on that tax' );
 	}
 
 	/**
-	 * @testdox A changed item re-taxed at the order's recorded rate goes through the other plugin's hook too.
+	 * @testdox A changed item re-taxed at the order's recorded rate, when TaxJar doesn't answer, goes through the other plugin's hook too.
 	 */
 	public function test_reapplied_rate_goes_through_other_plugin() {
 		$fixture                 = $this->create_placed_order();
 		$this->exempt_product_id = $fixture['order']->get_item( $fixture['b'] )->get_product_id();
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'exempt_product_b' ), 20 );
+		// TaxJar doesn't answer, so the order's recorded rate is re-applied.
+		$this->taxjar_down = true;
 
 		$order = $this->rest_update(
 			$fixture['order']->get_id(),
@@ -1935,7 +1956,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['b'] ), 0.001, 'the plugin zeroed the re-applied tax' );
 		// A keeps 0.60 at the recorded 6%; shipping 0.60.
 		$this->assert_order_tax( $order, 0.60, 0.60, 61.20 );
@@ -2937,9 +2958,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An edit of an order TaxJar taxed none of does not ask TaxJar again, and keeps it at no tax.
+	 * @testdox An amount change on an unpaid order TaxJar taxed none of asks TaxJar again, and the order stays at no tax while TaxJar still taxes none of it.
 	 */
-	public function test_edit_of_an_order_taxjar_taxed_none_of_is_not_looked_up_again() {
+	public function test_edit_of_an_order_taxjar_taxed_none_of_asks_taxjar_again() {
 		$fixture        = $this->rest_create_untaxed();
 		$this->requests = array();
 
@@ -2958,6 +2979,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
+		$this->taxes_nothing = true;
+
 		$order = $this->rest_update(
 			$fixture['order']->get_id(),
 			array(
@@ -2971,7 +2994,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked again' );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// TaxJar still taxes none of it.
 		$this->assert_order_tax( $order, 0.0, 0.0, 320.00 );
 		$this->assertSame( array(), $order->get_taxes(), 'Tax lines' );
 		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
@@ -3559,7 +3583,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertCount( 1, $this->requests, 'The edit changed the line: TaxJar is asked' );
 		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The line still at $0' );
 		// Boulder 8% on the $100 line and $10 shipping, as before the edit.
 		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
@@ -3730,9 +3754,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A line TaxJar answered as exempt, alone in its tax class, whose amount changes does not ask TaxJar: it was answered with its amount.
+	 * @testdox A line TaxJar answered as exempt, alone in its tax class, whose amount changes asks TaxJar, and stays exempt while TaxJar says so.
 	 */
-	public function test_exempt_line_alone_in_its_class_with_a_new_amount_is_not_looked_up() {
+	public function test_exempt_line_alone_in_its_class_with_a_new_amount_is_looked_up() {
 		$created = WC_Tax::create_tax_class( 'Exempt 99999' );
 		$this->assertIsArray( $created );
 
@@ -3775,7 +3799,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 				)
 			);
 
-			$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+			$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 			$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The exempt line' );
 			// Boulder 8% on the $100 line and $10 shipping, as before the edit.
 			$this->assert_order_tax( $order, 8.00, 0.80, 158.80 );
@@ -3785,11 +3809,11 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A $0 fee set to $5 over REST is taxed at the rates of the order's lines in its tax class, as a new fee is.
+	 * @testdox A $0 fee set to $5 over REST asks TaxJar (answered from the cache), and is taxed at the rates of the order's lines in its tax class.
 	 *
 	 * A $0 fee was charged no tax at any rate, so it has no rates of its own.
 	 */
-	public function test_fee_at_zero_set_to_an_amount_takes_its_class_rates() {
+	public function test_fee_at_zero_set_to_an_amount_is_looked_up() {
 		$order = $this->rest_create(
 			array(
 				'line_items' => array(
@@ -3825,14 +3849,16 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		// A fee is not sent to TaxJar, so the request is the one the order was created
+		// with, answered from the cache.
+		$this->assertCount( 0, $this->requests, 'TaxJar is asked, from the cache' );
 		$this->assertEqualsWithDelta( 0.40, array_sum( array_map( 'floatval', $order->get_item( $fee_id )->get_taxes()['total'] ) ), 0.001, 'The fee, at 8%' );
 		// Boulder 8% on the $100 line and the $5 fee, rounded per rate (state 3.045,
 		// city 5.355); shipping 0.80.
 		$this->assert_order_tax( $order, 8.41, 0.80, 124.21 );
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'Tax updated from', $notes[0] );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
 		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
 	}
 
@@ -3931,9 +3957,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox $0 shipping set to an amount beside taxed shipping takes that shipping's rates, without asking TaxJar.
+	 * @testdox $0 shipping set to an amount beside taxed shipping asks TaxJar, and is taxed at the shipping rates.
 	 */
-	public function test_zero_shipping_set_to_an_amount_beside_taxed_shipping_takes_its_rates() {
+	public function test_zero_shipping_set_to_an_amount_beside_taxed_shipping_is_looked_up() {
 		$order = $this->rest_create_with_shipping(
 			array(
 				array(
@@ -3956,18 +3982,18 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 
 		$order = $this->rest_set_shipping( $order, $ids[1], '10.00' );
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$this->assertSame( $rate_ids, array_keys( $order->get_item( $ids[1] )->get_taxes()['total'] ), 'The other shipping\'s rates' );
 		// Boulder 8% on the $100 line and on each $10 shipping line.
 		$this->assert_order_tax( $order, 8.00, 1.60, 129.60 );
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'Tax updated from', $notes[0] );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
 		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
 	}
 
 	/**
-	 * @testdox $0 shipping set to an amount beside shipping the order did not tax stays untaxed, without asking TaxJar: the order's shipping is not taxed.
+	 * @testdox $0 shipping set to an amount on an order whose address does not tax shipping asks TaxJar, and stays untaxed.
 	 *
 	 * As in a state that does not tax shipping.
 	 */
@@ -3998,11 +4024,12 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$order->save();
 		$this->assert_order_tax( $order, 8.00, 0.00, 118.00 );
 		$this->forget_created_in_request();
-		$this->requests = array();
+		$this->requests           = array();
+		$this->shipping_not_taxed = true;
 
 		$order = $this->rest_set_shipping( $order, $ids[1], '10.00' );
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The shipping set to $10' );
 		$this->assert_order_tax( $order, 8.00, 0.00, 128.00 );
 		$this->assertSame( array(), $this->tax_notes( $order ) );
@@ -4045,11 +4072,11 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Shipping added to an order with tax and no shipping does not ask TaxJar: it is left untaxed, with a note, as on trunk.
+	 * @testdox Shipping added to a taxed unpaid order that had none asks TaxJar, and is taxed.
 	 *
 	 * Only shipping that was $0 on the order is asked about.
 	 */
-	public function test_shipping_added_to_a_taxed_order_without_shipping_is_not_looked_up() {
+	public function test_shipping_added_to_a_taxed_order_without_shipping_is_looked_up() {
 		$order = $this->rest_create_with_shipping( array() );
 		$this->assert_order_tax( $order, 8.00, 0.00, 108.00 );
 
@@ -4066,17 +4093,19 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
-		$this->assert_order_tax( $order, 8.00, 0.00, 118.00 );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on the $100 line and on the new $10 shipping.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'No tax was added for Flat rate', $notes[0] );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
 	}
 
 	/**
-	 * @testdox An edit of an order whose shipping is still $0 does not ask TaxJar.
+	 * @testdox An edit of an order whose shipping is still $0 asks TaxJar for the line, and the shipping stays untaxed.
 	 */
-	public function test_edit_of_an_order_with_zero_shipping_is_not_looked_up() {
+	public function test_edit_of_an_order_with_zero_shipping_keeps_it_untaxed() {
 		$fixture = $this->rest_create_with_zero_shipping();
 		$line_id = (int) current( array_keys( $fixture['order']->get_items() ) );
 
@@ -4094,7 +4123,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertCount( 1, $this->requests, 'The line changed: TaxJar is asked' );
 		$this->assertSame( array(), $order->get_item( $fixture['shipping'] )->get_taxes()['total'], 'The shipping' );
 		$this->assert_order_tax( $order, 16.00, 0.00, 216.00 );
 	}
@@ -4124,9 +4153,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Removing an item, or an item TaxJar answered for that isn't taxable, doesn't ask TaxJar again.
+	 * @testdox Removing an item, or adding an item that isn't taxable, asks TaxJar again, and an order TaxJar taxed none of stays at no tax.
 	 */
-	public function test_untaxable_edit_of_an_order_taxjar_taxed_none_of_is_not_looked_up() {
+	public function test_untaxable_edit_of_an_order_taxjar_taxed_none_of_keeps_no_tax() {
 		$fixture = $this->rest_create_exempt_without_shipping();
 		$product = $this->create_product( '100' );
 		$product->set_tax_status( 'none' );
@@ -4148,7 +4177,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests, 'TaxJar is not asked again' );
+		$this->assertCount( 1, $this->requests, 'Items changed: TaxJar is asked again' );
 		$this->assert_order_tax( $order, 0.0, 0.0, 120.00 );
 		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
 		$this->assertSame( array(), $this->tax_notes( $order ) );
@@ -4330,7 +4359,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->requests = array();
 		$order          = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
 
-		$this->assertCount( 0, $this->requests, 'Once answered, an edit uses the order\'s rates again' );
+		$this->assertCount( 1, $this->requests, 'The next edit that changes the line asks again, as on any unpaid order' );
 		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
 	}
 
@@ -4432,10 +4461,11 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$copy['order']->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', $mark );
 		$copy['order']->save();
 
-		$order = $this->rest_set_quantity( $copy['order'], $copy['b'], 2, 20 );
+		// An edit that changes nothing the tax is based on.
+		$order = $this->rest_update( $copy['order']->get_id(), array( 'billing' => array( 'first_name' => 'Ann' ) ) );
 
 		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 50.00 );
+		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
 	}
 
 	/**
@@ -4469,6 +4499,190 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
 		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
+	}
+
+	// -------------------------------------------------------------------------
+	// An unpaid order's edit that changes what its tax is based on asks TaxJar.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Set one line of an order to an amount over REST.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line.
+	 * @param string   $amount  Its new amount.
+	 * @return WC_Order
+	 */
+	private function rest_set_line_amount( WC_Order $order, $item_id, $amount ) {
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Create over REST an order of one product at a price, with no shipping, while the
+	 * fake TaxJar exempts lines under $110, as New York does clothing.
+	 *
+	 * @param string $price The product's price.
+	 * @return array{order: WC_Order, line: int}
+	 */
+	private function rest_create_clothing_order( $price ) {
+		$this->exempt_under_110 = true;
+
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( $price )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'shipping_lines' => array(),
+			)
+		);
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked for the new order' );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		return array(
+			'order' => $order,
+			'line'  => (int) current( array_keys( $order->get_items() ) ),
+		);
+	}
+
+	/**
+	 * @testdox A line TaxJar exempted under a threshold, raised past it on an unpaid order, asks TaxJar and is taxed (New York clothing $50 to $300).
+	 */
+	public function test_line_raised_past_a_threshold_on_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture = $this->rest_create_clothing_order( '50' );
+		$this->assert_order_tax( $fixture['order'], 0.0, 0.0, 50.00 );
+		$this->assertSame( 'yes', $fixture['order']->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it' );
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['line'], '300.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on $300.
+		$this->assert_order_tax( $order, 24.00, 0.0, 324.00 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+	}
+
+	/**
+	 * @testdox A taxed line lowered under a threshold on an unpaid order asks TaxJar and loses its tax.
+	 */
+	public function test_line_lowered_under_a_threshold_is_looked_up() {
+		$fixture = $this->rest_create_clothing_order( '150' );
+		// Boulder 8% on $150.
+		$this->assert_order_tax( $fixture['order'], 12.00, 0.0, 162.00 );
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['line'], '50.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 50.00 );
+	}
+
+	/**
+	 * @testdox A line amount changed on an unpaid order asks TaxJar once; the same request again is answered from the cache.
+	 */
+	public function test_amount_change_asks_taxjar_and_a_repeated_request_is_cached() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['a'], '20.00' );
+		$this->assertCount( 1, $this->requests, 'A to $20 asks TaxJar' );
+		// Denver 6%: A 1.20, B 1.20, shipping 0.60.
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
+
+		$order = $this->rest_set_line_amount( $order, $fixture['a'], '30.00' );
+		$this->assertCount( 2, $this->requests, 'A to $30 asks TaxJar' );
+		$this->assert_order_tax( $order, 3.00, 0.60, 63.60 );
+
+		$order = $this->rest_set_line_amount( $order, $fixture['a'], '20.00' );
+		$this->assertCount( 2, $this->requests, 'A back to $20 is the first request again, answered from the cache' );
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
+	}
+
+	/**
+	 * @testdox An item added to an unpaid order in a tax class that has rates on the order asks TaxJar.
+	 */
+	public function test_item_added_in_a_class_with_rates_is_looked_up() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 0.60, B 1.20, the $100 item 6.00, shipping 0.60.
+		$this->assert_order_tax( $order, 7.80, 0.60, 148.40 );
+	}
+
+	/**
+	 * @testdox An item added to an unpaid order in a tax class with no rates on the order asks TaxJar and is taxed (WOOTAX-454).
+	 */
+	public function test_item_added_in_a_class_without_rates_is_looked_up() {
+		$fixture = $this->create_placed_order();
+		$product = $this->create_product( '100' );
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $product->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6% on the $100 Reduced rate item too.
+		$this->assert_order_tax( $order, 7.80, 0.60, 148.40 );
+		foreach ( $this->tax_notes( $order ) as $note ) {
+			$this->assertStringNotContainsString( 'No tax was added', $note );
+		}
+	}
+
+	/**
+	 * @testdox A fee added to an unpaid order asks TaxJar, and the fee is taxed at the products' rates.
+	 */
+	public function test_fee_added_is_looked_up() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Handling',
+						'total'      => '10.00',
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 0.60, B 1.20, the $10 fee 0.60, shipping 0.60.
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
 	}
 
 	/**
