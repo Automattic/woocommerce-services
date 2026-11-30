@@ -83,6 +83,7 @@ This plugin relies on the following external services:
 * Fix   - Tax a discount added as a negative fee the way WooCommerce does when an unpaid order is edited through the REST API or the WooCommerce app. A new or changed discount fee, or one made taxable, now takes tax off each tax class by its share of the order, instead of taking the full rate off the whole discount, which left the order with too little tax.
 * Fix   - Security update.
 * Tweak - WordPress 7.2 Compatibility.
+* Tweak - Update the Jetpack Connection package to 9.19.0.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
