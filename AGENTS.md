@@ -60,19 +60,23 @@ npm run env:start && npm run test:e2e-playwright:local   # Playwright E2E (see b
   and a host client is never used.
 - `composer test:setup` installs/repairs every missing component; for a full rebuild that
   also wipes the DB volume run `bash tests/bin/install-wc-tests.sh --force`.
-- WP/WC are installed under the system temp dir (honors `TMPDIR`) and are shared with the
-  other WooCommerce extensions' suites on the machine. A lock in `tests/bin/shared-trees.sh`
+- WP/WC are installed under the system temp dir (honors `TMPDIR`), or on macOS under
+  `${XDG_CACHE_HOME:-~/.cache}/wc-test-env/`, where macOS does not delete them. They are
+  shared with the other WooCommerce extensions' suites on the machine. A lock in `tests/bin/shared-trees.sh`
   coordinates changes to them, so several plugins can run their suites at the same time.
   Each run writes this checkout's own `tests/.wp-tests-config.php` (gitignored), which the
   bootstrap loads through `WP_TESTS_CONFIG_FILE_PATH`, so a run never uses another
-  plugin's DB. `vendor/bin/phpunit` by hand reads that file, but it uses the default trees.
-  After a pinned run, first export `WC_DEVELOP_DIR`, `WP_CORE_DIR` and `WP_TESTS_DIR` with
+  plugin's DB. `vendor/bin/phpunit` by hand reads that file, but it uses the trees in the
+  system temp dir. On macOS, or after a pinned run, first export `WC_DEVELOP_DIR`, `WP_CORE_DIR` and `WP_TESTS_DIR` with
   the `WC`, `WP` and `WP tests` paths `composer test` prints in its `==> Running PHPUnit`
   line. In a checkout where `composer test` never ran, the file is missing and a hand run
   stops and says so (outside CI, which uses the shared file).
 - To run a second checkout of this plugin at the same time, override the compose name and
   ports: `WC_TEST_COMPOSE_PROJECT=wcservices_test2 WC_TEST_DB_PORT=4417
-  WC_TEST_ADMINER_PORT=8063 composer test`.
+  WC_TEST_ADMINER_PORT=8063 composer test`. Without them, a second run on the same DB
+  stops with exit code 75 while the first one runs (`WC_TEST_DB_WAIT=1` waits instead).
+- `bash tests/bin/run-tests.sh --prune` lists the shared trees, and `--prune --go` deletes
+  the ones no run used for more than 30 days.
 - PHPUnit needs no Node. The installer does not build WooCommerce's JS, so the plugin's
   pinned Node (`.nvmrc` = 24.21.0) does not matter for `composer test`.
 - By default the installer clones the **latest** WooCommerce release, whereas CI tests
@@ -85,7 +89,8 @@ npm run env:start && npm run test:e2e-playwright:local   # Playwright E2E (see b
   canonical scripts in `woocommerce/escargot-dev-environment` (`tools/phpunit-test-env/`),
   pinned by `tests/bin/test-env.sha256`. Do not edit them here: the
   `Test-env scripts identity` workflow fails on any local change. Change them upstream and
-  copy the new version in with `manifest.sh vendor`.
+  copy the new version in with `manifest.sh vendor`. `tests/bin/local-files.txt` names this
+  plugin's own files in `tests/bin/`, so that workflow does not warn about them.
 
 ## Linting (PHPCS) — split by concern
 The PHPCS ruleset is split into concern-specific files, all importing `.phpcs.common.xml` (shared file/exclude/arg/config). Run `check-all` (the `phpcs.xml.dist` aggregator) before pushing, or a single scope while iterating:
