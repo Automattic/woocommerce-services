@@ -4191,7 +4191,45 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'could not be calculated', $notes[0] );
+		$this->assertStringStartsWith( 'Tax could not be calculated', $notes[0], 'The saved rate applied, so not the untaxed order note' );
+		$this->assertSame( array(), ( new \Automattic\WCServices\Tax\UntaxedOrdersNotice() )->get_stored()['order_ids'], 'The admin notice lists nothing' );
+	}
+
+	/**
+	 * @testdox An item added to an order TaxJar taxed none of, with no answer and no saved rates: no tax, the untaxed order note and a place in the notice.
+	 *
+	 * The order stays at no tax, as above. With no saved rate for the address it would
+	 * have no tax anyway, so it gets the note and the admin notice place of an order that
+	 * got no tax because the tax service did not answer, not the general failed lookup note.
+	 */
+	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_without_saved_rates_is_told() {
+		global $wpdb;
+		$fixture = $this->rest_create_exempt_without_shipping();
+		// No saved rates: drop the rows TaxJar's answers wrote.
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		$this->assertSame(
+			array( 'Sales tax could not be calculated for this order, because the sales tax service did not answer and the store has no saved tax rates for the order\'s address.' ),
+			$this->tax_notes( $order )
+		);
+		$this->assertSame( array( $order->get_id() ), ( new \Automattic\WCServices\Tax\UntaxedOrdersNotice() )->get_stored()['order_ids'] );
 	}
 
 	/**
