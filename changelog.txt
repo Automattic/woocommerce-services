@@ -13,6 +13,7 @@
 * Fix   - Tax a discount added as a negative fee the way WooCommerce does when an unpaid order is edited through the REST API or the WooCommerce app. A new or changed discount fee, or one made taxable, now takes tax off each tax class by its share of the order, instead of taking the full rate off the whole discount, which left the order with too little tax.
 * Fix   - Keep each saved tax rate under the name of its own tax when the tax service lists the taxes in another order. A city tax could show on orders and in Analytics as "Special Tax", and a cart with two items could save one tax in two rates, so an order taxed from the saved rates, such as a REST API order or one placed while the tax service was down, was charged that tax twice.
 * Fix   - Security update.
+* Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 
