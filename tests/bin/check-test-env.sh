@@ -18,9 +18,12 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 COMPOSE_FILE="$PROJECT_ROOT/tests/docker-compose.yml"
+# docker compose always gets -p: see install-wc-tests.sh.
 
 # shellcheck disable=SC1091
-source "$SCRIPT_DIR/test-config.sh"
+# This script has no set -e: stop here when test-config.sh rejects the
+# project name or the port, so they never reach the docker compose calls.
+source "$SCRIPT_DIR/test-config.sh" || exit 1
 
 failed=0
 results=()
@@ -68,11 +71,14 @@ probe "WP core" \
 probe "WP test library" \
     WP test -f "${WP_TESTS_DIR}/includes/functions.php"
 
+# run-tests.sh writes this plugin's config from the untouched sample only. A
+# test library from an older harness can have only an edited wp-tests-config.php:
+# the repair then downloads the sample into it.
 probe "WP tests config template" \
-    WP bash -c "test -f '${WP_TESTS_DIR}/wp-tests-config-sample.php' || test -f '${WP_TESTS_DIR}/wp-tests-config.php'"
+    WP test -f "${WP_TESTS_DIR}/wp-tests-config-sample.php"
 
 probe "DB container running" \
-    DB bash -c "docker compose -f '$COMPOSE_FILE' ps test_db --status running -q 2>/dev/null | grep -q ."
+    DB bash -c "docker compose -p '$WC_TEST_COMPOSE_PROJECT' -f '$COMPOSE_FILE' ps test_db --status running -q 2>/dev/null | grep -q ."
 
 probe "DB accepting connections at ${TEST_DB_HOST}:${TEST_DB_PORT}" \
     DB_PORT bash -c "(echo > /dev/tcp/${TEST_DB_HOST}/${TEST_DB_PORT}) 2>/dev/null"
