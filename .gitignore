@@ -29,8 +29,8 @@ dist/
 tests/e2e-tests/screenshots
 .phpunit.result.cache
 
-# Per-checkout WP test config, written by tests/bin/run-tests.sh
-tests/.wp-tests-config.php
+# Per-checkout WP test config and test-env paths, written by tests/bin/run-tests.sh
+tests/.wp-tests-*
 
 # docker data for local development
 docker/data
