@@ -2,7 +2,7 @@
 	"require": {
 		"automattic/jetpack-autoloader": "^6.0.0",
 		"automattic/jetpack-config": "^4.0.0",
-		"automattic/jetpack-connection": "^9.1.2",
+		"automattic/jetpack-connection": "^9.19.0",
 		"automattic/jetpack-status": "^7.0.1"
 	},
 	"require-dev": {
