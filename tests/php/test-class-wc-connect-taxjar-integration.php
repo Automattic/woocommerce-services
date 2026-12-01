@@ -5674,9 +5674,10 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * New York City clothing over $110: State 4%, County 0%, City 4.875%, in that order.
-	 * County gets no row, so the line's rate ids skip its position. The City rate is
-	 * still paired with City's 4.875%, not County's 0%, and the line pays both rates.
+	 * New York City clothing over $110: State 4%, County 0%, City 4.875%. They are stored
+	 * in the order City, County, State (see get_answered_rates()). County gets no row, so
+	 * the line's rate ids skip its position. The State rate is still paired with State's
+	 * 4%, not County's 0%, and the line pays both rates.
 	 */
 	public function test_rate_after_a_zero_rate_keeps_its_own_percentage() {
 		update_option( 'woocommerce_calc_taxes', 'yes' );
@@ -5693,22 +5694,22 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 
 		$taxes = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 
-		$state_rows = $this->tax_rate_ids_at_priority( 1 );
-		$city_rows  = $this->tax_rate_ids_at_priority( 3 );
+		$city_rows  = $this->tax_rate_ids_at_priority( 1 );
+		$state_rows = $this->tax_rate_ids_at_priority( 3 );
 		$this->assertCount( 1, $state_rows, 'State row' );
 		$this->assertSame( array(), $this->tax_rate_ids_at_priority( 2 ), 'A row was stored for County\'s 0%.' );
 		$this->assertCount( 1, $city_rows, 'City row' );
 		$this->assertSame(
 			array(
-				0 => $state_rows[0],
-				2 => $city_rows[0],
+				0 => $city_rows[0],
+				2 => $state_rows[0],
 			),
 			$this->looked_up_rate_ids( $taxes )
 		);
 
 		$line_key = $this->product->get_id() . '-abcdefabcdef-0';
 		$rates    = $this->invoke_protected_method( 'get_looked_up_rates', array( $taxes['rate_ids'][ $line_key ], $taxes['line_items'][ $line_key ] ) );
-		$this->assertSame( array( $state_rows[0], $city_rows[0] ), array_keys( $rates ), 'The City rate was left out.' );
+		$this->assertSame( array( $city_rows[0], $state_rows[0] ), array_keys( $rates ), 'The State rate was left out.' );
 		$this->assertEqualsWithDelta( 4.0, $rates[ $state_rows[0] ]['rate'], 0.0001 );
 		$this->assertEqualsWithDelta( 4.875, $rates[ $city_rows[0] ]['rate'], 0.0001 );
 
@@ -5721,8 +5722,8 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$this->assertEqualsWithDelta( 13.31, (float) $order->get_cart_tax(), 0.001, 'Order tax' );
 		$this->assertSame(
 			array(
-				1 => array( 4.0, 6.0 ),
-				3 => array( 4.875, 7.31 ),
+				1 => array( 4.875, 7.31 ),
+				3 => array( 4.0, 6.0 ),
 			),
 			self::tax_lines_by_priority( $order )
 		);

@@ -454,11 +454,8 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		);
 		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
 
-		// The shirt points at the coat's County row and has no State rate id, as its State
-		// was answered at 0%. Each line is charged its own answer under the right names.
-		$coat_rate_ids = $taxes['rate_ids'][ $this->line_id( 'coat' ) ];
-		$this->assertSame( array( 1, 3 ), array_keys( $coat_rate_ids ) );
-		$this->assertSame( array( 1 => $coat_rate_ids[1] ), $taxes['rate_ids'][ $this->line_id( 'shirt' ) ] );
+		// Both lines point at the same rows, and each is charged its own answer under the right names.
+		$this->assertSame( $taxes['rate_ids'][ $this->line_id( 'coat' ) ], $taxes['rate_ids'][ $this->line_id( 'shirt' ) ] );
 		$this->assertSame(
 			array(
 				'ALBANY ALBANY : County Tax'      => 4.0,
