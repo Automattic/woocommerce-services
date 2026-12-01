@@ -68,23 +68,28 @@ npm run env:start && npm run test:e2e-playwright:local   # Playwright E2E (see b
   Each run writes this checkout's own `tests/.wp-tests-config.php` (gitignored), which the
   bootstrap loads through `WP_TESTS_CONFIG_FILE_PATH`, so a run never uses another
   plugin's DB. `vendor/bin/phpunit` by hand reads that file, but it uses the trees in the
-  system temp dir. On macOS, or after a pinned run, first export `WC_DEVELOP_DIR`, `WP_CORE_DIR` and `WP_TESTS_DIR` with
-  the `WC`, `WP` and `WP tests` paths `composer test` prints in its `==> Running PHPUnit`
-  line. In a checkout where `composer test` never ran, the file is missing and a hand run
-  stops and says so (outside CI, which uses the shared file).
+  system temp dir. On macOS, or after a pinned run, first export `WC_DEVELOP_DIR`,
+  `WP_CORE_DIR` and `WP_TESTS_DIR` with the `WC`, `WP` and `WP tests` paths `composer test`
+  prints in its `==> Running PHPUnit` line. Without them, a hand run on macOS uses the old
+  trees in the temp dir, or, when macOS has deleted them, prints `Could not determine test
+  root directory` and exits 0 without running a test. With them, in a checkout where
+  `composer test` never ran, the file is missing and a hand run stops and says so (outside
+  CI, which uses the shared file).
 - To run a second checkout of this plugin at the same time, override the compose name and
   ports: `WC_TEST_COMPOSE_PROJECT=wcservices_test2 WC_TEST_DB_PORT=4417
   WC_TEST_ADMINER_PORT=8063 composer test`. Without them, a second run on the same DB
   stops with exit code 75 while the first one runs (`WC_TEST_DB_WAIT=1` waits instead).
 - `bash tests/bin/run-tests.sh --prune` lists the shared trees, and `--prune --go` deletes
-  the ones no run used for more than 30 days.
+  the ones no run used for more than 30 days. On macOS it looks only in
+  `${XDG_CACHE_HOME:-~/.cache}/wc-test-env/`: delete the trees older versions left in
+  `$TMPDIR` by hand.
 - PHPUnit needs no Node. The installer does not build WooCommerce's JS, so the plugin's
   pinned Node (`.nvmrc` = 24.21.0) does not matter for `composer test`.
 - By default the installer clones the **latest** WooCommerce release, whereas CI tests
   the 3 latest WC minors — so a local `composer test` can run against a different WC than
   the merge gate. To test a specific version, pin it: `WC_VERSION=9.4.0 composer test`
   (`EXPECTED_WP_VERSION` pins WordPress the same way). A pinned version gets its own trees
-  under `$TMPDIR/wc-test-trees/`, so the default trees are left alone.
+  under `wc-test-trees/` in the tree folder above, so the default trees are left alone.
 - The test-env scripts in `tests/bin/` (`run-tests.sh`, `check-test-env.sh`,
   `install-wc-tests.sh`, `test-config.sh`, `shared-trees.sh`) are vendored copies of the
   canonical scripts in `woocommerce/escargot-dev-environment` (`tools/phpunit-test-env/`),
