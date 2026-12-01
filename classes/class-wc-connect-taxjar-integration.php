@@ -3295,9 +3295,12 @@ class WC_Connect_TaxJar_Integration {
 
 				// Each tax goes to the row of its place in the answered rates, the same for every
 				// answer whatever order TaxJar lists the taxes in (see get_answered_rates()).
+				$answered_rates = self::get_answered_rates( $line_item );
+				$this->seat_rows_by_tax( $location, $tax_class, $answered_rates, $to_country, $jurisdictions );
+
 				$priority = 1;
 				$rate_ids = array();
-				foreach ( self::get_answered_rates( $line_item ) as $tax_rate_name => $tax_rate ) {
+				foreach ( $answered_rates as $tax_rate_name => $tax_rate ) {
 					$rate_name = self::generate_itemized_tax_rate_name( $tax_rate_name, $to_country, $jurisdictions );
 
 					$stored = $this->store_answered_rate(
@@ -3331,8 +3334,10 @@ class WC_Connect_TaxJar_Integration {
 
 			// Add shipping tax rate.
 			$_tax_rates = isset( $taxjar_taxes->breakdown->shipping ) ? self::get_answered_rates( $taxjar_taxes->breakdown->shipping ) : array();
-			$priority   = 1;
-			$rate_ids   = array();
+			$this->seat_rows_by_tax( $location, '', $_tax_rates, $to_country, $jurisdictions );
+
+			$priority = 1;
+			$rate_ids = array();
 			foreach ( $_tax_rates as $tax_rate_name => $tax_rate ) {
 				$rate_name = self::generate_itemized_tax_rate_name( $tax_rate_name, $to_country, $jurisdictions );
 
@@ -3434,6 +3439,110 @@ class WC_Connect_TaxJar_Integration {
 			'rate_id' => null,
 			'row_id'  => $row_id,
 		);
+	}
+
+	/**
+	 * Move the address's rows for the answered taxes to the priorities the answer stores them at.
+	 *
+	 * Each tax is stored at the priority of its place in get_answered_rates(). Before that,
+	 * a tax went to the priority of its place in the answer, so a table saved by 3.7.7 or
+	 * earlier from an answer that listed the taxes in another order holds them at other
+	 * priorities: Albany as Special, City, County, State. The lookup writes each rate
+	 * above 0% into the row at its priority, which can be another tax's row, and leaves
+	 * a row as it is for a 0% rate (see store_answered_rate()). That row could then keep
+	 * the rate of a tax that also gets a row of its own, and the table would charge it
+	 * twice: 12% for Albany's 8%.
+	 *
+	 * So before the rates are stored, each answered tax's row moves to its priority, with
+	 * its rate. A tax with two rows keeps one, the one at its priority or else the highest
+	 * rate, and the other goes, as it charged the tax twice. Orders keep the name and rate
+	 * they were charged.
+	 *
+	 * Only the address's own rows are moved: limited to exactly its postcode and city, in
+	 * the tax class, with the name a lookup gives the tax. A row stays where it is when
+	 * another row would stay at the priority it would move to: a merchant's own row, a 0%
+	 * row beside a state-wide rate, or a row for a tax this answer does not list.
+	 *
+	 * @param array  $location      Location in the `to_*` shape, as written.
+	 * @param string $tax_class     Tax class of the rows.
+	 * @param array  $answered      The answered rates, by TaxJar key, from get_answered_rates().
+	 * @param string $to_country    Destination country.
+	 * @param array  $jurisdictions County and city names, as used in the rows' names.
+	 */
+	private function seat_rows_by_tax( array $location, $tax_class, array $answered, $to_country, array $jurisdictions ) {
+		// The priority each answered tax is stored at, by the name of its row.
+		$wanted   = array();
+		$priority = 1;
+		foreach ( array_keys( $answered ) as $tax_rate_name ) {
+			$name = self::generate_itemized_tax_rate_name( (string) $tax_rate_name, (string) $to_country, $jurisdictions );
+
+			// VAT rows are country-wide, never an address's own.
+			if ( 'VAT' !== $name ) {
+				$wanted[ $name ] = $priority;
+			}
+			++$priority;
+		}
+
+		if ( empty( $wanted ) ) {
+			return;
+		}
+
+		$address = $this->get_rate_table_address( $location, false );
+
+		$rows_by_name = array();
+		$fixed        = array();
+		foreach ( $this->get_rates_scoped_to_address( $address, (string) $tax_class ) as $row ) {
+			if ( isset( $wanted[ $row['tax_rate_name'] ] ) ) {
+				$rows_by_name[ $row['tax_rate_name'] ][] = $row;
+			} else {
+				$fixed[ $row['tax_rate_priority'] ] = true;
+			}
+		}
+
+		$to_move = array();
+		foreach ( $rows_by_name as $name => $rows ) {
+			$keep = null;
+			foreach ( $rows as $row ) {
+				if ( $row['tax_rate_priority'] === $wanted[ $name ] ) {
+					$keep = $row;
+					break;
+				}
+				if ( null === $keep || (float) $row['tax_rate'] > (float) $keep['tax_rate'] ) {
+					$keep = $row;
+				}
+			}
+
+			foreach ( $rows as $row ) {
+				if ( $row['tax_rate_id'] !== $keep['tax_rate_id'] ) {
+					$this->_log( ':: Removing A Second Rate For One Tax At Priority ' . $row['tax_rate_priority'] . ' ::' );
+					WC_Tax::_delete_tax_rate( $row['tax_rate_id'] );
+				}
+			}
+
+			if ( $keep['tax_rate_priority'] === $wanted[ $name ] ) {
+				$fixed[ $keep['tax_rate_priority'] ] = true;
+			} else {
+				$to_move[ $name ] = $keep;
+			}
+		}
+
+		// A row that cannot move holds its priority, which can stop another row from
+		// moving there in turn.
+		do {
+			$stuck = false;
+			foreach ( $to_move as $name => $row ) {
+				if ( isset( $fixed[ $wanted[ $name ] ] ) ) {
+					$fixed[ $row['tax_rate_priority'] ] = true;
+					unset( $to_move[ $name ] );
+					$stuck = true;
+				}
+			}
+		} while ( $stuck );
+
+		foreach ( $to_move as $name => $row ) {
+			$this->_log( ':: Moving Tax Rate ' . $row['tax_rate_id'] . ' From Priority ' . $row['tax_rate_priority'] . ' To ' . $wanted[ $name ] . ' ::' );
+			WC_Tax::_update_tax_rate( $row['tax_rate_id'], array( 'tax_rate_priority' => $wanted[ $name ] ) );
+		}
 	}
 
 	/**
