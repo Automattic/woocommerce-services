@@ -86,6 +86,7 @@ This plugin relies on the following external services:
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
+* Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
