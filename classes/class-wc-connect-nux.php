@@ -338,8 +338,10 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		 * accept it, and woocommerce_setup_jetpack_opted_in, which pre_wc_init() turns into
 		 * an accepted ToS on the next request by a user who can manage WooCommerce and may
 		 * accept the terms. A user who may not accept them may not change wc_connect_options
-		 * there at all, nor the legacy wc_connect_<key> options that WC_Connect_Options
-		 * migrates into it; writing back the stored value is allowed. Without an owner (not
+		 * there at all; writing back its stored value is allowed. Other names must be in
+		 * WooCommerce's default allow-list: legacy grouped options can migrate into the ToS,
+		 * and Jetpack options can change the owner or enable offline mode. Unknown names
+		 * are refused even for unchanged values or alternative spellings. Without an owner (not
 		 * connected, or a site-only connection) the opt-in stays writable, as WooCommerce
 		 * sets it in its tax task and when Jetpack registers the site, before the store has
 		 * an owner. The handler is matched rather than the route, so every way of reaching
@@ -371,33 +373,31 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$changes_tos = false;
 
-			foreach ( $params as $name => $value ) {
-				$normalized_name = self::normalize_option_name( $name );
+			// Without the list, every name counts as unknown, so the guard fails closed.
+			$default_permissions = array( 'Automattic\WooCommerce\Admin\API\Options', 'get_default_option_permissions' );
+			$permitted_options   = is_callable( $default_permissions ) ? call_user_func( $default_permissions ) : array();
+			if ( ! is_array( $permitted_options ) ) {
+				$permitted_options = array();
+			}
 
-				// The database collation can fold a non-ASCII name onto a guarded name.
-				if ( null === $normalized_name ) {
+			foreach ( $params as $name => $value ) {
+				// Use exact names from the unfiltered list. The legacy route can write the
+				// Jetpack options our authorization check trusts, including via collation aliases.
+				if ( ! array_key_exists( $name, $permitted_options ) ) {
 					$changes_tos = true;
 					continue;
 				}
 
-				switch ( $normalized_name ) {
+				switch ( $name ) {
 					case 'wc_connect_options':
 						// Any change counts: other keys, such as the one that arms the
 						// after-connection banner, lead to an accepted ToS too.
-						if ( self::differs_from_stored_option( $normalized_name, $value ) ) {
+						if ( self::differs_from_stored_option( $name, $value ) ) {
 							$changes_tos = true;
 						}
 						break;
 					case 'woocommerce_setup_jetpack_opted_in':
 						if ( ! empty( $value ) && WC_Connect_Jetpack::is_connected() ) {
-							$changes_tos = true;
-						}
-						break;
-					default:
-						// WC_Connect_Options copies a legacy wc_connect_<key> option into
-						// wc_connect_options the next time that key is read, so writing one
-						// changes wc_connect_options too.
-						if ( self::is_legacy_grouped_option_name( $normalized_name ) && self::differs_from_stored_option( $normalized_name, $value ) ) {
 							$changes_tos = true;
 						}
 						break;
@@ -432,20 +432,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		}
 
 		/**
-		 * Whether a normalized option name is the legacy standalone form of a key that now
-		 * lives in wc_connect_options, such as wc_connect_tos_accepted.
-		 *
-		 * @param string $option_name Normalized option name.
-		 * @return bool
-		 */
-		private static function is_legacy_grouped_option_name( $option_name ) {
-			$prefix = 'wc_connect_';
-
-			return 0 === strpos( $option_name, $prefix )
-				&& in_array( substr( $option_name, strlen( $prefix ) ), WC_Connect_Options::get_option_names(), true );
-		}
-
-		/**
 		 * Sort array keys at every level, so values that differ only in key order compare equal.
 		 *
 		 * @param mixed $value Value to normalize.
@@ -459,26 +445,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			ksort( $value );
 
 			return array_map( array( __CLASS__, 'sort_keys_recursively' ), $value );
-		}
-
-		/**
-		 * Reduce an option name to the form the guard compares, or null when it is not ASCII.
-		 *
-		 * WooCommerce 11.1 lets an administrator write option names it does not allow-list on
-		 * a production site, and the database collation resolves " WC_Connect_Options" or
-		 * "ｗｃ_connect_options" to wc_connect_options. ASCII names are lowercased and
-		 * stripped to a-z, 0-9 and the underscore; non-ASCII names are left to the caller.
-		 *
-		 * @param int|string $name Option name as sent.
-		 * @return string|null
-		 */
-		private static function normalize_option_name( $name ) {
-			$name = (string) $name;
-			if ( preg_match( '/[^\x00-\x7F]/', $name ) ) {
-				return null;
-			}
-
-			return (string) preg_replace( '/[^a-z0-9_]/', '', strtolower( $name ) );
 		}
 
 		/**
