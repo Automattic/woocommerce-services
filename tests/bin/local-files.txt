@@ -1,0 +1,6 @@
+# This plugin's own files (E2E helpers and the legacy WP test installer).
+e2e-test-integration.js
+get-base-url.js
+install.sh
+wait-for-e2e-build.sh
+wc_rest_api_credentials.php
