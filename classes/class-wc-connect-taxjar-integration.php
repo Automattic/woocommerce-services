@@ -308,6 +308,12 @@ class WC_Connect_TaxJar_Integration {
 	private const NO_TAX_CHARGED_META_KEY = '_wc_connect_taxjar_no_tax_charged';
 
 	/**
+	 * The US taxes in TaxJar's answers, in the order their rows are saved: City at
+	 * priority 1, County at 2, Special at 3 and State at 4. See get_answered_rates().
+	 */
+	private const US_RATE_ORDER = array( 'city_tax_rate', 'county_tax_rate', 'special_tax_rate', 'state_sales_tax_rate' );
+
+	/**
 	 * The tax class each order line item was sent to TaxJar in.
 	 *
 	 * Recorded while the TaxJar request for an order is built and read back when the
@@ -1741,7 +1747,21 @@ class WC_Connect_TaxJar_Integration {
 			$address = Address::from_customer_shipping( WC()->customer );
 		}
 
-		return apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple() );
+		// Core only fires this filter with a customer object, and callbacks may require it
+		// (WooCommerce 11.4 registers one with two required parameters). With no customer
+		// (admin, REST, cron) only the base address gets here: pass an empty guest customer.
+		$customer = null === WC()->customer ? new WC_Customer() : WC()->customer;
+
+		/**
+		 * Filters the taxable address for a customer. WooCommerce core filter, fired here with
+		 * the same arguments as WC_Customer::get_taxable_address(), plus the street at index 4.
+		 *
+		 * @param array       $taxable_address Country, state, postcode, city and street.
+		 * @param WC_Customer $customer        The customer whose address is used.
+		 *
+		 * @since 3.0.0
+		 */
+		return apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
 	}
 
 	/**
@@ -3275,12 +3295,10 @@ class WC_Connect_TaxJar_Integration {
 					$tax_class = $this->backend_tax_classes[ $product_id ];
 				}
 
-				$_tax_rates = (array) $line_item;
-				$priority   = 1;
-				foreach ( $_tax_rates as $tax_rate_name => $tax_rate ) {
-					if ( 'combined_tax_rate' === $tax_rate_name || false === strpos( $tax_rate_name, '_tax_rate' ) ) {
-						continue;
-					}
+				// Each tax goes to the row of its place in the answered rates, the same for every
+				// answer whatever order TaxJar lists the taxes in (see get_answered_rates()).
+				$priority = 1;
+				foreach ( self::get_answered_rates( $line_item ) as $tax_rate_name => $tax_rate ) {
 					$rate_name = self::generate_itemized_tax_rate_name( $tax_rate_name, $to_country, $jurisdictions );
 
 					$rate_id = $this->create_or_update_tax_rate(
@@ -3301,12 +3319,9 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			// Add shipping tax rate.
-			$_tax_rates = isset( $taxjar_taxes->breakdown->shipping ) ? (array) $taxjar_taxes->breakdown->shipping : array();
+			$_tax_rates = isset( $taxjar_taxes->breakdown->shipping ) ? self::get_answered_rates( $taxjar_taxes->breakdown->shipping ) : array();
 			$priority   = 1;
 			foreach ( $_tax_rates as $tax_rate_name => $tax_rate ) {
-				if ( 'combined_tax_rate' === $tax_rate_name || false === strpos( $tax_rate_name, '_tax_rate' ) ) {
-					continue;
-				}
 				$rate_name = self::generate_itemized_tax_rate_name( $tax_rate_name, $to_country, $jurisdictions );
 
 				// Its own answer, not the highest: WooCommerce charges shipping what this row holds.
@@ -3341,6 +3356,39 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $taxes;
+	}
+
+	/**
+	 * The rates in a line of TaxJar's answer, by TaxJar key, in the order they are stored.
+	 *
+	 * Each rate is stored in the row of its place in this list: the first at priority 1,
+	 * the second at 2, and so on. So a tax has to get the same place in every answer with
+	 * the same taxes, whatever order TaxJar lists them in. TaxJar usually lists US taxes as
+	 * City, County, Special and State, but not always: one answer for Albany, NY listed
+	 * Special, County, City and State. Taken in that order, it renamed the City row to
+	 * "Special Tax", so orders showed their city tax under that name, and two lines in one
+	 * cart could put the same tax in two rows and charge it twice from the table.
+	 *
+	 * The US taxes come first, in their usual order, so the rows saved before keep their
+	 * priorities. Any other rate follows, sorted by key. The combined rate and anything
+	 * that is not a rate are left out.
+	 *
+	 * @param object|array $line A breakdown line of the answer: an item or shipping.
+	 * @return array<string, mixed> Rates by TaxJar key, such as `city_tax_rate`.
+	 */
+	private static function get_answered_rates( $line ) {
+		$rates = array();
+		foreach ( (array) $line as $name => $value ) {
+			if ( 'combined_tax_rate' === $name || false === strpos( (string) $name, '_tax_rate' ) ) {
+				continue;
+			}
+			$rates[ (string) $name ] = $value;
+		}
+
+		ksort( $rates, SORT_STRING );
+
+		// The usual US order first, with the answer's values; the other rates after them.
+		return array_replace( array_intersect_key( array_flip( self::US_RATE_ORDER ), $rates ), $rates );
 	}
 
 	/**
@@ -8089,11 +8137,8 @@ class WC_Connect_TaxJar_Integration {
 				return array();
 			}
 
-			// Same filter get_itemized_tax_rates() applies when it stores them.
-			foreach ( (array) $response_line as $name => $value ) {
-				if ( 'combined_tax_rate' === $name || false === strpos( $name, '_tax_rate' ) ) {
-					continue;
-				}
+			// In the order get_itemized_tax_rates() stores them, which is the order of the rate ids.
+			foreach ( self::get_answered_rates( $response_line ) as $value ) {
 				$percents[] = round( (float) $value * 100, 4 );
 			}
 		}
@@ -8135,10 +8180,7 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$has_rates = false;
-		foreach ( (array) $response_line as $name => $value ) {
-			if ( 'combined_tax_rate' === $name || false === strpos( $name, '_tax_rate' ) ) {
-				continue;
-			}
+		foreach ( self::get_answered_rates( $response_line ) as $value ) {
 			if ( 0.0 !== round( (float) $value * 100, 4 ) ) {
 				return true;
 			}
