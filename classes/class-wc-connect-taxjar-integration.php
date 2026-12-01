@@ -1861,6 +1861,7 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * As wc_save_order_items() does, only the shipping lines listed in shipping_method_id[]
 	 * are saved: each gets its posted shipping_method, or no method when none is posted.
+	 * Core unslashes each method again after parsing the form, so it is unslashed here too.
 	 * A method posted for a line that is not listed is not saved, so it is ignored here.
 	 *
 	 * @param WC_Order $order The order.
@@ -1878,7 +1879,7 @@ class WC_Connect_TaxJar_Integration {
 				if ( ! is_string( $listed_id ) && ! is_int( $listed_id ) ) {
 					continue;
 				}
-				$method                         = isset( $methods[ $listed_id ] ) ? wc_clean( $methods[ $listed_id ] ) : '';
+				$method                         = isset( $methods[ $listed_id ] ) ? wc_clean( wp_unslash( $methods[ $listed_id ] ) ) : '';
 				$posted[ absint( $listed_id ) ] = is_string( $method ) ? $method : '';
 			}
 		}

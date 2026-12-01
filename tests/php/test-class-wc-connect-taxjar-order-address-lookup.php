@@ -1263,6 +1263,31 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox Recalculate with a slashed local pickup method posted asks at the store, as core unslashes the method again and saves local pickup.
+	 */
+	public function test_recalculate_with_slashed_local_pickup_posted_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		// A hand-built request: the items string carries local%5C_pickup, which parse_str() reads as local\_pickup.
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'local\_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', current( $order->get_shipping_methods() )->get_method_id(), 'core saved the unslashed method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
 	 * @testdox Recalculate after changing a local pickup line to delivery in the form asks at the posted address.
 	 */
 	public function test_recalculate_with_method_changed_to_delivery_in_form_asks_at_posted_address() {
