@@ -27,12 +27,13 @@ on:
   # Rollout: give every open PR a status.
   workflow_dispatch:
 
-# Every write the check makes goes through the Issues API (comments and labels;
-# a pull request is an issue there) or the commit statuses API. It only reads
-# pull requests.
+# Comments and labels go through the Issues API (a pull request is an issue
+# there), statuses through the commit statuses API. On a pull request GitHub
+# refuses those comments and labels unless the token also has
+# pull-requests: write, so the check needs it although it never edits a PR.
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: write
   statuses: write
 
