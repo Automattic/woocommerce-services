@@ -81,9 +81,12 @@ This plugin relies on the following external services:
 * Fix   - Tax the products of a local pickup order at the store address when Recalculate is pressed on the order screen, as WooCommerce taxes the rest of the order. They were taxed at the customer's address, so an order with a discount fee could mix two rates and end up with the wrong tax. The same applies when taxes are based on the store address. A Block checkout pickup order is taxed at its pickup location.
 * Fix   - Stop adding $0 tax lines to orders and subscriptions for taxes that did not apply, such as "City Tax 0%" on a Michigan order or "State Tax 4%" with $0 on clothing under $110 in New York. Tax records showed a rate that was not charged. The tax charged at checkout does not change. On an unpaid order, a line that was $0 and gets an amount, or an item added to an order that was charged no tax, is now looked up with the tax service. A line discounted to $0 no longer records the tax it had before the discount, so the order's discount tax for that line is $0. Orders placed before this update keep their tax lines.
 * Fix   - Tax a discount added as a negative fee the way WooCommerce does when an unpaid order is edited through the REST API or the WooCommerce app. A new or changed discount fee, or one made taxable, now takes tax off each tax class by its share of the order, instead of taking the full rate off the whole discount, which left the order with too little tax.
+* Fix   - Keep each saved tax rate under the name of its own tax when the tax service lists the taxes in another order. A city tax could show on orders and in Analytics as "Special Tax", and a cart with two items could save one tax in two rates, so an order taxed from the saved rates, such as a REST API order or one placed while the tax service was down, was charged that tax twice.
 * Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
 * Fix   - Security update.
+* Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
 * Tweak - WordPress 7.2 Compatibility.
+* Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
