@@ -6557,9 +6557,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox At checkout, and on a new order with no id, a discount fee is left as WooCommerce splits it.
+	 * @testdox At checkout, and on a new order with no id (block checkout), a discount fee takes off only the tax that was charged: -10 x 0.80 / 30 = -0.266667.
 	 */
-	public function test_discount_fee_at_checkout_is_left_alone() {
+	public function test_discount_fee_at_checkout_takes_off_only_charged_tax() {
 		WC_Tax::_update_tax_rate(
 			$this->rate_id,
 			array(
@@ -6595,7 +6595,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			$this->stop_watching_discount_fee_split( $watch );
 		}
 		$this->assertEqualsWithDelta( array( $this->rate_id => -0.40 ), $watch['core'], 0.000001, 'checkout: WooCommerce split the fee' );
-		$this->assertEqualsWithDelta( $watch['core'], $watch['final'], 0.000001, 'checkout: the fee is not split again' );
+		// The order costs $30 and was charged $0.80, all on the line; the shipping paid nothing.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.266667 ), $watch['final'], 0.000001, 'checkout: the fee takes off only the charged tax' );
 
 		// A new order with no id, as block checkout totals it before saving.
 		$new = new WC_Order();
@@ -6624,7 +6625,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			$this->stop_watching_discount_fee_split( $watch );
 		}
 		$this->assertEqualsWithDelta( array( $this->rate_id => -0.40 ), $watch['core'], 0.000001, 'new order: WooCommerce split the fee' );
-		$this->assertEqualsWithDelta( $watch['core'], $watch['final'], 0.000001, 'new order: the fee is not split again' );
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.266667 ), $watch['final'], 0.000001, 'new order: the fee takes off only the charged tax' );
 	}
 
 	/**
