@@ -36,8 +36,10 @@ findings, not just distinct advisories. Build tools remain in `dependencies`, so
   webpack 5 and correctly identifying used loop variables.
 
 Native fetch is preserved, with an XHR fallback only when it is unavailable.
-Resolved root custom properties are removed after PostCSS processing to prevent
-styles from leaking outside the plugin. The CSS minifier retains its safe parser.
+All custom-property declarations are removed after PostCSS processing, including
+the Calypso `.color-scheme.is-*` blocks that trunk also shipped, to prevent styles
+from leaking outside the plugin. The bundle test checks that no unresolved
+`var()` references remain. The CSS minifier retains its safe parser.
 
 Node and React versions, public PHP APIs, hooks, script handles, shipping gates
 and persisted site state do not change. Multisite merchant flows were not tested.

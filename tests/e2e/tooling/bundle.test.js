@@ -80,7 +80,7 @@ it( 'keeps the test-label UI hidden when shipping is disabled', async () => {
 	expect( await page.$( '.print-test-label__paper-size' ) ).toBeNull();
 } );
 
-it( 'does not emit custom property declarations in any CSS asset', () => {
+it( 'does not emit custom property declarations or references in any CSS asset', () => {
 	const cssFiles = fs.readdirSync( dist, { recursive: true } ).filter( name => name.endsWith( '.css' ) );
 	expect( cssFiles.length ).toBeGreaterThan( 0 );
 	for ( const name of cssFiles ) {
@@ -88,5 +88,6 @@ it( 'does not emit custom property declarations in any CSS asset', () => {
 		expect( css ).not.toMatch( /:root\s*\{/ );
 		// Includes the Calypso `.color-scheme.is-*` blocks, which sit outside `.wcc-root`.
 		expect( css ).not.toMatch( /[{;]\s*--[\w-]+\s*:/ );
+		expect( css ).not.toMatch( /var\(\s*--/ );
 	}
 } );

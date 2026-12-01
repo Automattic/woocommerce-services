@@ -35,9 +35,10 @@ const cssLoaders = [
 					customProperties( { preserve: false } ),
 					{
 						postcssPlugin: 'remove-resolved-custom-properties',
-						// postcss-custom-properties 8 dropped every declaration with `preserve: false`;
-						// 15 keeps them. Every var() is resolved by now, so they only leak global names
-						// (`:root`, `.color-scheme.is-*`) onto admin pages. Ordinary styles are kept.
+						// postcss-custom-properties 8 removed only `:root`/`html` declarations;
+						// 15 keeps them. Remove all custom properties, including the Calypso
+						// `.color-scheme.is-*` blocks that trunk also shipped, to prevent global leaks.
+						// The bundle test checks that no unresolved var() references remain.
 						OnceExit( root ) {
 							root.walkDecls( /^--/, declaration => {
 								const rule = declaration.parent;
