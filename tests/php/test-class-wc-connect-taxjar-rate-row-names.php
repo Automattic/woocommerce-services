@@ -18,6 +18,10 @@
  * The store and the customer are in Albany, NY 12207. There the County and State rates
  * are 4% each and City and Special are 0%. Clothing under $110 has no State tax, so the
  * shirt is answered at County 4% only.
+ *
+ * A rate answered at 0% gets no row and leaves an existing row as it is (WOOTAX-416).
+ * So City and Special get no row here, and each tax that does is saved at the priority
+ * of its place among the US taxes: County at 2 and State at 4.
  */
 class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
@@ -327,19 +331,18 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The rows an answer in the usual order writes: City, County, Special and State at
-	 * priorities 1 to 4. Rows saved before this keep their priorities.
+	 * The rows an answer in the usual order writes: each tax at the priority of its place
+	 * among City, County, Special and State, so County at 2 and State at 4. Rows saved
+	 * before this keep their priorities. City and Special are answered at 0% and get no row.
 	 */
-	public function test_answer_in_the_usual_order_writes_city_county_special_state_at_priorities_1_to_4() {
+	public function test_answer_in_the_usual_order_writes_each_tax_at_its_usual_priority() {
 		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => self::coat_in_the_usual_order() ) ) ), array( 'coat' ) );
 
 		$rows = $this->rows_by_name();
 
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => array( 1, 0.0 ),
 				'ALBANY ALBANY : County Tax'      => array( 2, 4.0 ),
-				'ALBANY ALBANY : Special Tax'     => array( 3, 0.0 ),
 				'ALBANY ALBANY : State Sales Tax' => array( 4, 4.0 ),
 			),
 			array_map(
@@ -377,16 +380,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 	/**
 	 * The first answer for an address in another order saves the taxes at the same
-	 * priorities as one in the usual order.
+	 * priorities as one in the usual order. Taken in the answer's order, County would
+	 * be at 3.
 	 */
 	public function test_first_answer_in_another_order_saves_the_taxes_at_their_usual_priorities() {
 		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => self::coat_as_answered() ) ) ), array( 'coat' ) );
 
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => 1,
 				'ALBANY ALBANY : County Tax'      => 2,
-				'ALBANY ALBANY : Special Tax'     => 3,
 				'ALBANY ALBANY : State Sales Tax' => 4,
 			),
 			wp_list_pluck( $this->rows_by_name(), 'priority' )
@@ -401,7 +403,8 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	 * Before, the shirt's answer renamed the County row at priority 3 to "City Tax" and
 	 * the City row at priority 2 to "County Tax", and the coat's renamed them back.
 	 *
-	 * The shirt still lowers the State row to 0%, as before: that is WOOTAX-416.
+	 * The shirt's State 0% leaves the State row at 4% (WOOTAX-416), and its 0% City and
+	 * Special add no row.
 	 */
 	public function test_albany_answers_in_two_orders_keep_one_row_per_tax() {
 		$answers = array(
@@ -411,7 +414,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
 		$after_coat = $this->rows_by_name();
-		$this->assertCount( 4, $after_coat );
+		$this->assertCount( 2, $after_coat );
 		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
 
 		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
@@ -419,7 +422,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		$this->assertSame( wp_list_pluck( $after_coat, 'id' ), wp_list_pluck( $after_shirt, 'id' ), 'The shirt moved a tax to another row.' );
 		$this->assertSame( wp_list_pluck( $after_coat, 'priority' ), wp_list_pluck( $after_shirt, 'priority' ) );
 		$this->assertSame( 4.0, $after_shirt['ALBANY ALBANY : County Tax']['rate'] );
-		$this->assertSame( 0.0, $after_shirt['ALBANY ALBANY : City Tax']['rate'] );
+		$this->assertSame( 4.0, $after_shirt['ALBANY ALBANY : State Sales Tax']['rate'] );
 
 		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
 		$this->assertSame( $after_coat, $this->rows_by_name() );
@@ -444,17 +447,18 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		$rows = $this->rows_by_name();
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => 0.0,
 				'ALBANY ALBANY : County Tax'      => 4.0,
-				'ALBANY ALBANY : Special Tax'     => 0.0,
 				'ALBANY ALBANY : State Sales Tax' => 4.0,
 			),
 			wp_list_pluck( $rows, 'rate' )
 		);
 		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
 
-		// Both lines point at the same rows, and each is charged its own answer under the right names.
-		$this->assertSame( $taxes['rate_ids'][ $this->line_id( 'coat' ) ], $taxes['rate_ids'][ $this->line_id( 'shirt' ) ] );
+		// The shirt points at the coat's County row and has no State rate id, as its State
+		// was answered at 0%. Each line is charged its own answer under the right names.
+		$coat_rate_ids = $taxes['rate_ids'][ $this->line_id( 'coat' ) ];
+		$this->assertSame( array( 1, 3 ), array_keys( $coat_rate_ids ) );
+		$this->assertSame( array( 1 => $coat_rate_ids[1] ), $taxes['rate_ids'][ $this->line_id( 'shirt' ) ] );
 		$this->assertSame(
 			array(
 				'ALBANY ALBANY : County Tax'      => 4.0,
@@ -518,9 +522,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => 1,
 				'ALBANY ALBANY : County Tax'      => 2,
-				'ALBANY ALBANY : Special Tax'     => 3,
 				'ALBANY ALBANY : State Sales Tax' => 4,
 				'ALBANY ALBANY : Country Tax'     => 5,
 			),
@@ -539,9 +541,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => array( 1, 0.0 ),
 				'ALBANY ALBANY : County Tax'      => array( 2, 4.0 ),
-				'ALBANY ALBANY : Special Tax'     => array( 3, 0.0 ),
 				'ALBANY ALBANY : State Sales Tax' => array( 4, 4.0 ),
 			),
 			array_map(
