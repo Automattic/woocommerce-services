@@ -20,11 +20,12 @@
 
 ## Runtime Compatibility
 - CRITICAL: Always run `source ~/.nvm/nvm.sh && nvm use` before any command that invokes Node (e.g., `npm install`, `npm run`, `git push` — the pre-push hook runs `npm test`). Without this, tests will fail with Node version incompatibilities.
-- The pinned runtime is `.nvmrc` (`24.21.0`). Verified on 24: `npm ci`, eslint, the production build and the full jest suite, with output byte-identical to Node 18.
-- The e2e stack installs with everything else and runs on the `.nvmrc` runtime. Two things make that possible, and both are easy to undo by accident: `@automattic/puppeteer-utils` is replaced through `overrides` by a prebuilt copy in `tests/e2e/vendor/puppeteer-utils/` (upstream is a git dependency whose postinstall builds itself with unpinned babel and fails on Node 12+), and `.npmrc` sets `legacy-peer-deps` because `jest-puppeteer` 4 declares puppeteer <3 while the suite runs puppeteer 13. Do not move these packages into a nested `package.json`: `@woocommerce/e2e-environment` finds the project root by splitting its own install path on `node_modules`, so `wc-e2e` only works when it is installed at the repository root.
+- The pinned runtime is `.nvmrc` (`24.21.0`). Run installation, lint, builds and tests on that runtime.
+- The e2e stack installs with everything else and runs on the `.nvmrc` runtime. Two things make that possible, and both are easy to undo by accident: `@automattic/puppeteer-utils` is replaced through `overrides` by a prebuilt copy in `tests/e2e/vendor/puppeteer-utils/` (upstream is a git dependency whose postinstall builds itself with unpinned babel and fails on Node 12+), and `.npmrc` sets `legacy-peer-deps` because legacy packages still declare older peer ranges while the suite runs Jest 30 and Puppeteer 25. Do not move these packages into a nested `package.json`: `@woocommerce/e2e-environment` finds the project root by splitting its own install path on `node_modules`, so `wc-e2e` only works when it is installed at the repository root.
 - The `wp-calypso` submodule has been removed. The ~90 modules that were actually reachable from it are vendored under `client/calypso/`, `assets/stylesheets/shared/`, `tasks/babel/` and `tasks/eslint/`; see `client/calypso/README.md`. Jest resolves modules in the same order webpack does (`client/calypso-stubs/` before `client/calypso/`), so tests exercise the code that ships.
 - MUST NOT perform incidental Node/toolchain upgrades while making feature or bugfix changes.
-- Styles compile with dart-sass. The webpack scripts set `NODE_OPTIONS=--openssl-legacy-provider` because webpack 4 hardcodes an md4 hash that OpenSSL 3 removed; dropping that flag requires webpack 5.
+- Styles compile with dart-sass and PostCSS 8 through webpack 5. No OpenSSL legacy-provider flag is needed.
+- Puppeteer tests use `NODE_OPTIONS=--experimental-vm-modules` for Puppeteer 25's ESM dependencies. `npm run test:e2e-tooling` checks the browser helpers without a WordPress server. Install the browser first with `npx puppeteer browsers install chrome`.
 
 ## Common Commands
 ```bash
@@ -60,32 +61,42 @@ npm run env:start && npm run test:e2e-playwright:local   # Playwright E2E (see b
   and a host client is never used.
 - `composer test:setup` installs/repairs every missing component; for a full rebuild that
   also wipes the DB volume run `bash tests/bin/install-wc-tests.sh --force`.
-- WP/WC are installed under the system temp dir (honors `TMPDIR`) and are shared with the
-  other WooCommerce extensions' suites on the machine. A lock in `tests/bin/shared-trees.sh`
+- WP/WC are installed under the system temp dir (honors `TMPDIR`), or on macOS under
+  `${XDG_CACHE_HOME:-~/.cache}/wc-test-env/`, where macOS does not delete them. They are
+  shared with the other WooCommerce extensions' suites on the machine. A lock in `tests/bin/shared-trees.sh`
   coordinates changes to them, so several plugins can run their suites at the same time.
   Each run writes this checkout's own `tests/.wp-tests-config.php` (gitignored), which the
   bootstrap loads through `WP_TESTS_CONFIG_FILE_PATH`, so a run never uses another
-  plugin's DB. `vendor/bin/phpunit` by hand reads that file, but it uses the default trees.
-  After a pinned run, first export `WC_DEVELOP_DIR`, `WP_CORE_DIR` and `WP_TESTS_DIR` with
-  the `WC`, `WP` and `WP tests` paths `composer test` prints in its `==> Running PHPUnit`
-  line. In a checkout where `composer test` never ran, the file is missing and a hand run
-  stops and says so (outside CI, which uses the shared file).
+  plugin's DB. `vendor/bin/phpunit` by hand reads that file, but it uses the trees in the
+  system temp dir. On macOS, or after a pinned run, first export `WC_DEVELOP_DIR`,
+  `WP_CORE_DIR` and `WP_TESTS_DIR` with the `WC`, `WP` and `WP tests` paths `composer test`
+  prints in its `==> Running PHPUnit` line. Without them, a hand run on macOS uses the old
+  trees in the temp dir, or, when macOS has deleted them, prints `Could not determine test
+  root directory` and exits 0 without running a test. With them, in a checkout where
+  `composer test` never ran, the file is missing and a hand run stops and says so (outside
+  CI, which uses the shared file).
 - To run a second checkout of this plugin at the same time, override the compose name and
   ports: `WC_TEST_COMPOSE_PROJECT=wcservices_test2 WC_TEST_DB_PORT=4417
-  WC_TEST_ADMINER_PORT=8063 composer test`.
+  WC_TEST_ADMINER_PORT=8063 composer test`. Without them, a second run on the same DB
+  stops with exit code 75 while the first one runs (`WC_TEST_DB_WAIT=1` waits instead).
+- `bash tests/bin/run-tests.sh --prune` lists the shared trees, and `--prune --go` deletes
+  the ones no run used for more than 30 days. On macOS it looks only in
+  `${XDG_CACHE_HOME:-~/.cache}/wc-test-env/`: delete the trees older versions left in
+  `$TMPDIR` by hand.
 - PHPUnit needs no Node. The installer does not build WooCommerce's JS, so the plugin's
   pinned Node (`.nvmrc` = 24.21.0) does not matter for `composer test`.
 - By default the installer clones the **latest** WooCommerce release, whereas CI tests
   the 3 latest WC minors — so a local `composer test` can run against a different WC than
   the merge gate. To test a specific version, pin it: `WC_VERSION=9.4.0 composer test`
   (`EXPECTED_WP_VERSION` pins WordPress the same way). A pinned version gets its own trees
-  under `$TMPDIR/wc-test-trees/`, so the default trees are left alone.
+  under `wc-test-trees/` in the tree folder above, so the default trees are left alone.
 - The test-env scripts in `tests/bin/` (`run-tests.sh`, `check-test-env.sh`,
   `install-wc-tests.sh`, `test-config.sh`, `shared-trees.sh`) are vendored copies of the
   canonical scripts in `woocommerce/escargot-dev-environment` (`tools/phpunit-test-env/`),
   pinned by `tests/bin/test-env.sha256`. Do not edit them here: the
   `Test-env scripts identity` workflow fails on any local change. Change them upstream and
-  copy the new version in with `manifest.sh vendor`.
+  copy the new version in with `manifest.sh vendor`. `tests/bin/local-files.txt` names this
+  plugin's own files in `tests/bin/`, so that workflow does not warn about them.
 
 ## Linting (PHPCS) — split by concern
 The PHPCS ruleset is split into concern-specific files, all importing `.phpcs.common.xml` (shared file/exclude/arg/config). Run `check-all` (the `phpcs.xml.dist` aggregator) before pushing, or a single scope while iterating:

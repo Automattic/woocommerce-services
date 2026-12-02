@@ -40,6 +40,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	private $rate_id;
 
 	/**
+	 * How many requests the tax service got in this test.
+	 *
+	 * @var int
+	 */
+	private $tax_service_requests = 0;
+
+	/**
 	 * Products created for the fixture, deleted on tear down.
 	 *
 	 * @var WC_Product[]
@@ -70,7 +77,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 
 		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
 		// Nothing here is about TaxJar's answer: a lookup that does run finds it unreachable.
-		$api_client->method( 'proxy_request' )->willReturn( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) );
+		$this->tax_service_requests = 0;
+		$api_client->method( 'proxy_request' )->willReturnCallback(
+			function () {
+				++$this->tax_service_requests;
+				return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+			}
+		);
 		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
 		$tracks = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
 
@@ -116,6 +129,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		remove_all_filters( 'woocommerce_get_order_item_classname' );
 		delete_option( WC_Connect_TaxJar_Integration::OPTION_NAME );
 		delete_option( 'woocommerce_calc_taxes' );
+		delete_option( 'woocommerce_tax_round_at_subtotal' );
 		wc_get_container()->reset_replacement( Automattic\WooCommerce\Internal\Tax\TaxRateDataStore::class );
 
 		parent::tear_down();
@@ -2212,6 +2226,1150 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Fee lines and, when asked, every product line sent again with its product id, as
+	 * the WooCommerce apps send each edit.
+	 *
+	 * @param WC_Order $order       Order.
+	 * @param array    $fee_lines   Fee lines to send.
+	 * @param bool     $resend_all  Whether to send every product line again too.
+	 * @return array REST request body.
+	 */
+	private function fee_edit_body( WC_Order $order, array $fee_lines, $resend_all ) {
+		$body = array( 'fee_lines' => $fee_lines );
+
+		if ( $resend_all ) {
+			$body['line_items'] = array();
+			foreach ( $order->get_items() as $item_id => $item ) {
+				$body['line_items'][] = array(
+					'id'         => $item_id,
+					'product_id' => $item->get_product_id(),
+					'quantity'   => $item->get_quantity(),
+				);
+			}
+		}
+
+		return $body;
+	}
+
+	/**
+	 * How an edit reaches the order: the fee alone, or with every line sent again.
+	 *
+	 * @return array
+	 */
+	public function provide_fee_edit_senders() {
+		return array(
+			'REST update of the fee'             => array( false ),
+			'app edit that sends every line too' => array( true ),
+		);
+	}
+
+	/**
+	 * @testdox A negative fee changed on an unpaid order is split across the order's tax classes again.
+	 *
+	 * @dataProvider provide_fee_edit_senders
+	 *
+	 * @param bool $resend_all Whether every product line is sent again.
+	 */
+	public function test_changed_negative_fee_is_split_across_classes( $resend_all ) {
+		$fixture = $this->create_placed_order_with_negative_fee();
+		$std     = $this->rate_id;
+		$reduced = $fixture['reduced_rate_id'];
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			$this->fee_edit_body(
+				$fixture['order'],
+				array(
+					array(
+						'id'    => $fixture['fee'],
+						'total' => '-10.00',
+					),
+				),
+				$resend_all
+			)
+		);
+
+		// A is $10 of the $30 the order's products cost, R $20. So -$3.333333 of the fee
+		// at Standard's 6% and -$6.666667 at Reduced rate's 2%, not rounded per share.
+		$this->assertEqualsWithDelta(
+			array(
+				$std     => -0.20,
+				$reduced => -0.133333,
+			),
+			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
+			0.000001,
+			'the fee is split as WooCommerce splits it'
+		);
+		$this->assertEqualsWithDelta( array( $std => 0.60 ), $this->item_taxes_by_rate( $order, $fixture['a'] ), 0.001, 'A keeps its tax' );
+		$this->assertEqualsWithDelta( array( $reduced => 0.40 ), $this->item_taxes_by_rate( $order, $fixture['r'] ), 0.001, 'R keeps its tax' );
+		$this->assertEqualsWithDelta( 0.67, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.40 Standard + 0.27 Reduced rate' );
+		$this->assertEqualsWithDelta( 20.67, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 10 + 0.67' );
+
+		$percents = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$percents[ (int) $tax_line->get_rate_id() ] = (float) $tax_line->get_rate_percent();
+		}
+		$this->assertEqualsWithDelta(
+			array(
+				$std     => 6.0,
+				$reduced => 2.0,
+			),
+			$percents,
+			0.0001,
+			'the tax lines keep the rates the order was sold at'
+		);
+	}
+
+	/**
+	 * @testdox A negative fee moved to another tax class on an unpaid order keeps its split tax.
+	 */
+	public function test_negative_fee_moved_to_other_class_keeps_its_split_tax() {
+		$fixture = $this->create_placed_order_with_negative_fee();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'        => $fixture['fee'],
+						'tax_class' => 'reduced-rate',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['fee'] )->get_tax_class() );
+		// WooCommerce splits a negative fee by the order's classes, not by its own.
+		$this->assertEqualsWithDelta(
+			array(
+				$this->rate_id              => -0.12,
+				$fixture['reduced_rate_id'] => -0.08,
+			),
+			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
+			0.001
+		);
+		$this->assertEqualsWithDelta( 0.80, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 24.80, (float) $order->get_total(), 0.001, 'order total' );
+	}
+
+	/**
+	 * @testdox A negative fee moved to another tax class and changed on an unpaid order is split again.
+	 */
+	public function test_negative_fee_moved_and_changed_is_split_again() {
+		$fixture = $this->create_placed_order_with_negative_fee();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'        => $fixture['fee'],
+						'tax_class' => 'reduced-rate',
+						'total'     => '-9.00',
+					),
+				),
+			)
+		);
+
+		// A is $10 of $30, R $20: -$3 of the fee at Standard's 6%, -$6 at Reduced rate's 2%.
+		$this->assertEqualsWithDelta(
+			array(
+				$this->rate_id              => -0.18,
+				$fixture['reduced_rate_id'] => -0.12,
+			),
+			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
+			0.000001,
+			'the fee is split by the order\'s classes, not taxed in its new one'
+		);
+		$this->assertEqualsWithDelta( 0.70, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 + 0.40 - 0.18 - 0.12' );
+		$this->assertEqualsWithDelta( 21.70, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 9 + 0.70' );
+	}
+
+	/**
+	 * @testdox A negative fee changed to add to an unpaid order is taxed at its own class's rate only.
+	 */
+	public function test_negative_fee_made_positive_takes_only_its_class_rate() {
+		$fixture = $this->create_placed_order_with_negative_fee();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'    => $fixture['fee'],
+						'total' => '6.00',
+					),
+				),
+			)
+		);
+
+		// The fee is Standard: $6 at 6% = 0.36. It no longer takes a share of R's class.
+		$this->assertEqualsWithDelta( array( $this->rate_id => 0.36 ), $this->item_taxes_by_rate( $order, $fixture['fee'] ), 0.001 );
+		$this->assertEqualsWithDelta( 1.36, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 + 0.40 + 0.36' );
+		$this->assertEqualsWithDelta( 37.36, (float) $order->get_total(), 0.001, 'order total: 10 + 20 + 6 + 1.36' );
+	}
+
+	/**
+	 * @testdox A negative fee changed on a paid order keeps the tax it was charged.
+	 */
+	public function test_changed_negative_fee_keeps_charged_tax_on_paid_order() {
+		$fixture = $this->create_placed_order_with_negative_fee();
+		$this->pay_order( $fixture['order'] );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'    => $fixture['fee'],
+						'total' => '-10.00',
+					),
+				),
+			)
+		);
+
+		$this->assertEqualsWithDelta(
+			array(
+				$this->rate_id              => -0.12,
+				$fixture['reduced_rate_id'] => -0.08,
+			),
+			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
+			0.001,
+			'the fee keeps the tax it was charged'
+		);
+		$this->assertEqualsWithDelta( 0.80, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertTrue( $this->has_kept_tax_note( $order ) );
+
+		// The note's estimate splits the fee too: 0.60 + 0.40 - 0.20 - 0.13.
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax for the order as it is now: $0.67. Difference: -$0.13.', $notes[0] );
+	}
+
+	/**
+	 * Build a placed order with a taxed line and a line that pays no tax:
+	 *
+	 *   Product A (Standard)   $10.00  tax 0.60 (6%)
+	 *   Product Z              $20.00  no tax: in the Zero rate class, or not taxable
+	 *   Discount fee           -$10.00 not taxable, no tax (only when $untaxed_fee is true)
+	 *   ---------------------------------------------------
+	 *   cart tax 0.60, no shipping
+	 *
+	 * @param string $z_kind      'zero-rate' for a Zero rate product, 'none' for a product that is not taxable.
+	 * @param bool   $untaxed_fee Whether the order has the fee.
+	 * @return array{order: WC_Order, a: int, z: int, fee: int|null}
+	 */
+	private function create_placed_order_with_untaxed_line( $z_kind, $untaxed_fee = false ) {
+		$order = wc_create_order();
+		$order->set_billing_country( 'US' );
+		$order->set_billing_state( 'CO' );
+		$order->set_billing_postcode( '80202' );
+		$order->set_billing_city( 'Denver' );
+
+		$z = $this->create_product( '20', 'zero-rate' === $z_kind ? 'zero-rate' : '' );
+		if ( 'none' === $z_kind ) {
+			$z->set_tax_status( 'none' );
+			$z->save();
+		}
+
+		$a_id = $order->add_product( $this->create_product( '10' ), 1 );
+		$z_id = $order->add_product( $z, 1 );
+
+		$order->get_item( $a_id, false )->set_taxes(
+			array(
+				'total'    => array( $this->rate_id => '0.6' ),
+				'subtotal' => array( $this->rate_id => '0.6' ),
+			)
+		);
+
+		$fee = null;
+		if ( $untaxed_fee ) {
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( 'Discount' );
+			$fee->set_tax_class( '' );
+			$fee->set_tax_status( 'none' );
+			$fee->set_total( '-10' );
+			$order->add_item( $fee );
+		}
+
+		$tax_line = new WC_Order_Item_Tax();
+		$tax_line->set_rate_id( $this->rate_id );
+		$tax_line->set_rate_code( 'US-CO-CO TAX-1' );
+		$tax_line->set_label( 'CO Tax' );
+		$tax_line->set_rate_percent( 6.0 );
+		$tax_line->set_compound( false );
+		$tax_line->set_tax_total( 0.6 );
+		$tax_line->set_shipping_tax_total( 0 );
+		$order->add_item( $tax_line );
+
+		$order->set_cart_tax( 0.6 );
+		$order->set_total( ( $untaxed_fee ? 20 : 30 ) + 0.6 );
+		$order->set_status( 'on-hold' );
+		$order->save();
+		$this->forget_created_in_request();
+
+		return array(
+			'order' => $order,
+			'a'     => $a_id,
+			'z'     => $z_id,
+			'fee'   => $fee ? $fee->get_id() : null,
+		);
+	}
+
+	/**
+	 * A line that pays no tax: in the Zero rate class, or not taxable.
+	 *
+	 * @return array
+	 */
+	public function provide_untaxed_line_kinds() {
+		return array(
+			'Zero rate product'   => array( 'zero-rate' ),
+			'product not taxable' => array( 'none' ),
+		);
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order is split across the order's lines, and an untaxed line takes its share untaxed.
+	 *
+	 * @dataProvider provide_untaxed_line_kinds
+	 *
+	 * @param string $z_kind See create_placed_order_with_untaxed_line().
+	 */
+	public function test_new_negative_fee_is_split_across_lines( $z_kind ) {
+		$fixture = $this->create_placed_order_with_untaxed_line( $z_kind );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Discount',
+						'total'      => '-10.00',
+						'tax_status' => 'taxable',
+						'tax_class'  => '',
+					),
+				),
+			)
+		);
+
+		$fees   = $order->get_fees();
+		$fee_id = reset( $fees )->get_id();
+
+		// A is $10 of $30: -$3.33 of the fee at 6%. Z's -$6.67 share pays no tax.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.20 ), $this->item_taxes_by_rate( $order, $fee_id ), 0.001 );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 - 0.20' );
+		$this->assertEqualsWithDelta( 20.40, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 10 + 0.40' );
+		$this->assertFalse( $this->has_untaxed_note( $order ), 'the fee is taxed, so no note says it was not' );
+	}
+
+	/**
+	 * @testdox A negative fee made taxable on an unpaid order is split across the order's lines.
+	 */
+	public function test_negative_fee_made_taxable_is_split_across_lines() {
+		$fixture = $this->create_placed_order_with_untaxed_line( 'zero-rate', true );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'         => $fixture['fee'],
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( 'taxable', $order->get_item( $fixture['fee'] )->get_tax_status() );
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.20 ), $this->item_taxes_by_rate( $order, $fixture['fee'] ), 0.001 );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 - 0.20' );
+		$this->assertEqualsWithDelta( 20.40, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 10 + 0.40' );
+	}
+
+	/**
+	 * Build a placed order on which nothing was taxed, as TaxJar leaves an order of only
+	 * exempt products: each line keeps the rate id at $0, and the tax line still shows
+	 * the rate's 6%.
+	 *
+	 *   Product A (Standard)   $10.00  tax 0 (exempt)
+	 *   Product B (Standard)   $20.00  tax 0 (exempt)
+	 *   Discount fee           -$6.00  tax 0
+	 *   ---------------------------------------------------
+	 *   cart tax 0, no shipping
+	 *
+	 * @return array{order: WC_Order, fee: int}
+	 */
+	private function create_placed_exempt_order_with_negative_fee() {
+		$order = wc_create_order();
+		$order->set_billing_country( 'US' );
+		$order->set_billing_state( 'CO' );
+		$order->set_billing_postcode( '80202' );
+		$order->set_billing_city( 'Denver' );
+
+		foreach ( array( '10', '20' ) as $price ) {
+			$item_id = $order->add_product( $this->create_product( $price ), 1 );
+			$order->get_item( $item_id, false )->set_taxes(
+				array(
+					'total'    => array( $this->rate_id => '0' ),
+					'subtotal' => array( $this->rate_id => '0' ),
+				)
+			);
+		}
+
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_name( 'Discount' );
+		$fee->set_tax_class( '' );
+		$fee->set_tax_status( 'taxable' );
+		$fee->set_total( '-6' );
+		$fee->set_taxes( array( 'total' => array( $this->rate_id => '0' ) ) );
+		$order->add_item( $fee );
+
+		$tax_line = new WC_Order_Item_Tax();
+		$tax_line->set_rate_id( $this->rate_id );
+		$tax_line->set_rate_code( 'US-CO-CO TAX-1' );
+		$tax_line->set_label( 'CO Tax' );
+		$tax_line->set_rate_percent( 6.0 );
+		$tax_line->set_compound( false );
+		$tax_line->set_tax_total( 0 );
+		$tax_line->set_shipping_tax_total( 0 );
+		$order->add_item( $tax_line );
+
+		$order->set_cart_tax( 0 );
+		$order->set_total( 24 );
+		$order->set_status( 'on-hold' );
+		$order->save();
+		$this->forget_created_in_request();
+
+		return array(
+			'order' => $order,
+			'fee'   => $fee->get_id(),
+		);
+	}
+
+	/**
+	 * A negative fee changed to -$10, or a new -$10 fee.
+	 *
+	 * @return array
+	 */
+	public function provide_negative_fee_edits() {
+		return array(
+			'fee changed' => array( 'changed' ),
+			'fee added'   => array( 'added' ),
+		);
+	}
+
+	/**
+	 * @testdox A negative fee on an unpaid order takes no tax off at a rate the order's items paid nothing under.
+	 *
+	 * @dataProvider provide_negative_fee_edits
+	 *
+	 * @param string $edit 'changed' or 'added'.
+	 */
+	public function test_negative_fee_takes_no_tax_off_where_items_paid_none( $edit ) {
+		$fixture = $this->create_placed_exempt_order_with_negative_fee();
+
+		$fee_line = 'changed' === $edit
+			? array(
+				'id'    => $fixture['fee'],
+				'total' => '-10.00',
+			)
+			: array(
+				'name'       => 'New discount',
+				'total'      => '-10.00',
+				'tax_status' => 'taxable',
+				'tax_class'  => '',
+			);
+
+		$order = $this->rest_update( $fixture['order']->get_id(), array( 'fee_lines' => array( $fee_line ) ) );
+
+		// Neither product paid tax at the 6% rate, so no share of the fee takes tax off.
+		foreach ( $order->get_fees() as $fee ) {
+			$this->assertSame( array(), $this->item_taxes_by_rate( $order, $fee->get_id() ), $fee->get_name() . ' takes no tax off' );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'the order\'s tax stays at $0, not below' );
+		$this->assertEqualsWithDelta( 'changed' === $edit ? 20.0 : 14.0, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - the fees' );
+	}
+
+	/**
+	 * Build a placed order with $10 of shipping, for the shipping share of a negative fee.
+	 *
+	 * Each line is array( price, tax class, taxes by rate id ). The shipping is taxed at
+	 * $shipping_taxes (none: untaxed, as Colorado leaves shipping). Each tax line is
+	 * array( rate id, percent ); its totals come from the lines and the shipping. Rows the
+	 * order was taxed at may since have changed in the table: the test sets the table.
+	 *
+	 * @param array $lines          Product lines.
+	 * @param array $shipping_taxes Shipping tax by rate id.
+	 * @param array $tax_lines      The order's tax lines.
+	 * @param array $address        Country, state, postcode and city. Default Denver, CO.
+	 * @return array{order: WC_Order, lines: int[], shipping: int}
+	 */
+	private function create_placed_order_with_shipping( array $lines, array $shipping_taxes, array $tax_lines, array $address = array( 'US', 'CO', '80202', 'Denver' ) ) {
+		// Shipping in the Standard class, as the plugin sets it.
+		update_option( 'woocommerce_shipping_tax_class', '' );
+
+		$order = wc_create_order();
+		foreach ( array( 'billing', 'shipping' ) as $type ) {
+			$order->{"set_{$type}_country"}( $address[0] );
+			$order->{"set_{$type}_state"}( $address[1] );
+			$order->{"set_{$type}_postcode"}( $address[2] );
+			$order->{"set_{$type}_city"}( $address[3] );
+		}
+
+		$cart_by_rate = array();
+		$line_ids     = array();
+		$net          = 10.0;
+		foreach ( $lines as $line ) {
+			$item_id = $order->add_product( $this->create_product( $line[0], $line[1] ), 1 );
+			$order->get_item( $item_id, false )->set_taxes(
+				array(
+					'total'    => $line[2],
+					'subtotal' => $line[2],
+				)
+			);
+			foreach ( $line[2] as $rate_id => $tax ) {
+				$cart_by_rate[ $rate_id ] = ( $cart_by_rate[ $rate_id ] ?? 0.0 ) + (float) $tax;
+			}
+			$line_ids[] = $item_id;
+			$net       += (float) $line[0];
+		}
+
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '10' );
+		$shipping->set_taxes( array( 'total' => $shipping_taxes ) );
+		$order->add_item( $shipping );
+
+		foreach ( $tax_lines as $line ) {
+			$tax_line = new WC_Order_Item_Tax();
+			$tax_line->set_rate_id( $line[0] );
+			$tax_line->set_rate_code( 'US-RATE-' . $line[0] );
+			$tax_line->set_label( 'Tax ' . $line[1] . '%' );
+			$tax_line->set_rate_percent( $line[1] );
+			$tax_line->set_compound( false );
+			$tax_line->set_tax_total( $cart_by_rate[ $line[0] ] ?? 0 );
+			$tax_line->set_shipping_tax_total( $shipping_taxes[ $line[0] ] ?? 0 );
+			$order->add_item( $tax_line );
+		}
+
+		$order->set_shipping_total( '10' );
+		$order->set_cart_tax( array_sum( $cart_by_rate ) );
+		$order->set_shipping_tax( array_sum( array_map( 'floatval', $shipping_taxes ) ) );
+		$order->set_total( $net + array_sum( $cart_by_rate ) + array_sum( array_map( 'floatval', $shipping_taxes ) ) );
+		$order->set_status( 'on-hold' );
+		$order->save();
+		$this->forget_created_in_request();
+
+		$shipping_ids = array_keys( $order->get_shipping_methods() );
+
+		return array(
+			'order'    => $order,
+			'lines'    => $line_ids,
+			'shipping' => (int) reset( $shipping_ids ),
+		);
+	}
+
+	/**
+	 * A tax rate row for the Reduced rate class in Colorado.
+	 *
+	 * @param string $percent The row's rate in the table.
+	 * @return int Rate id.
+	 */
+	private function insert_reduced_rate_row( $percent = '0.0000' ) {
+		return WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => $percent,
+				'tax_rate_name'     => 'Reduced',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => 'reduced-rate',
+			)
+		);
+	}
+
+	/**
+	 * Update an order through the REST API, on an order whose shipping is in a class no
+	 * product line is in.
+	 *
+	 * WooCommerce's own split of a negative fee, which this plugin then replaces, warns
+	 * there: it adds the shipping's cost to a class key it never set. PHP 8 raises that
+	 * as a warning, PHP 7.4 as a notice.
+	 *
+	 * @param int   $order_id Order id.
+	 * @param array $body     Request body.
+	 * @return WC_Order The order reloaded from the database.
+	 */
+	private function rest_update_beside_core_fee_warning( $order_id, array $body ) {
+		$previous = set_error_handler( // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Test only.
+			static function ( $errno, $errstr, $errfile, $errline ) use ( &$previous ) {
+				$is_undefined_key = ( E_WARNING === $errno && 'Undefined array key ""' === $errstr ) || ( E_NOTICE === $errno && 'Undefined index: ' === $errstr );
+				if ( $is_undefined_key && 'class-wc-order-item-fee.php' === basename( $errfile ) ) {
+					return true;
+				}
+
+				return $previous ? $previous( $errno, $errstr, $errfile, $errline ) : false;
+			}
+		);
+		try {
+			return $this->rest_update( $order_id, $body );
+		} finally {
+			restore_error_handler();
+		}
+	}
+
+	/**
+	 * Add a new discount fee to an order over REST.
+	 *
+	 * @param int    $order_id Order id.
+	 * @param string $total    Fee total, below $0.
+	 * @return array{order: WC_Order, fee: int}
+	 */
+	private function add_negative_fee( $order_id, $total ) {
+		$order = $this->rest_update_beside_core_fee_warning(
+			$order_id,
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Discount',
+						'total'      => $total,
+						'tax_status' => 'taxable',
+						'tax_class'  => '',
+					),
+				),
+			)
+		);
+
+		$fees = $order->get_fees();
+
+		return array(
+			'order' => $order,
+			'fee'   => reset( $fees )->get_id(),
+		);
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order takes a share of the shipping too, taxed at the shipping's rate.
+	 */
+	public function test_new_negative_fee_takes_a_share_of_the_shipping() {
+		// Albany, NY: a $100 gadget at 8%, $50 jeans at 4% (clothing, in Reduced rate here)
+		// and $10 shipping at 8%.
+		$std     = $this->rate_id;
+		$reduced = $this->insert_reduced_rate_row();
+		$fixture = $this->create_placed_order_with_shipping(
+			array(
+				array( '100', '', array( $std => '8' ) ),
+				array( '50', 'reduced-rate', array( $reduced => '2' ) ),
+			),
+			array( $std => '0.8' ),
+			array( array( $std, 8.0 ), array( $reduced, 4.0 ) ),
+			array( 'US', 'NY', '12207', 'Albany' )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-30.00' );
+		$order = $added['order'];
+
+		// The order costs $160: the gadget's class takes 100/160 of the fee, the jeans'
+		// 50/160 and the shipping 10/160, at the Standard rate as WooCommerce taxes it.
+		// Standard: -(18.75 + 1.875) x 8% = -1.65. Reduced rate: -9.375 x 4% = -0.375.
+		$this->assertEqualsWithDelta(
+			array(
+				$std     => -1.65,
+				$reduced => -0.375,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping takes its share of the fee'
+		);
+		// Cart tax: 8.00 + 2.00 - 1.65 - 0.38 (the fee's tax rounded per line).
+		$this->assertEqualsWithDelta( 7.97, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.80, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 138.77, (float) $order->get_total(), 0.001, 'order total: 100 + 50 + 10 - 30 + 7.97 + 0.80' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order taxes the shipping's share at every rate its class's lines paid, when the shipping paid only some of them.
+	 */
+	public function test_shipping_share_of_negative_fee_uses_class_rates_when_shipping_paid_fewer() {
+		// A $100 Standard product at 4% and 3%, and $10 shipping at the 4% only: the 3% row
+		// has Shipping unticked.
+		$std     = $this->rate_id;
+		$second  = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '3.0000',
+				'tax_rate_name'     => 'Not on shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture = $this->create_placed_order_with_shipping(
+			array(
+				array(
+					'100',
+					'',
+					array(
+						$std    => '4',
+						$second => '3',
+					),
+				),
+			),
+			array( $std => '0.4' ),
+			array( array( $std, 4.0 ), array( $second, 3.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-22.00' );
+		$order = $added['order'];
+
+		// WooCommerce puts the shipping's $10 in the Standard class with the product, so
+		// the whole -$22 is taxed at both Standard rates: -0.88 at 4% and -0.66 at 3%.
+		// Taxing the shipping's -$2 share at the 4% only gives -0.60 at 3%.
+		$this->assertEqualsWithDelta(
+			array(
+				$std    => -0.88,
+				$second => -0.66,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at every Standard rate'
+		);
+		// Cart tax: 7.00 - 0.88 - 0.66.
+		$this->assertEqualsWithDelta( 5.46, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 93.86, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 5.46 + 0.40' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order taxes the shipping's share at the shipping's rate when the Standard lines paid none.
+	 */
+	public function test_shipping_share_of_negative_fee_uses_shipping_rate_where_standard_lines_paid_none() {
+		$reduced = $this->insert_reduced_rate_row();
+		// An exempt Standard product (its rate id at $0), a taxed Reduced rate one, and
+		// shipping charged at the Standard 6%.
+		$fixture = $this->create_placed_order_with_shipping(
+			array(
+				array( '10', '', array( $this->rate_id => '0' ) ),
+				array( '20', 'reduced-rate', array( $reduced => '0.4' ) ),
+			),
+			array( $this->rate_id => '0.6' ),
+			array( array( $this->rate_id, 6.0 ), array( $reduced, 2.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $40. The Reduced rate line's -$5 share at 2%, the shipping's
+		// -$2.50 at the 6% it paid. The exempt line's -$2.50 takes no tax off.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.10,
+				$this->rate_id => -0.15,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001
+		);
+		$this->assertEqualsWithDelta( 0.15, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.40 - 0.10 - 0.15' );
+		$this->assertEqualsWithDelta( 0.60, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 30.75, (float) $order->get_total(), 0.001, 'order total: 10 + 20 + 10 - 10 + 0.15 + 0.60' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order taxes the shipping's share at the rate table's Standard rate when no line is Standard.
+	 */
+	public function test_shipping_share_of_negative_fee_uses_rate_table_without_standard_line() {
+		// The Standard row is 6% in the table now. The order has no Standard line and its
+		// shipping was not taxed, as Colorado leaves it.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced = $this->insert_reduced_rate_row();
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array(),
+			array( array( $reduced, 2.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line takes -$6.666667 of the fee at the 2%
+		// it was charged; the shipping -$3.333333 at the Standard rate WooCommerce finds
+		// for the order's address, 6%.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the Standard rate'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'the shipping stays untaxed' );
+		$this->assertEqualsWithDelta( 20.07, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07' );
+		$this->assertFalse( $this->has_untaxed_note( $order ) );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order with no Standard line taxes the shipping's share at the rate table's Standard rate, not at the shipping's rate in another class.
+	 */
+	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_of_other_class() {
+		// The shipping was charged 5% under its own row, in another class. The Standard
+		// row is 6% in the table, which the order's shipping was not charged at.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced  = $this->insert_reduced_rate_row();
+		$shipping = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'Shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => 'zero-rate',
+			)
+		);
+		$fixture  = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array( $shipping => '0.5' ),
+			array( array( $reduced, 2.0 ), array( $shipping, 5.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
+		// -$3.333333 share at the Standard rate WooCommerce finds for the order's address,
+		// 6%, as WooCommerce takes it off. The 5% the shipping was charged is in the Zero
+		// rate class, so it is left out.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the Standard rate only'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.50, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 20.57, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.50' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order with no Standard line leaves out the shipping's Standard rate once its row is gone, and takes the share off at the row that replaced it.
+	 */
+	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_whose_row_is_gone() {
+		// $10 shipping charged at a Standard 6% row. The table was rewritten since: that row
+		// is gone, and a new Standard row holds the 6% for the address. No line is Standard.
+		$reduced = $this->insert_reduced_rate_row();
+		$old     = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'Old',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array( $old => '0.6' ),
+			array( array( $reduced, 2.0 ), array( $old, 6.0 ) )
+		);
+		WC_Tax::_delete_tax_rate( $old );
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
+		// -$3.333333 share at the 6% of the Standard row WooCommerce finds now, once. The
+		// gone row is not taken off a second time.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the Standard rate once'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.60, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 20.67, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.60' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order with a Standard line taxes the shipping's share at the Standard line's rate, not at the shipping's rate in another class.
+	 */
+	public function test_shipping_share_of_negative_fee_with_line_in_class_leaves_out_shipping_rate_of_other_class() {
+		// A $100 Standard product at 4%, and $10 shipping charged 5% under its own row, in
+		// the Zero rate class.
+		$std      = $this->rate_id;
+		$shipping = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'Shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => 'zero-rate',
+			)
+		);
+		$fixture  = $this->create_placed_order_with_shipping(
+			array( array( '100', '', array( $std => '4' ) ) ),
+			array( $shipping => '0.5' ),
+			array( array( $std, 4.0 ), array( $shipping, 5.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-22.00' );
+		$order = $added['order'];
+
+		// WooCommerce puts the shipping's $10 in the Standard class with the product, so the
+		// whole -$22 is taxed at the Standard rate only: -0.88 at 4%. The 5% the shipping was
+		// charged is in the Zero rate class, so it is left out. Taking the shipping's -$2
+		// share off at it as well gives -0.10 more.
+		$this->assertEqualsWithDelta(
+			array( $std => -0.88 ),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the Standard rate only'
+		);
+		// Cart tax: 4.00 - 0.88.
+		$this->assertEqualsWithDelta( 3.12, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.50, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 91.62, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 3.12 + 0.50' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order with no Standard line taxes the shipping's share at every Standard rate, also one with Shipping unticked.
+	 */
+	public function test_shipping_share_of_negative_fee_uses_class_rates_without_line_in_class() {
+		// A $20 Reduced rate product at 2%, and $10 shipping at the Standard 4% only: the
+		// Standard 3% row has Shipping unticked. The order records the 4% row, which is 0%
+		// in the table now. No line is Standard.
+		$reduced = $this->insert_reduced_rate_row();
+		$second  = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '3.0000',
+				'tax_rate_name'     => 'Not on shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array( $this->rate_id => '0.4' ),
+			array( array( $reduced, 2.0 ), array( $this->rate_id, 4.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. WooCommerce
+		// taxes the shipping's -$3.333333 share at both Standard rows it finds for the
+		// address: the 4% the order recorded (taken off once, though the shipping was also
+		// charged at it) and the 3% the shipping was not charged at.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.133333,
+				$second        => -0.10,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at every Standard rate'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard 4% -0.13, Standard 3% -0.10.
+		$this->assertEqualsWithDelta( 0.04, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 20.44, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.04 + 0.40' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order with no Standard line leaves out the shipping's Standard rate that WooCommerce does not find for the address.
+	 */
+	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_not_found_without_line_in_class() {
+		// A $20 Reduced rate product at 2%, and $10 shipping charged at a Standard 4% row.
+		// The merchant's Standard 6% row has the same priority and comes first, so it is the
+		// only Standard rate WooCommerce finds for the address. No line is Standard.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced  = $this->insert_reduced_rate_row();
+		$shipping = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '4.0000',
+				'tax_rate_name'     => 'Shipping',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture  = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array( $shipping => '0.4' ),
+			array( array( $reduced, 2.0 ), array( $shipping, 4.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
+		// -$3.333333 share at the 6% WooCommerce finds for the address, as Recalculate takes
+		// it off. The 4% the shipping was charged is not found, so it is left out: taking the
+		// share off at it as well gives -0.13 more.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $added['fee'] ),
+			0.000001,
+			'the shipping\'s share is taxed at the rate WooCommerce finds only'
+		);
+		// Cart tax: Reduced 0.40 - 0.13, Standard 6% -0.20.
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
+		$this->assertEqualsWithDelta( 20.47, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.40' );
+	}
+
+	/**
+	 * @testdox A negative fee changed on an unpaid order with no Standard line taxes the shipping's share at the Standard rate the order recorded.
+	 */
+	public function test_shipping_share_of_changed_negative_fee_keeps_recorded_standard_rate() {
+		// At checkout WooCommerce split the -$6 fee: the Reduced rate line's -$4 at 2%, the
+		// shipping's -$2 at the Standard 6%. The Standard row has since been overwritten to
+		// 0% in the table; the order still records 6%.
+		$reduced = $this->insert_reduced_rate_row();
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+			array(),
+			array( array( $reduced, 2.0 ), array( $this->rate_id, 6.0 ) )
+		);
+		$order   = $fixture['order'];
+		$fee     = new WC_Order_Item_Fee();
+		$fee->set_name( 'Discount' );
+		$fee->set_tax_class( '' );
+		$fee->set_tax_status( 'taxable' );
+		$fee->set_total( '-6' );
+		$fee->set_taxes(
+			array(
+				'total' => array(
+					$reduced       => '-0.08',
+					$this->rate_id => '-0.12',
+				),
+			)
+		);
+		$order->add_item( $fee );
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$tax_line->set_tax_total( $reduced === (int) $tax_line->get_rate_id() ? 0.32 : -0.12 );
+		}
+		$order->set_cart_tax( 0.20 );
+		$order->set_total( 24.20 );
+		$order->save();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update_beside_core_fee_warning(
+			$order->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'    => $fee->get_id(),
+						'total' => '-10.00',
+					),
+				),
+			)
+		);
+
+		// -$6.666667 at 2%, the shipping's -$3.333333 at the 6% the order recorded.
+		$this->assertEqualsWithDelta(
+			array(
+				$reduced       => -0.133333,
+				$this->rate_id => -0.20,
+			),
+			$this->item_taxes_by_rate( $order, $fee->get_id() ),
+			0.000001,
+			'the shipping\'s share is taxed at the rate the order recorded, not the table\'s'
+		);
+		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax: Reduced 0.40 - 0.13, Standard -0.20' );
+		$this->assertEqualsWithDelta( 20.07, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order takes no tax off for the shipping's share when nothing on the order was taxed.
+	 */
+	public function test_shipping_share_of_negative_fee_takes_no_tax_off_untaxed_order() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced = $this->insert_reduced_rate_row( '2.0000' );
+		// An exempt product: TaxJar keeps the rate id at $0.
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', 'reduced-rate', array( $reduced => '0' ) ) ),
+			array(),
+			array( array( $reduced, 2.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		$this->assertSame( array(), $this->item_taxes_by_rate( $order, $added['fee'] ), 'the fee takes no tax off' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'the order\'s tax stays at $0, not below' );
+		$this->assertEqualsWithDelta( 20.0, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10' );
+	}
+
+	/**
+	 * @testdox A new negative fee on an unpaid order takes no tax off for the shipping's share when the Standard lines paid none.
+	 */
+	public function test_shipping_share_of_negative_fee_takes_no_tax_off_where_standard_lines_paid_none() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$reduced = $this->insert_reduced_rate_row();
+		// An exempt Standard product (its rate id at $0) and a taxed Reduced rate one.
+		$fixture = $this->create_placed_order_with_shipping(
+			array(
+				array( '10', '', array( $this->rate_id => '0' ) ),
+				array( '20', 'reduced-rate', array( $reduced => '0.4' ) ),
+			),
+			array(),
+			array( array( $this->rate_id, 6.0 ), array( $reduced, 2.0 ) )
+		);
+
+		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
+		$order = $added['order'];
+
+		// The order costs $40. Only the Reduced rate line's -$5 share takes tax off: 2%.
+		// The Standard line and the shipping, in the Standard class, paid nothing at 6%.
+		$this->assertEqualsWithDelta( array( $reduced => -0.10 ), $this->item_taxes_by_rate( $order, $added['fee'] ), 0.000001 );
+		$this->assertEqualsWithDelta( 0.30, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.40 - 0.10' );
+		$this->assertEqualsWithDelta( 30.30, (float) $order->get_total(), 0.001, 'order total: 10 + 20 + 10 - 10 + 0.30' );
+	}
+
+	/**
 	 * @testdox A saved item that cannot be loaded does not break the edit.
 	 */
 	public function test_unloadable_saved_item_is_skipped() {
@@ -3660,6 +4818,302 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A paid Denver order taxed at the rates given, one line per price at quantity 1,
+	 * and shipping when $shipping is not null. Each tax is stored the way WooCommerce
+	 * stores it: rounded per line and rate, or with "round tax at subtotal" as it is.
+	 *
+	 * The first rate is the fixture's row; the others are added, all at 0% in the
+	 * table, so the rates can only come from the order.
+	 *
+	 * @param float[]     $percents          The rates, such as 1.1 and 2.9.
+	 * @param string[]    $prices            The line prices.
+	 * @param string|null $shipping          The shipping total, or null for none.
+	 * @param bool        $round_at_subtotal Whether the store rounds tax at subtotal.
+	 * @return array{order: WC_Order, items: int[]}
+	 */
+	private function create_paid_order_at_rates( array $percents, array $prices, $shipping, $round_at_subtotal ) {
+		update_option( 'woocommerce_tax_round_at_subtotal', $round_at_subtotal ? 'yes' : 'no' );
+
+		$rate_ids = array( $this->rate_id );
+		foreach ( array_keys( array_slice( $percents, 1 ) ) as $other ) {
+			$i          = $other + 1;
+			$rate_ids[] = WC_Tax::_insert_tax_rate(
+				array(
+					'tax_rate_country'  => 'US',
+					'tax_rate_state'    => 'CO',
+					'tax_rate'          => '0.0000',
+					'tax_rate_name'     => 'Other ' . $i,
+					'tax_rate_priority' => 1 + $i,
+					'tax_rate_compound' => 0,
+					'tax_rate_shipping' => 1,
+					'tax_rate_order'    => $i,
+					'tax_rate_class'    => '',
+				)
+			);
+		}
+
+		$tax_for = static function ( $amount ) use ( $percents, $rate_ids, $round_at_subtotal ) {
+			$taxes = array();
+			foreach ( $percents as $i => $percent ) {
+				$tax                      = (float) $amount * $percent / 100;
+				$taxes[ $rate_ids[ $i ] ] = wc_format_decimal( $round_at_subtotal ? $tax : round( $tax, 2 ) );
+			}
+			return $taxes;
+		};
+
+		$order = wc_create_order();
+		$order->set_billing_country( 'US' );
+		$order->set_billing_state( 'CO' );
+		$order->set_billing_postcode( '80202' );
+		$order->set_billing_city( 'Denver' );
+		$order->set_shipping_country( 'US' );
+		$order->set_shipping_state( 'CO' );
+		$order->set_shipping_postcode( '80202' );
+		$order->set_shipping_city( 'Denver' );
+
+		$items      = array();
+		$cart_taxes = array_fill_keys( $rate_ids, 0.0 );
+		$ship_taxes = array_fill_keys( $rate_ids, 0.0 );
+		foreach ( $prices as $price ) {
+			$item_id = $order->add_product( $this->create_product( $price ), 1 );
+			$taxes   = $tax_for( $price );
+			$order->get_item( $item_id, false )->set_taxes(
+				array(
+					'total'    => $taxes,
+					'subtotal' => $taxes,
+				)
+			);
+			foreach ( $taxes as $rate_id => $tax ) {
+				$cart_taxes[ $rate_id ] += (float) $tax;
+			}
+			$items[] = $item_id;
+		}
+
+		if ( null !== $shipping ) {
+			$taxes = $tax_for( $shipping );
+			$line  = new WC_Order_Item_Shipping();
+			$line->set_method_title( 'Flat rate' );
+			$line->set_method_id( 'flat_rate' );
+			$line->set_total( $shipping );
+			$line->set_taxes( array( 'total' => $taxes ) );
+			$order->add_item( $line );
+			$order->set_shipping_total( $shipping );
+			foreach ( $taxes as $rate_id => $tax ) {
+				$ship_taxes[ $rate_id ] += (float) $tax;
+			}
+		}
+
+		foreach ( $percents as $i => $percent ) {
+			$tax_line = new WC_Order_Item_Tax();
+			$tax_line->set_rate_id( $rate_ids[ $i ] );
+			$tax_line->set_rate_code( 'US-CO-TAX-' . ( $i + 1 ) );
+			$tax_line->set_label( 'Tax ' . ( $i + 1 ) );
+			$tax_line->set_rate_percent( $percent );
+			$tax_line->set_compound( false );
+			$tax_line->set_tax_total( wc_format_decimal( $cart_taxes[ $rate_ids[ $i ] ] ) );
+			$tax_line->set_shipping_tax_total( wc_format_decimal( $ship_taxes[ $rate_ids[ $i ] ] ) );
+			$order->add_item( $tax_line );
+		}
+
+		$order->set_cart_tax( wc_format_decimal( array_sum( $cart_taxes ) ) );
+		$order->set_shipping_tax( wc_format_decimal( array_sum( $ship_taxes ) ) );
+		$order->set_total( round( array_sum( array_map( 'floatval', $prices ) ) + (float) $shipping + array_sum( $cart_taxes ) + array_sum( $ship_taxes ), 2 ) );
+		$order->set_status( 'processing' );
+		$order->save();
+		$this->forget_created_in_request();
+		$this->assertNotNull( $order->get_date_paid(), 'the order is paid' );
+
+		return array(
+			'order' => $order,
+			'items' => $items,
+		);
+	}
+
+	/**
+	 * Change the quantity of one line through the REST API, at the same unit price.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $item_id  Item id.
+	 * @param int      $quantity New quantity.
+	 * @param string   $total    The line's new total.
+	 * @return WC_Order
+	 */
+	private function set_line_quantity( WC_Order $order, $item_id, $quantity, $total ) {
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'quantity' => $quantity,
+						'subtotal' => $total,
+						'total'    => $total,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * The two tax lines of a locked order's note: the tax charged, and the tax as it is now.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function locked_order_tax_lines( WC_Order $order ) {
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+
+		return array_values( preg_grep( '/^Tax (charged|for the order as it is now): /', explode( "\n", $notes[0] ) ) );
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's tax as it is now adds the rates before rounding, as an unpaid order's edit would charge.
+	 */
+	public function test_paid_order_note_rounds_tax_once_at_subtotal() {
+		// Denver: 1.1% + 2.9%. Paid at $5.20: 0.0572 + 0.1508 = 0.208, so $0.21 in the $5.41 total.
+		$fixture = $this->create_paid_order_at_rates( array( 1.1, 2.9 ), array( '5.20' ), null, true );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '10.40' );
+
+		// The tax charged stays.
+		$this->assertEqualsWithDelta( 0.208, (float) $order->get_cart_tax(), 0.000001 );
+		$this->assertEqualsWithDelta( 10.61, (float) $order->get_total(), 0.001 );
+		// $10.40: 0.1144 + 0.3016 = 0.416, which WooCommerce rounds once to $0.42 (total $10.82).
+		// Rounding each rate first gives 0.11 + 0.30 = $0.41.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.21 (4% on $5.20). The tax stays at $0.21.',
+				'Tax for the order as it is now: $0.42 (4% on $10.40). Difference: $0.21.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox Without rounding at subtotal, the note's tax as it is now still rounds each line and rate first.
+	 */
+	public function test_paid_order_note_rounds_each_line_without_round_at_subtotal() {
+		// Paid at $5.20: 0.0572 and 0.1508 round to 0.06 + 0.15 = $0.21.
+		$fixture = $this->create_paid_order_at_rates( array( 1.1, 2.9 ), array( '5.20' ), null, false );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '10.40' );
+
+		// $10.40: 0.1144 and 0.3016 round to 0.11 + 0.30 = $0.41, as WooCommerce charges it.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.21 (4% on $5.20). The tax stays at $0.21.',
+				'Tax for the order as it is now: $0.41 (4% on $10.40). Difference: $0.20.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's tax as it is now adds every line, the shipping and every rate before it rounds.
+	 */
+	public function test_paid_order_note_rounds_lines_rates_and_shipping_once_at_subtotal() {
+		// A $3.05, B $2.00, shipping $2.30, at 1.1% + 2.9%:
+		// 0.03355 + 0.08845 + 0.022 + 0.058 + 0.0253 + 0.0667 = 0.294, so $0.29 in the $7.64 total.
+		$fixture = $this->create_paid_order_at_rates( array( 1.1, 2.9 ), array( '3.05', '2.00' ), '2.30', true );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '6.10' );
+
+		// A $6.10: 0.0671 + 0.1769; B 0.022 + 0.058; shipping 0.0253 + 0.0667.
+		// 1.1%: 0.1144, 2.9%: 0.3016, all together 0.416: $0.42.
+		// Rounding each rate: 0.11 + 0.30 = 0.41. Each line and rate: 0.07 + 0.18 + 0.02 + 0.06
+		// + 0.03 + 0.07 = 0.43. Items and shipping apart: 0.32 + 0.09 = 0.41.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.29 (4% on $7.35). The tax stays at $0.29.',
+				'Tax for the order as it is now: $0.42 (4% on $10.40). Difference: $0.13.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's difference is the difference between the two amounts it prints.
+	 */
+	public function test_paid_order_note_difference_matches_printed_amounts_at_subtotal() {
+		// 2.5% on $5.00 is 0.125 exactly: $5.125, rounded half up, so $0.13 was charged.
+		$fixture = $this->create_paid_order_at_rates( array( 2.5 ), array( '5.00' ), null, true );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '10.00' );
+
+		// Now 0.25. 0.25 - 0.13 = 0.12; 0.25 - 0.125 = 0.125 would round to $0.13.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.13 (2.5% on $5.00). The tax stays at $0.13.',
+				'Tax for the order as it is now: $0.25 (2.5% on $10.00). Difference: $0.12.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's difference is $0.00 when the tax as it is now prints the same as the tax charged.
+	 */
+	public function test_paid_order_note_difference_is_zero_when_tax_prints_the_same_at_subtotal() {
+		// 2.5% on $5.00 is 0.125 exactly, which prints as $0.13.
+		$fixture = $this->create_paid_order_at_rates( array( 2.5 ), array( '5.00' ), null, true );
+
+		// Two at $2.50: still $5.00, so the tax is 0.125 again.
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '5.00' );
+
+		// The tax as it is now is rounded before the difference: 0.13 - 0.13 = 0.
+		// Not rounded, 0.125 - 0.13 = -0.005 prints as a difference of -$0.01.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.13 (2.5% on $5.00). The tax stays at $0.13.',
+				'Tax for the order as it is now: $0.13 (2.5% on $5.00). Difference: $0.00.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's tax as it is now rounds a sum with float noise as WooCommerce rounds the order tax.
+	 */
+	public function test_paid_order_note_rounds_float_noise_like_woocommerce_at_subtotal() {
+		// 6.25% + 2% on $9.00: 0.5625 + 0.18 = 0.7425, so $0.74 was charged.
+		$fixture = $this->create_paid_order_at_rates( array( 6.25, 2 ), array( '9.00' ), null, true );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '18.00' );
+
+		// $18.00: 1.125 + 0.36 = 1.485, stored as 1.48499..., which WooCommerce's
+		// NumberUtil::round() gives as $1.49. On PHP 8.4 and later, round() gives $1.48.
+		$this->assertSame(
+			array(
+				'Tax charged: $0.74 (8.25% on $9.00). The tax stays at $0.74.',
+				'Tax for the order as it is now: $1.49 (8.25% on $18.00). Difference: $0.75.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
+	 * @testdox With tax rounded at subtotal, the note's tax charged rounds a sum with float noise as WooCommerce rounds the order tax, and the difference uses that amount.
+	 */
+	public function test_paid_order_note_rounds_charged_float_noise_like_woocommerce_at_subtotal() {
+		// 6.25% on $18.00 and on $5.76 shipping: 1.125 + 0.36 = 1.485, so $1.49 was charged.
+		$fixture = $this->create_paid_order_at_rates( array( 6.25 ), array( '18.00' ), '5.76', true );
+
+		$order = $this->set_line_quantity( $fixture['order'], $fixture['items'][0], 2, '36.00' );
+
+		// The stored cart tax and shipping tax add up to 1.48499..., which WooCommerce's
+		// NumberUtil::round() gives as $1.49. On PHP 8.4 and later, round() gives $1.48.
+		// $36.00: 2.25 + 0.36 = $2.61. 2.61 - 1.49 = 1.12.
+		$this->assertSame(
+			array(
+				'Tax charged: $1.49 (6.25% on $23.76). The tax stays at $1.49.',
+				'Tax for the order as it is now: $2.61 (6.25% on $41.76). Difference: $1.12.',
+			),
+			$this->locked_order_tax_lines( $order )
+		);
+	}
+
+	/**
 	 * @testdox On a paid order, saving again with nothing changed writes no note.
 	 */
 	public function test_paid_order_resave_writes_no_note() {
@@ -3754,10 +5208,14 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			}
 		);
 		add_filter( 'wp_doing_ajax', '__return_true' );
+		// The button posts the address too, which a tax lookup reads from $_POST.
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Saved to restore after the simulated request.
+		$_POST      = $post;
 
 		try {
 			do_action( 'wp_ajax_woocommerce_calc_line_taxes' );
 		} finally {
+			$_POST = $saved_post;
 			remove_filter( 'wp_doing_ajax', '__return_true' );
 			remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
 			if ( null !== $saved_hook ) {
@@ -3766,6 +5224,160 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		}
 
 		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Assert the order kept the tax on the items it was charged, no shipping tax, and its
+	 * one tax line, as create_paid_order_with_tax_line() made them.
+	 *
+	 * @param WC_Order $order        Order.
+	 * @param float    $cart_tax     Tax on the items.
+	 * @param float    $rate_percent Rate the tax line records.
+	 * @param float    $total        Expected order total.
+	 */
+	private function assert_tax_line_kept( WC_Order $order, $cart_tax, $rate_percent, $total ) {
+		$this->assertEqualsWithDelta( $cart_tax, (float) $order->get_cart_tax(), 0.00001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.00001, 'shipping tax' );
+		$this->assertEqualsWithDelta( $total, (float) $order->get_total(), 0.001, 'order total' );
+
+		$taxes = $order->get_taxes();
+		$this->assertCount( 1, $taxes, 'the tax line is kept' );
+		$line = reset( $taxes );
+		$this->assertEqualsWithDelta( $rate_percent, (float) $line->get_rate_percent(), 0.0001, 'at the rate it was sold at' );
+		$this->assertEqualsWithDelta( $cart_tax, (float) $line->get_tax_total(), 0.00001, 'tax line cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $line->get_shipping_tax_total(), 0.00001, 'tax line shipping tax' );
+	}
+
+	/**
+	 * A paid order with one $10 line, $5 shipping and one tax line with the given tax, as
+	 * an exempt order with a $0.00 line at 0% has. The rate table gives 6% now, so a
+	 * recalculation that does not keep the tax adds it.
+	 *
+	 * @param string $cart_tax     Tax on the line.
+	 * @param string $shipping_tax Tax on shipping.
+	 * @param float  $rate_percent Rate the tax line records.
+	 * @return WC_Order
+	 */
+	private function create_paid_order_with_tax_line( $cart_tax, $shipping_tax, $rate_percent = 6.0 ) {
+		$order = wc_create_order();
+		$order->set_billing_country( 'US' );
+		$order->set_billing_state( 'CO' );
+		$order->set_billing_postcode( '80202' );
+		$order->set_billing_city( 'Denver' );
+		$item_id = $order->add_product( $this->create_product( '10' ), 1 );
+		$order->get_item( $item_id, false )->set_taxes(
+			array(
+				'total'    => array( $this->rate_id => $cart_tax ),
+				'subtotal' => array( $this->rate_id => $cart_tax ),
+			)
+		);
+
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '5' );
+		$shipping->set_taxes( array( 'total' => array( $this->rate_id => $shipping_tax ) ) );
+		$order->add_item( $shipping );
+
+		$tax_line = new WC_Order_Item_Tax();
+		$tax_line->set_rate_id( $this->rate_id );
+		$tax_line->set_rate_code( 'US-CO-CO TAX-1' );
+		$tax_line->set_label( 'CO Tax' );
+		$tax_line->set_rate_percent( $rate_percent );
+		$tax_line->set_compound( false );
+		$tax_line->set_tax_total( $cart_tax );
+		$tax_line->set_shipping_tax_total( $shipping_tax );
+		$order->add_item( $tax_line );
+
+		$order->set_shipping_total( '5' );
+		$order->set_cart_tax( $cart_tax );
+		$order->set_shipping_tax( $shipping_tax );
+		$order->set_total( 15 + (float) $cart_tax + (float) $shipping_tax );
+		$order->set_status( 'processing' );
+		$order->save();
+		$this->forget_created_in_request();
+		$this->assertNotNull( $order->get_date_paid(), 'the order has a payment date' );
+
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		update_option( 'woocommerce_store_postcode', '80202' );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * A paid order with one $10 line, $5 shipping and two tax lines, one for each of two
+	 * rates, as a state and a county rate give. Each rate puts the given tax on the line
+	 * and none on shipping.
+	 *
+	 * @param string $tax_per_line Tax on the line under each rate.
+	 * @return array{order: WC_Order, rate_ids: int[]}
+	 */
+	private function create_paid_order_with_two_tax_lines( $tax_per_line ) {
+		$county   = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'County',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 1,
+				'tax_rate_class'    => '',
+			)
+		);
+		$rate_ids = array( $this->rate_id, $county );
+		$by_rate  = array_fill_keys( $rate_ids, $tax_per_line );
+
+		$order = wc_create_order();
+		$order->set_billing_country( 'US' );
+		$order->set_billing_state( 'CO' );
+		$order->set_billing_postcode( '80202' );
+		$order->set_billing_city( 'Denver' );
+		$item_id = $order->add_product( $this->create_product( '10' ), 1 );
+		$order->get_item( $item_id, false )->set_taxes(
+			array(
+				'total'    => $by_rate,
+				'subtotal' => $by_rate,
+			)
+		);
+
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '5' );
+		$shipping->set_taxes( array( 'total' => array_fill_keys( $rate_ids, '0' ) ) );
+		$order->add_item( $shipping );
+
+		foreach ( $rate_ids as $i => $rate_id ) {
+			$tax_line = new WC_Order_Item_Tax();
+			$tax_line->set_rate_id( $rate_id );
+			$tax_line->set_rate_code( 'US-CO-CO TAX-' . ( $i + 1 ) );
+			$tax_line->set_label( 0 === $i ? 'CO Tax' : 'County Tax' );
+			$tax_line->set_rate_percent( 0.03 );
+			$tax_line->set_compound( false );
+			$tax_line->set_tax_total( $tax_per_line );
+			$tax_line->set_shipping_tax_total( '0' );
+			$order->add_item( $tax_line );
+		}
+
+		$cart_tax = 2 * (float) $tax_per_line;
+		$order->set_shipping_total( '5' );
+		$order->set_cart_tax( $cart_tax );
+		$order->set_shipping_tax( '0' );
+		$order->set_total( 15 + $cart_tax );
+		$order->set_status( 'processing' );
+		$order->save();
+		$this->forget_created_in_request();
+		$this->assertNotNull( $order->get_date_paid(), 'the order has a payment date' );
+
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		update_option( 'woocommerce_store_postcode', '80202' );
+
+		return array(
+			'order'    => wc_get_order( $order->get_id() ),
+			'rate_ids' => $rate_ids,
+		);
 	}
 
 	/**
@@ -3790,6 +5402,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 
 		// WooCommerce's rate table gives Denver 6%, as a lookup would have left it.
 		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+
+		// A store ZIP code, without which a lookup stops before it asks the tax service.
+		update_option( 'woocommerce_store_postcode', '80202' );
 
 		return wc_get_order( $order->get_id() );
 	}
@@ -3907,35 +5522,182 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A paid order with no tax gets its tax when Recalculate is pressed, with a note.
+	 * @testdox A paid order with no tax stays at no tax when Recalculate is pressed, with a note on how to charge it.
 	 */
-	public function test_recalculate_adds_tax_to_paid_order_without_tax() {
+	public function test_recalculate_keeps_paid_order_without_tax_at_no_tax() {
 		$order = $this->press_recalculate( $this->create_paid_untaxed_order() );
 
-		// The lookup finds TaxJar unreachable, so WooCommerce's 6% row applies, as on an unpaid order.
-		$this->assertEqualsWithDelta( 0.60, (float) $order->get_cart_tax(), 0.001 );
-		$this->assertEqualsWithDelta( 10.60, (float) $order->get_total(), 0.001 );
-		$notes = preg_grep( '/^This order had no tax, and tax was added after the order was charged: \$0\.60\./', array_map( array( self::class, 'note_text' ), $this->tax_notes( $order ) ) );
-		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'Next step: if the customer must pay this tax, create a new order for it.', reset( $notes ) );
+		// WooCommerce's 6% row would give $0.60: the tax stays at none.
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 10.0, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $order->get_taxes(), 'no tax lines' );
+		$this->assertSame( 0, $this->tax_service_requests, 'the tax service is not asked' );
 
-		// It has tax now, so it is locked as any paid order.
-		$this->start_new_request();
-		$order = $this->rest_update(
-			$order->get_id(),
-			array(
-				'line_items' => array(
-					array(
-						'id'       => current( $order->get_items() )->get_id(),
-						'quantity' => 2,
-						'subtotal' => '20.00',
-						'total'    => '20.00',
+		$notes = array_map( array( self::class, 'note_text' ), $this->tax_notes( $order ) );
+		$this->assertCount( 1, $notes );
+		$this->assertStringStartsWith( "No tax was charged on this order. The tax stays at $0.00.\nChanged: ", $notes[0] );
+		$this->assertStringContainsString( "\nThe tax for the order as it is now was not calculated.\nNo payment or refund was made for this change.\n", $notes[0] );
+		$this->assertStringEndsWith( 'Next step: if tax must be charged, refund this order and create a new order with the same items. The new order gets its own tax. If you sent the customer an invoice for this order, also issue a corrective document that refers to that invoice.', $notes[0] );
+	}
+
+	/**
+	 * @testdox Recalculate after a quantity change on a paid order with no tax keeps no tax and writes the edited-order note.
+	 */
+	public function test_recalculate_with_a_change_keeps_paid_order_without_tax_at_no_tax() {
+		$order   = $this->create_paid_untaxed_order();
+		$item_id = current( $order->get_items() )->get_id();
+
+		$order = $this->press_recalculate(
+			$order,
+			$this->order_screen_form(
+				$order,
+				array(
+					$item_id => array(
+						'qty'   => 2,
+						'total' => '20',
 					),
-				),
+				)
 			)
 		);
-		$this->assertEqualsWithDelta( 0.60, (float) $order->get_cart_tax(), 0.001 );
-		$this->assertTrue( $this->has_kept_tax_note( $order ) );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 20.0, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $order->get_taxes(), 'no tax lines' );
+		$this->assertSame( 0, $this->tax_service_requests, 'the tax service is not asked' );
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'quantity changed from 1 to 2.', $notes[0] );
+		$this->assertStringContainsString( 'The tax stays at $0.00.', $notes[0] );
+		$this->assertCount( 1, $this->tax_notes( $order ), 'only that note' );
+	}
+
+	/**
+	 * @testdox Recalculate with no change on a paid order with tax keeps its tax and writes no note.
+	 */
+	public function test_recalculate_without_change_keeps_paid_order_tax_without_note() {
+		$fixture = $this->create_paid_order();
+		$this->start_new_request();
+		$order = wc_get_order( $fixture['order']->get_id() );
+		$notes = $this->tax_notes( $order );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		// 30 + 5 + the $2.10 charged.
+		$this->assert_order_tax( $order, 1.80, 0.30, 37.10 );
+		$this->assertSame( $notes, $this->tax_notes( $order ), 'no new note' );
+	}
+
+	/**
+	 * Tax lines whose tax is $0.00 as the order shows it, so the order was charged no tax.
+	 *
+	 * @return array<string, array{0: string, 1: float}> Tax on the items and the rate the tax line records.
+	 */
+	public function provide_zero_tax_lines() {
+		return array(
+			'all $0.00 at 0%'                        => array( '0', 0.0 ),
+			// Tax rounded at subtotal keeps the unrounded sum on the order: $0.07 at 6%.
+			'under half a cent, rounded at subtotal' => array( '0.0042', 6.0 ),
+		);
+	}
+
+	/**
+	 * @testdox A paid order whose tax lines come to $0.00 stays at no tax when Recalculate is pressed, with the note on how to charge it.
+	 * @dataProvider provide_zero_tax_lines
+	 *
+	 * @param string $cart_tax     Tax on the items.
+	 * @param float  $rate_percent Rate the tax line records.
+	 */
+	public function test_recalculate_keeps_paid_order_with_zero_tax_lines_at_no_tax( $cart_tax, $rate_percent ) {
+		$order = $this->press_recalculate( $this->create_paid_order_with_tax_line( $cart_tax, '0', $rate_percent ) );
+
+		// WooCommerce's 6% row would give $0.60 on the line and $0.30 on shipping.
+		$this->assert_tax_line_kept( $order, (float) $cart_tax, $rate_percent, 15.0 );
+		$this->assertSame( 0, $this->tax_service_requests, 'the tax service is not asked' );
+
+		$notes = array_map( array( self::class, 'note_text' ), $this->tax_notes( $order ) );
+		$this->assertCount( 1, $notes );
+		$this->assertStringStartsWith( "No tax was charged on this order. The tax stays at $0.00.\nChanged: ", $notes[0] );
+	}
+
+	/**
+	 * Tax lines whose tax is not $0.00, so the order was charged tax.
+	 *
+	 * @return array<string, array{0: string, 1: string}> Cart tax and shipping tax of the order.
+	 */
+	public function provide_charged_tax_lines() {
+		return array(
+			'one cent on the items'                   => array( '0.01', '0' ),
+			'half a cent on the items'                => array( '0.005', '0' ),
+			'tax on shipping only'                    => array( '0', '0.3' ),
+			// Each rounds to $0.00 alone; together they are the cent in the order total.
+			'under half a cent on items and shipping' => array( '0.003', '0.003' ),
+		);
+	}
+
+	/**
+	 * @testdox Recalculate with no change on a paid order charged a little tax keeps it and writes no note.
+	 * @dataProvider provide_charged_tax_lines
+	 *
+	 * @param string $cart_tax     Tax on the items.
+	 * @param string $shipping_tax Tax on shipping.
+	 */
+	public function test_recalculate_without_change_keeps_small_charged_tax_without_note( $cart_tax, $shipping_tax ) {
+		$order = $this->press_recalculate( $this->create_paid_order_with_tax_line( $cart_tax, $shipping_tax ) );
+
+		// The order total is in whole cents.
+		$this->assert_order_tax( $order, (float) $cart_tax, (float) $shipping_tax, round( 15.0 + (float) $cart_tax + (float) $shipping_tax, 2 ) );
+		$this->assertSame( array(), $this->tax_notes( $order ), 'no note' );
+	}
+
+	/**
+	 * @testdox Recalculate with no change on a paid order with two tax lines under half a cent each keeps the cent they add up to and writes no note.
+	 */
+	public function test_recalculate_without_change_keeps_tax_lines_under_half_a_cent_each_without_note() {
+		$fixture = $this->create_paid_order_with_two_tax_lines( '0.003' );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		// Each line is $0.003, which rounds to $0.00 alone; together they are $0.006, the
+		// cent in the $15.01 total. WooCommerce's 6% row would give $0.60 on the line.
+		$this->assertEqualsWithDelta( 0.006, (float) $order->get_cart_tax(), 0.00001, 'cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.00001, 'shipping tax' );
+		$this->assertEqualsWithDelta( 15.01, (float) $order->get_total(), 0.001, 'order total' );
+		$by_rate = array();
+		foreach ( $order->get_taxes() as $line ) {
+			$by_rate[ (int) $line->get_rate_id() ] = (float) $line->get_tax_total();
+		}
+		$this->assertEqualsWithDelta( array_fill_keys( $fixture['rate_ids'], 0.003 ), $by_rate, 0.00001, 'both tax lines are kept' );
+		$this->assertSame( 0, $this->tax_service_requests, 'the tax service is not asked' );
+		$this->assertSame( array(), $this->tax_notes( $order ), 'no note' );
+	}
+
+	/**
+	 * @testdox Recalculate after a quantity change on a paid order whose tax lines are all $0.00 keeps no tax and writes only the edited-order note.
+	 */
+	public function test_recalculate_with_a_change_keeps_paid_order_with_zero_tax_lines_at_no_tax() {
+		$order   = $this->create_paid_order_with_tax_line( '0', '0', 0.0 );
+		$item_id = current( $order->get_items() )->get_id();
+
+		$order = $this->press_recalculate(
+			$order,
+			$this->order_screen_form(
+				$order,
+				array(
+					$item_id => array(
+						'qty'   => 2,
+						'total' => '20',
+					),
+				)
+			)
+		);
+
+		$this->assert_tax_line_kept( $order, 0.0, 0.0, 25.0 );
+		$this->assertSame( 0, $this->tax_service_requests, 'the tax service is not asked' );
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'quantity changed from 1 to 2.', $notes[0] );
+		$this->assertStringContainsString( 'The tax stays at $0.00.', $notes[0] );
+		$this->assertCount( 1, $this->tax_notes( $order ), 'only that note' );
 	}
 
 	/**
@@ -3956,6 +5718,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$order = wc_get_order( $order->get_id() );
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
 		$this->assertEqualsWithDelta( 10.0, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->tax_notes( $order ), 'only Recalculate writes the note' );
 	}
 
 	// -------------------------------------------------------------------------
