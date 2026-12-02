@@ -309,6 +309,17 @@ class WC_Connect_TaxJar_Integration {
 	private $quiet_order_lookups = array();
 
 	/**
+	 * How the last lookup of each WooCommerce Subscriptions recurring cart went in this
+	 * request, by recurring cart key: 'answered', 'unanswered' (the tax service did not
+	 * answer) or 'none' (not looked up, or an answer about the address). Subscriptions
+	 * creates each subscription from a copy of its recurring cart, so the key is what
+	 * ties them. See record_subscription_lookup_at_checkout().
+	 *
+	 * @var array<string, string>
+	 */
+	private $recurring_cart_lookups = array();
+
+	/**
 	 * Order items a cart's TaxJar answer was applied to in this request, by
 	 * spl_object_id(). Checkout taxes a new order's items before the order is saved,
 	 * so they have no order id yet. See order_was_answered().
@@ -792,7 +803,9 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'drop_untaxed_order_fee_taxes' ), 10, 1 );
 		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'record_no_tax_charged' ), 20, 2 );
 		add_action( 'woocommerce_checkout_create_order', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
-		add_action( 'woocommerce_checkout_create_subscription', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
+		// A subscription records its own recurring cart's lookup, not the main cart's.
+		add_action( 'woocommerce_checkout_create_subscription', Closure::fromCallable( array( $this, 'record_subscription_lookup_at_checkout' ) ), 10, 4 );
+		add_filter( 'wcs_renewal_order_created', Closure::fromCallable( array( $this, 'look_up_renewal_of_unanswered_subscription' ) ), 10, 2 );
 
 		add_filter( 'woocommerce_rate_label', array( $this, 'cleanup_tax_label' ) );
 		add_filter( 'woocommerce_cart_tax_totals', array( $this, 'aggregate_tax_totals' ), 10, 2 );
@@ -1223,6 +1236,9 @@ class WC_Connect_TaxJar_Integration {
 		} finally {
 			$this->is_cart_lookup = false;
 		}
+		if ( ! empty( $wc_cart_object->recurring_cart_key ) ) {
+			$this->record_recurring_cart_lookup( (string) $wc_cart_object->recurring_cart_key, $taxes, $this->unanswered_lookups > $unanswered_before );
+		}
 		// Checkout creates the order from WC()->cart. Another cart totalled during its total,
 		// like each recurring cart WooCommerce Subscriptions totals, uses its answers for its
 		// own totals below and then gives the main cart's back. A cart totalled on its own,
@@ -1418,6 +1434,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0 === $this->main_cart_total_depth && WC()->cart instanceof WC_Cart && WC()->cart === $wc_cart_object ) {
 			$this->forget_answers();
 			$this->main_cart_lookup_unanswered = false;
+			$this->recurring_cart_lookups      = array();
 		}
 	}
 
@@ -8519,13 +8536,13 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Record on an order or subscription created at checkout whether TaxJar taxed none of
-	 * it. See record_no_tax_charged().
+	 * Record on an order created at checkout whether TaxJar taxed none of it. See
+	 * record_no_tax_charged(). A subscription records its own recurring cart's lookup
+	 * instead (see record_subscription_lookup_at_checkout()).
 	 *
-	 * @internal Hooked to woocommerce_checkout_create_order and
-	 *           woocommerce_checkout_create_subscription, before the save.
+	 * @internal Hooked to woocommerce_checkout_create_order, before the save.
 	 *
-	 * @param WC_Order $order The order or subscription being created.
+	 * @param WC_Order $order The order being created.
 	 *
 	 * @since 3.7.8
 	 */
@@ -8535,6 +8552,101 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$this->update_no_tax_charged( $order, ! empty( $this->response_line_items ) );
+	}
+
+	/**
+	 * Remember how a WooCommerce Subscriptions recurring cart's lookup went. See
+	 * record_subscription_lookup_at_checkout().
+	 *
+	 * @param string      $recurring_cart_key The recurring cart's key.
+	 * @param array|false $taxes              What calculate_taxes_by_location() returned.
+	 * @param bool        $unanswered         Whether the tax service did not answer.
+	 */
+	private function record_recurring_cart_lookup( $recurring_cart_key, $taxes, $unanswered ) {
+		if ( is_array( $taxes ) && ! empty( $taxes['line_items'] ) ) {
+			$lookup = 'answered';
+		} else {
+			$lookup = $unanswered ? 'unanswered' : 'none';
+		}
+
+		$this->recurring_cart_lookups[ $recurring_cart_key ] = $lookup;
+	}
+
+	/**
+	 * Record on a subscription created at checkout what its own recurring cart's lookup
+	 * gave.
+	 *
+	 * Subscriptions creates a subscription from its recurring cart, which is looked up on
+	 * its own at the renewal price, after copying the order's meta to it. The order's "no
+	 * tax charged" record, and the main cart's answers, say nothing about the
+	 * subscription's lines: with a free trial the order is $0, and the renewals are not.
+	 * So the subscription keeps the record only when its recurring cart was answered with
+	 * no tax (see update_no_tax_charged()). When the tax service did not answer for the
+	 * recurring cart, the subscription is marked so that its next recalculation asks
+	 * again, and each renewal it makes until then is looked up (see
+	 * look_up_renewal_of_unanswered_subscription()).
+	 *
+	 * Hooked to woocommerce_checkout_create_subscription by init(), before the save.
+	 *
+	 * @param WC_Order|mixed $subscription The subscription being created.
+	 * @param mixed          $posted_data  The checkout's posted data. Unused.
+	 * @param mixed          $order        The order placed. Unused.
+	 * @param WC_Cart|mixed  $cart         The recurring cart the subscription is made from.
+	 */
+	private function record_subscription_lookup_at_checkout( $subscription, $posted_data = null, $order = null, $cart = null ) {
+		if ( ! $subscription instanceof WC_Order ) {
+			return;
+		}
+
+		$recurring_cart_key = is_object( $cart ) && ! empty( $cart->recurring_cart_key ) ? (string) $cart->recurring_cart_key : '';
+		$lookup             = $this->recurring_cart_lookups[ $recurring_cart_key ] ?? 'none';
+
+		// A record copied from the order is about the order's lines.
+		if ( 'answered' !== $lookup && $subscription->meta_exists( self::NO_TAX_CHARGED_META_KEY ) ) {
+			$subscription->delete_meta_data( self::NO_TAX_CHARGED_META_KEY );
+		}
+		$this->update_no_tax_charged( $subscription, 'answered' === $lookup );
+
+		if ( 'unanswered' === $lookup ) {
+			$this->mark_unanswered_lookup( $subscription );
+		} elseif ( $subscription->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) ) {
+			// A mark copied from the order holds the order's id.
+			$subscription->delete_meta_data( self::LOOKUP_UNANSWERED_META_KEY );
+		}
+	}
+
+	/**
+	 * Look up a renewal order, and its subscription, when the tax service did not answer
+	 * the subscription's last lookup.
+	 *
+	 * Subscriptions copies a renewal's lines and their tax from the subscription and does
+	 * not recalculate them, so every renewal would charge the tax the failed lookup left,
+	 * $0 when no saved rate applied. The subscription is looked up first, so that later
+	 * renewals copy the tax it gets, then the renewal, which is not locked yet. Each is one
+	 * TaxJar request. If the tax service still does not answer, both stay marked: the
+	 * renewal's next recalculation, and its payment page for a manual renewal, ask again.
+	 *
+	 * Hooked to wcs_renewal_order_created by init().
+	 *
+	 * @param WC_Order|mixed $renewal_order The renewal order Subscriptions created.
+	 * @param WC_Order|mixed $subscription  Its subscription.
+	 * @return WC_Order|mixed The renewal order, unchanged as a value.
+	 */
+	private function look_up_renewal_of_unanswered_subscription( $renewal_order, $subscription = null ) {
+		if ( ! $renewal_order instanceof WC_Order || ! $subscription instanceof WC_Order || ! $renewal_order->get_id() || ! $this->order_records_unanswered_lookup( $subscription ) ) {
+			return $renewal_order;
+		}
+
+		$this->look_up_unanswered_order( $subscription );
+
+		$this->mark_unanswered_lookup( $renewal_order );
+		if ( $this->order_tax_is_locked( $renewal_order ) ) {
+			$renewal_order->save_meta_data();
+		} else {
+			$this->look_up_unanswered_order( $renewal_order );
+		}
+
+		return $renewal_order;
 	}
 
 	/**

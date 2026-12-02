@@ -27,7 +27,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 	/**
 	 * How the fake tax service answers: 'answer', 'no_tax' (an answer of 0%, as for an
-	 * exempt product), 'timeout', an HTTP status for an outage, 'unreadable' for a 200
+	 * exempt product), 'timeout', 'timeout_priced' (a timeout for a lookup with a priced
+	 * line only), an HTTP status for an outage, 'unreadable' for a 200
 	 * that is not an answer, or 'zip_not_in_state' (a 400) or 'not_found' (a 404) for
 	 * an answer about the address.
 	 *
@@ -62,6 +63,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @var WC_Cart[]
 	 */
 	private $failed_carts = array();
+
+	/**
+	 * Hooks a test added to act as WooCommerce Subscriptions, removed on tear down.
+	 *
+	 * @var array[] Hook name, callback, priority.
+	 */
+	private $subscriptions_hooks = array();
 
 	/**
 	 * Load the integration's dependencies.
@@ -158,6 +166,16 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * Remove the fixture rows, products, options and request state.
 	 */
 	public function tear_down() {
+		foreach ( $this->subscriptions_hooks as $hook ) {
+			remove_filter( $hook[0], $hook[1], $hook[2] );
+		}
+		$this->subscriptions_hooks = array();
+		if ( class_exists( 'WC_Subscriptions_Synchroniser' ) ) {
+			WC_Subscriptions_Synchroniser::reset();
+		}
+		if ( class_exists( 'WC_Subscriptions_Cart' ) ) {
+			WC_Subscriptions_Cart::$calculation_type = 'none';
+		}
 		delete_option( 'woocommerce_feature_fulfillments_enabled' );
 		wc_clear_notices();
 		WC()->cart->empty_cart();
@@ -217,6 +235,16 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		if ( 'timeout' === $this->taxjar ) {
 			return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+		}
+
+		// A lookup with a priced line times out, one of $0 lines is answered: a renewal's
+		// lookup that times out beside a free trial's that gets through.
+		if ( 'timeout_priced' === $this->taxjar ) {
+			foreach ( $body['line_items'] ?? array() as $line_item ) {
+				if ( 0 < (float) $line_item['unit_price'] ) {
+					return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+				}
+			}
 		}
 
 		if ( is_int( $this->taxjar ) ) {
@@ -1875,5 +1903,326 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
 		$this->assertSame( $notes, $this->notes( $order ), 'No note' );
 		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
+	}
+
+	// -------------------------------------------------------------------------
+	// WooCommerce Subscriptions: a free trial, its subscription and its renewals
+	// (George's ask 3 on WOOTAX-470, the AI review's secondary finding).
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Recurring cart key Subscriptions gives a monthly product.
+	 */
+	const RECURRING_CART_KEY = '2026_12_02_monthly';
+
+	/**
+	 * Add a hook, removed on tear down.
+	 *
+	 * @param string   $hook     Hook name.
+	 * @param callable $callback Callback.
+	 * @param int      $priority Priority.
+	 * @param int      $args     Accepted args.
+	 */
+	private function add_subscriptions_hook( $hook, $callback, $priority = 10, $args = 1 ) {
+		add_filter( $hook, $callback, $priority, $args );
+		$this->subscriptions_hooks[] = array( $hook, $callback, $priority );
+	}
+
+	/**
+	 * Act as WooCommerce Subscriptions (8.5) does for a $100 monthly product with a free
+	 * trial, and fill the cart with it at checkout.
+	 *
+	 * While a cart is totalled, the product costs $0 in the initial cart (the free trial)
+	 * and $100 in the recurring cart; the price filter is taken off again on
+	 * woocommerce_after_calculate_totals at priority 10. The recurring cart is a copy of
+	 * the cart, totalled inside the cart's total on woocommerce_calculated_total, and a
+	 * copy of it is kept for checkout. The initial cart goes to TaxJar at the first
+	 * payment through the doubles: $0.
+	 *
+	 * @return WC_Cart The recurring cart Subscriptions keeps.
+	 */
+	private function fill_cart_with_a_free_trial() {
+		require_once __DIR__ . '/class-wc-subscription-test-double.php';
+		require_once __DIR__ . '/wcs-functions-test-double.php';
+		require_once __DIR__ . '/class-wc-subscriptions-cart-test-double.php';
+		require_once __DIR__ . '/class-wc-subscriptions-synchroniser-test-double.php';
+
+		WC_Subscriptions_Synchroniser::$deferred_first_payment = true;
+		WC_Subscriptions_Cart::$calculation_type               = 'none';
+
+		$product        = $this->create_product();
+		$pricing        = false;
+		$recurring_cart = null;
+
+		$this->add_subscriptions_hook(
+			'woocommerce_before_calculate_totals',
+			static function () use ( &$pricing ) {
+				$pricing = true;
+			}
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_after_calculate_totals',
+			static function () use ( &$pricing ) {
+				$pricing = false;
+			}
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_product_get_price',
+			static function ( $price, $priced ) use ( &$pricing, $product ) {
+				return $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && $priced->get_id() === $product->get_id() ? '0' : $price;
+			},
+			100,
+			2
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_calculated_total',
+			static function ( $total, $cart ) use ( &$recurring_cart ) {
+				if ( WC()->cart !== $cart || 'none' !== WC_Subscriptions_Cart::$calculation_type ) {
+					return $total;
+				}
+				WC_Subscriptions_Cart::$calculation_type = 'recurring_total';
+				$cart_copy                               = clone $cart;
+				$cart_copy->recurring_cart_key           = self::RECURRING_CART_KEY;
+				$cart_copy->calculate_totals();
+				$recurring_cart                          = clone $cart_copy;
+				WC_Subscriptions_Cart::$calculation_type = 'none';
+
+				return $total;
+			},
+			1000,
+			2
+		);
+
+		WC()->cart->empty_cart();
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->customer->set_billing_location( 'US', 'CO', '80202', 'Denver' );
+		WC()->customer->set_shipping_location( 'US', 'CO', '80202', 'Denver' );
+		WC()->customer->set_billing_address_1( '1 Test St' );
+		WC()->customer->set_shipping_address_1( '1 Test St' );
+		add_filter( 'woocommerce_is_checkout', '__return_true' );
+
+		WC()->cart->calculate_totals();
+		$this->assertInstanceOf( WC_Cart::class, $recurring_cart, 'The recurring cart was totalled' );
+
+		return $recurring_cart;
+	}
+
+	/**
+	 * Create the subscription from its recurring cart, as Subscriptions' checkout does
+	 * (WC_Subscriptions_Checkout::create_subscription()): the order's meta is copied to
+	 * it first, then its lines and tax lines come from the recurring cart, and
+	 * woocommerce_checkout_create_subscription fires before the save.
+	 *
+	 * @param WC_Order $order          The order placed.
+	 * @param WC_Cart  $recurring_cart The recurring cart.
+	 * @param bool     $untaxed        Whether to take the tax off its lines, as when no
+	 *                                 saved rate applied to its recurring cart.
+	 * @return WC_Order The subscription.
+	 */
+	private function create_subscription( WC_Order $order, WC_Cart $recurring_cart, $untaxed = false ) {
+		$subscription = new WC_Subscription();
+		$subscription->set_address( self::address(), 'billing' );
+		$subscription->set_address( self::address(), 'shipping' );
+		$subscription->save();
+
+		foreach ( $order->get_meta_data() as $meta ) {
+			$subscription->update_meta_data( $meta->key, $meta->value );
+		}
+		WC()->checkout()->create_order_line_items( $subscription, $recurring_cart );
+		if ( $untaxed ) {
+			foreach ( $subscription->get_items() as $item ) {
+				$item->set_taxes( false );
+			}
+			$subscription->set_total( $recurring_cart->get_subtotal() );
+		} else {
+			WC()->checkout()->create_order_tax_lines( $subscription, $recurring_cart );
+			$subscription->set_cart_tax( $recurring_cart->get_cart_contents_tax() );
+			$subscription->set_shipping_tax( $recurring_cart->get_shipping_tax() );
+			$subscription->set_total( $recurring_cart->get_total( 'edit' ) );
+		}
+
+		do_action( 'woocommerce_checkout_create_subscription', $subscription, array(), $order, $recurring_cart );
+		$subscription->save();
+
+		return $subscription;
+	}
+
+	/**
+	 * Create a renewal order, as Subscriptions does (wcs_create_order_from_subscription()):
+	 * the subscription's meta, lines and tax lines are copied with their tax, nothing is
+	 * recalculated, and wcs_renewal_order_created filters the order.
+	 *
+	 * @param WC_Order $subscription The subscription.
+	 * @return WC_Order The renewal order, read back.
+	 */
+	private function create_renewal( WC_Order $subscription ) {
+		$renewal = wc_create_order();
+		$renewal->set_address( self::address(), 'billing' );
+		$renewal->set_address( self::address(), 'shipping' );
+		foreach ( $subscription->get_meta_data() as $meta ) {
+			$renewal->update_meta_data( $meta->key, $meta->value );
+		}
+		foreach ( $subscription->get_items() as $item ) {
+			$copy = new WC_Order_Item_Product();
+			$copy->set_props(
+				array(
+					'name'       => $item->get_name(),
+					'product_id' => $item->get_product_id(),
+					'quantity'   => $item->get_quantity(),
+					'tax_class'  => $item->get_tax_class(),
+					'subtotal'   => $item->get_subtotal(),
+					'total'      => $item->get_total(),
+					'taxes'      => $item->get_taxes(),
+				)
+			);
+			$renewal->add_item( $copy );
+		}
+		foreach ( $subscription->get_taxes() as $tax ) {
+			$copy = new WC_Order_Item_Tax();
+			$copy->set_props(
+				array(
+					'rate_id'            => $tax->get_rate_id(),
+					'rate_code'          => $tax->get_rate_code(),
+					'label'              => $tax->get_label(),
+					'compound'           => $tax->get_compound(),
+					'tax_total'          => $tax->get_tax_total(),
+					'shipping_tax_total' => $tax->get_shipping_tax_total(),
+					'rate_percent'       => $tax->get_rate_percent(),
+				)
+			);
+			$renewal->add_item( $copy );
+		}
+		$renewal->set_cart_tax( $subscription->get_cart_tax() );
+		$renewal->set_total( $subscription->get_total() );
+		$renewal->save();
+
+		$renewal = apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
+		$this->assertInstanceOf( WC_Order::class, $renewal );
+
+		return wc_get_order( $renewal->get_id() );
+	}
+
+	/**
+	 * @testdox A free-trial subscription of a taxable product whose recurring cart TaxJar answered: the trial order is $0, the subscription and its renewals are taxed.
+	 */
+	public function test_free_trial_subscription_renews_with_tax() {
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = $this->create_subscription( $order, $recurring_cart );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The free trial order is $0' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed at 6% of $100' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'No no tax record' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$renewal = $this->create_renewal( $subscription );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertSame( $lookups, $this->lookups, 'A renewal copies the tax: no TaxJar request' );
+	}
+
+	/**
+	 * @testdox A subscription whose recurring cart got no answer is taxed from the saved rates the trial order's answer left, is marked, and its next recalculation asks TaxJar.
+	 *
+	 * The recurring cart is totalled first, gets no answer, and is totalled again after
+	 * the trial order's answer saved the Denver rates, so WooCommerce taxes it from them.
+	 */
+	public function test_subscription_whose_recurring_cart_got_no_answer_is_looked_up_again() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = wc_get_order( $this->create_subscription( $order, $recurring_cart )->get_id() );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The free trial order is $0' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered for the trial order' );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The saved rates' );
+		$this->assertSame( (string) $subscription->get_id(), $subscription->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Its own mark' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$subscription->calculate_totals();
+		$subscription->save();
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'A recalculation that changes nothing asks TaxJar' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A subscription left with no tax because its recurring cart got no answer does not record "no tax charged" from the main cart's answer: it is marked, and its next recalculation asks TaxJar and taxes it.
+	 */
+	public function test_untaxed_subscription_does_not_take_the_main_cart_answer_as_its_record() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = wc_get_order( $this->create_subscription( $order, $recurring_cart, true )->get_id() );
+
+		$this->assertSame( array(), $subscription->get_taxes(), 'No tax lines' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar did not answer for the subscription' );
+		$this->assertSame( (string) $subscription->get_id(), $subscription->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Its own mark' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$subscription->calculate_totals();
+		$subscription->save();
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'A recalculation that changes nothing asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) wc_get_order( $subscription->get_id() )->get_total_tax(), 0.001, 'Taxed from the answer' );
+	}
+
+	/**
+	 * @testdox A renewal of a subscription whose recurring cart got no answer asks TaxJar for the subscription and the renewal, instead of copying the $0 tax.
+	 *
+	 * The renewal's request is the subscription's again, so it is answered from the cache.
+	 */
+	public function test_renewal_of_a_subscription_whose_lookup_got_no_answer_is_looked_up() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$renewal      = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request for the subscription; the renewal\'s is answered from the cache' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertFalse( $renewal->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal was answered' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription was answered' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$renewal = $this->create_renewal( $subscription );
+
+		$this->assertSame( $lookups, $this->lookups, 'The next renewal copies the tax: no TaxJar request' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox A renewal while TaxJar still does not answer is taxed from the saved rates, and the renewal and the subscription stay marked.
+	 *
+	 * The trial order's answer saved the Denver rates, so WooCommerce taxes the renewal
+	 * from them, as any order whose lookup gets no answer.
+	 */
+	public function test_renewal_while_the_tax_service_still_does_not_answer_stays_marked() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 503;
+		$renewal      = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The saved rates' );
+		$this->assertSame( (string) $renewal->get_id(), $renewal->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal is marked' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $renewal ) );
+		$this->assertSame( (string) $subscription->get_id(), wc_get_order( $subscription->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription stays marked' );
 	}
 }
