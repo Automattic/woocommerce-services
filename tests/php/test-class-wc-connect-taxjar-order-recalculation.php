@@ -329,9 +329,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The note an edit of an unpaid order gets in these tests: it asks TaxJar, and the
-	 * store here has no ZIP code, so nothing is sent and the order's recorded rates are
-	 * used. See WOOTAX-470.
+	 * The note an edit of an order that is not locked gets in these tests: it asks
+	 * TaxJar, and the store here has no ZIP code, so nothing is sent and the order's
+	 * recorded rates are used. See WOOTAX-470.
 	 */
 	private const STORE_ADDRESS_NOTE = 'Tax could not be calculated for this order, because the store address has no country or has a ZIP code that is not valid. Check the store address in WooCommerce > Settings > General, then the tax on this order.';
 

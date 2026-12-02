@@ -961,7 +961,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A quantity change on an unpaid order asks TaxJar.
+	 * @testdox A quantity change on an order that is not locked asks TaxJar.
 	 */
 	public function test_quantity_change_asks_taxjar() {
 		$fixture = $this->create_placed_order();
@@ -3103,7 +3103,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An amount change on an unpaid order TaxJar taxed none of asks TaxJar again, and the order stays at no tax while TaxJar still taxes none of it.
+	 * @testdox An amount change on an order TaxJar taxed none of, not locked yet, asks TaxJar again, and the order stays at no tax while TaxJar still taxes none of it.
 	 */
 	public function test_edit_of_an_order_taxjar_taxed_none_of_asks_taxjar_again() {
 		$fixture        = $this->rest_create_untaxed();
@@ -4217,7 +4217,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Shipping added to a taxed unpaid order that had none asks TaxJar, and is taxed.
+	 * @testdox Shipping added to a taxed order without shipping, not locked yet, asks TaxJar, and is taxed.
 	 *
 	 * Only shipping that was $0 on the order is asked about.
 	 */
@@ -4487,7 +4487,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox On an unpaid order, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the $0 tax.
+	 * @testdox On an order that is not locked, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the $0 tax.
 	 */
 	public function test_edit_after_a_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_asks_again() {
 		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -4504,12 +4504,12 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->requests = array();
 		$order          = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
 
-		$this->assertCount( 1, $this->requests, 'The next edit that changes the line asks again, as on any unpaid order' );
+		$this->assertCount( 1, $this->requests, 'The next edit that changes the line asks again, as on any order that is not locked' );
 		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
 	}
 
 	/**
-	 * @testdox While the tax service still does not answer, each edit that changes an unpaid order's tax asks once, and the order stays at no tax until it answers.
+	 * @testdox While the tax service still does not answer, each edit that changes the tax of an order that is not locked asks once, and the order stays at no tax until it answers.
 	 */
 	public function test_edit_while_the_tax_service_still_does_not_answer_asks_once_per_edit() {
 		$fixture           = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -4531,7 +4531,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox After a lookup the tax service did not answer, any recalculation of the unpaid order asks again, also one that changes nothing the tax is based on.
+	 * @testdox After a lookup the tax service did not answer, any recalculation of the order asks again while it is not locked, also one that changes nothing the tax is based on.
 	 */
 	public function test_any_recalculation_after_a_failed_lookup_asks_again() {
 		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -4574,7 +4574,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A paid order keeps the no tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
+	 * @testdox A paid (locked) order keeps the no tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
 	 */
 	public function test_paid_order_after_a_failed_lookup_is_not_looked_up_again() {
 		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -4634,7 +4634,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Recalculate asks TaxJar about an unpaid order it taxed none of, and the order stays at no tax when TaxJar still taxes none of it.
+	 * @testdox Recalculate asks TaxJar about an order it taxed none of, not locked yet, and the order stays at no tax when TaxJar still taxes none of it.
 	 */
 	public function test_recalculate_of_an_order_taxjar_taxed_none_of_asks_taxjar() {
 		$fixture = $this->rest_create_exempt_without_shipping();
@@ -4647,7 +4647,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	// -------------------------------------------------------------------------
-	// An unpaid order's edit that changes what its tax is based on asks TaxJar.
+	// On an order that is not locked, an edit that changes what its tax is based on asks TaxJar.
 	// -------------------------------------------------------------------------
 
 	/**
@@ -4705,7 +4705,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A line TaxJar exempted under a threshold, raised past it on an unpaid order, asks TaxJar and is taxed (New York clothing $50 to $300).
+	 * @testdox A line TaxJar exempted under a threshold, raised past it on an order that is not locked, asks TaxJar and is taxed (New York clothing $50 to $300).
 	 */
 	public function test_line_raised_past_a_threshold_on_an_order_taxjar_taxed_none_of_is_looked_up() {
 		$fixture = $this->rest_create_clothing_order( '50' );
@@ -4721,7 +4721,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A taxed line lowered under a threshold on an unpaid order asks TaxJar and loses its tax.
+	 * @testdox A taxed line lowered under a threshold on an order that is not locked asks TaxJar and loses its tax.
 	 */
 	public function test_line_lowered_under_a_threshold_is_looked_up() {
 		$fixture = $this->rest_create_clothing_order( '150' );
@@ -4735,7 +4735,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A line amount changed on an unpaid order asks TaxJar once; the same request again is answered from the cache.
+	 * @testdox A line amount changed on an order that is not locked asks TaxJar once; the same request again is answered from the cache.
 	 */
 	public function test_amount_change_asks_taxjar_and_a_repeated_request_is_cached() {
 		$fixture = $this->create_placed_order();
@@ -4755,7 +4755,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An item added to an unpaid order in a tax class that has rates on the order asks TaxJar.
+	 * @testdox An item in a tax class that has rates on the order, added to an order that is not locked, asks TaxJar.
 	 */
 	public function test_item_added_in_a_class_with_rates_is_looked_up() {
 		$fixture = $this->create_placed_order();
@@ -4778,7 +4778,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An item added to an unpaid order in a tax class with no rates on the order asks TaxJar and is taxed (WOOTAX-454).
+	 * @testdox An item in a tax class with no rates on the order, added to an order that is not locked, asks TaxJar and is taxed (WOOTAX-454).
 	 */
 	public function test_item_added_in_a_class_without_rates_is_looked_up() {
 		$fixture = $this->create_placed_order();
@@ -4807,7 +4807,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A fee added to an unpaid order asks TaxJar, and the fee is taxed at the products' rates.
+	 * @testdox A fee added to an order that is not locked asks TaxJar, and the fee is taxed at the products' rates.
 	 */
 	public function test_fee_added_is_looked_up() {
 		$fixture = $this->create_placed_order();
