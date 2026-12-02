@@ -2695,7 +2695,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	 *
 	 * Each line is array( price, tax class, taxes by rate id ). The shipping is taxed at
 	 * $shipping_taxes (none: untaxed, as Colorado leaves shipping). Each tax line is
-	 * array( rate id, percent ); its totals come from the lines and the shipping. Rows the
+	 * array( rate id, percent ), or array( rate id, percent, true ) for a compound rate;
+	 * its totals come from the lines and the shipping. Rows the
 	 * order was taxed at may since have changed in the table: the test sets the table.
 	 *
 	 * @param array $lines          Product lines.
@@ -2747,7 +2748,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			$tax_line->set_rate_code( 'US-RATE-' . $line[0] );
 			$tax_line->set_label( 'Tax ' . $line[1] . '%' );
 			$tax_line->set_rate_percent( $line[1] );
-			$tax_line->set_compound( false );
+			$tax_line->set_compound( ! empty( $line[2] ) );
 			$tax_line->set_tax_total( $cart_by_rate[ $line[0] ] ?? 0 );
 			$tax_line->set_shipping_tax_total( $shipping_taxes[ $line[0] ] ?? 0 );
 			$order->add_item( $tax_line );
@@ -6525,6 +6526,263 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			0.0,
 			20.66
 		);
+	}
+
+	/**
+	 * A Standard row for all of Colorado, with Shipping unticked.
+	 *
+	 * @param string $percent  Rate.
+	 * @param int    $priority Priority: one row per priority applies.
+	 * @param bool   $compound Whether it is compound (taxes the price and the rates before it).
+	 * @return int Rate id.
+	 */
+	private function insert_colorado_row( $percent, $priority, $compound = false ) {
+		return (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => $percent,
+				'tax_rate_name'     => 'Tax ' . $priority,
+				'tax_rate_priority' => $priority,
+				'tax_rate_compound' => $compound ? 1 : 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate_order'    => $priority,
+				'tax_rate_class'    => '',
+			)
+		);
+	}
+
+	/**
+	 * @testdox A line taxed at a state, a city and a special district rate has each taken off in proportion by a discount fee, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_each_of_several_rates_off_in_proportion() {
+		// Denver as TaxJar answers it: state 2.9%, city 4.81% and special district 1.1%,
+		// each its own row. Shipping is not taxed.
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '2.9000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$city    = $this->insert_colorado_row( '4.8100', 2 );
+		$special = $this->insert_colorado_row( '1.1000', 3 );
+		$make    = function () use ( $city, $special ) {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array(
+						'100',
+						'',
+						array(
+							$this->rate_id => '2.9',
+							$city          => '4.81',
+							$special       => '1.1',
+						),
+					),
+				),
+				array(),
+				array( array( $this->rate_id, 2.9 ), array( $city, 4.81 ), array( $special, 1.1 ) )
+			);
+		};
+
+		// The order costs $110. Each rate gives up -10 / 110 of what the line paid at it:
+		// -10 x 2.90 / 110 = -0.263636, -10 x 4.81 / 110 = -0.437273, -10 x 1.10 / 110 = -0.1.
+		// WooCommerce takes all 8.81% off the whole -$10 (-0.881), the shipping's share too.
+		// Cart tax 8.81 - 0.26 - 0.44 - 0.10 = 8.01; total 100 + 10 - 10 + 8.01 = 108.01.
+		$expected = array(
+			$this->rate_id => -0.263636,
+			$city          => -0.437273,
+			$special       => -0.1,
+		);
+		$rest     = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, $expected, 8.01, 0.0, 108.01 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, $expected, 8.01, 0.0, 108.01 );
+	}
+
+	/**
+	 * @testdox A line taxed at 5% and at a compound 8% has each taken off in proportion by a discount fee, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_a_compound_rate_off_in_proportion() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '5.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$compound = $this->insert_colorado_row( '8.0000', 2, true );
+		$make     = function () use ( $compound ) {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array(
+						'100',
+						'',
+						array(
+							$this->rate_id => '5',
+							$compound      => '8.4',
+						),
+					),
+				),
+				array(),
+				array( array( $this->rate_id, 5.0 ), array( $compound, 8.0, true ) )
+			);
+		};
+
+		// $100 pays 5.00 at 5% and 8.40 at the compound 8% (8% of 105). The order costs
+		// $110: -10 x 5.00 / 110 = -0.454545 and -10 x 8.40 / 110 = -0.763636. WooCommerce
+		// takes 5% of the whole -$10 and 8% of -10.50 off (-0.50 and -0.84).
+		// Cart tax 5.00 - 0.45 + 8.40 - 0.76 = 12.19; total 100 + 10 - 10 + 12.19 = 112.19.
+		$expected = array(
+			$this->rate_id => -0.454545,
+			$compound      => -0.763636,
+		);
+		$rest     = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, $expected, 12.19, 0.0, 112.19 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, $expected, 12.19, 0.0, 112.19 );
+	}
+
+	/**
+	 * A $20 line at 4% and $10 untaxed shipping, in Colorado.
+	 *
+	 * @return WC_Order
+	 */
+	private function create_placed_order_at_four_percent() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+
+		return $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		)['order'];
+	}
+
+	/**
+	 * @testdox On an order whose prices were entered including tax (as in the EU and Australia), a discount fee takes off only the tax charged, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_on_order_with_prices_entered_including_tax() {
+		// With automated taxes on, the plugin sets "Prices entered with tax" to No, so
+		// such an order was placed before they were turned on. A $20.80 price with 4% in it
+		// is kept as a $20 line paying 0.80; shipping $10, untaxed.
+		$make = function () {
+			$order = $this->create_placed_order_at_four_percent();
+			$order->set_prices_include_tax( true );
+			$order->save();
+
+			return $order;
+		};
+
+		// A fee is entered without tax, also on such an order. The order costs $30:
+		// -10 x 0.80 / 30 = -0.266667. Cart tax 0.80 - 0.27 = 0.53; total 20.53.
+		$rest = $this->add_negative_fee( $make()->get_id(), '-10.00' );
+		$this->assertTrue( $rest['order']->get_prices_include_tax(), 'REST: the order keeps prices entered with tax' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make(), '-10.00' );
+		$this->assertTrue( $recalc['order']->get_prices_include_tax(), 'Recalculate: the order keeps prices entered with tax' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+	}
+
+	/**
+	 * @testdox A discount fee bigger than the order takes off no more tax than the order was charged, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_bigger_than_the_order_takes_off_no_more_than_charged() {
+		// WooCommerce lowers a -$50 fee to -$30, what the order costs (calculate_totals()),
+		// before it taxes it. The fee takes off what -$30 does: -30 x 0.80 / 30 = -0.80, all
+		// the tax charged, not -50 x 0.80 / 30 = -1.33.
+		$rest = $this->add_negative_fee( $this->create_placed_order_at_four_percent()->get_id(), '-50.00' );
+		$this->assertEqualsWithDelta( -30.0, (float) $rest['order']->get_item( $rest['fee'] )->get_total(), 0.001, 'REST: WooCommerce lowers the fee' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.8 ), 0.0, 0.0, 0.0 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_at_four_percent(), '-50.00' );
+		$this->assertEqualsWithDelta( -30.0, (float) $recalc['order']->get_item( $recalc['fee'] )->get_total(), 0.001, 'Recalculate: WooCommerce lowers the fee' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.8 ), 0.0, 0.0, 0.0 );
+	}
+
+	/**
+	 * @testdox A discount fee WooCommerce has not lowered yet takes off no more tax than the order was charged, and a second one then takes none.
+	 */
+	public function test_discount_split_takes_off_no_more_than_charged_before_the_fee_is_lowered() {
+		// WooCommerce lowers a fee bigger than the order in calculate_totals(), before it
+		// taxes it on REST, Recalculate and checkout. Code that calculates the taxes alone
+		// skips that: the split itself counts the fees at no more than the order costs.
+		$order = $this->create_placed_order_at_four_percent();
+		$fees  = array();
+		foreach ( array( '-50', '-5' ) as $total ) {
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( 'Discount' );
+			$fee->set_total( $total );
+			$fee->set_tax_status( 'taxable' );
+			$fee->set_tax_class( '' );
+			$order->add_item( $fee );
+			$fees[] = $fee;
+		}
+
+		$split = new ReflectionMethod( $this->integration, 'split_negative_fees_taxes' );
+		$split->setAccessible( true );
+		$taxes = $split->invoke( $this->integration, $order );
+
+		// The order costs $30 and was charged 0.80. The -$50 fee counts as -$30 and takes
+		// all 0.80 off (at -$50 it would take -50 x 0.80 / 30 = -1.33); the -$5 fee after it
+		// has nothing left to take off.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.8 ), $taxes[ spl_object_id( $fees[0] ) ], 0.000001, 'the first fee' );
+		$this->assertSame( array(), $taxes[ spl_object_id( $fees[1] ) ], 'the second fee' );
+	}
+
+	/**
+	 * @testdox Two discount fees that come to more than the order take off no more tax than the order was charged, on REST and on Recalculate.
+	 */
+	public function test_two_discount_fees_take_off_no_more_than_charged() {
+		// Two -$20 fees on a $30 order: WooCommerce lowers the second to -$10. The first
+		// takes off -20 x 0.80 / 30 = -0.533333, the second -10 x 0.80 / 30 = -0.266667:
+		// 0.80 in all, the tax charged. Cart tax 0.80 - 0.53 - 0.27 = 0; total 0.
+		$expected = array(
+			array( $this->rate_id => -0.533333 ),
+			array( $this->rate_id => -0.266667 ),
+		);
+		$fee_line = array(
+			'name'       => 'Discount',
+			'total'      => '-20.00',
+			'tax_status' => 'taxable',
+			'tax_class'  => '',
+		);
+
+		$rest = $this->rest_update_beside_core_fee_warning( $this->create_placed_order_at_four_percent()->get_id(), array( 'fee_lines' => array( $fee_line, $fee_line ) ) );
+		$fees = array_values( $rest->get_fees() );
+		$this->assertCount( 2, $fees );
+		foreach ( $fees as $index => $fee ) {
+			$this->assertEqualsWithDelta( $expected[ $index ], $this->item_taxes_by_rate( $rest, $fee->get_id() ), 0.000001, "REST: fee {$index} taxes" );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $rest->get_cart_tax(), 0.001, 'REST: cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $rest->get_total(), 0.001, 'REST: total' );
+
+		$this->start_new_request();
+		$second = new WC_Order_Item_Fee();
+		$second->set_name( 'Discount' );
+		$second->set_total( '-20' );
+		$second->set_tax_status( 'taxable' );
+		$second->set_tax_class( '' );
+		$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_at_four_percent(), '-20.00', array( $second ) )['order'];
+		$fees   = array_values( $recalc->get_fees() );
+		$this->assertCount( 2, $fees );
+		foreach ( $fees as $index => $fee ) {
+			$this->assertEqualsWithDelta( $expected[ $index ], $this->item_taxes_by_rate( $recalc, $fee->get_id() ), 0.000001, "Recalculate: fee {$index} taxes" );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc->get_cart_tax(), 0.001, 'Recalculate: cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc->get_total(), 0.001, 'Recalculate: total' );
 	}
 
 	/**
