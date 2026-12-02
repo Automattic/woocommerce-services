@@ -1718,6 +1718,10 @@ class WC_Connect_TaxJar_Integration {
 	 * rather than re-derived by each consumer. The return value stays WooCommerce's
 	 * positional 5-tuple — `Address` is internal and never crosses the filter.
 	 *
+	 * When the filter turns a shopper with no address into WooCommerce's estimate at the
+	 * store, the store street is added after it runs. See
+	 * add_store_street_to_base_location_estimate().
+	 *
 	 * @param string|null $location_type Location type: 'base', 'shipping', or 'billing'.
 	 *                                   If null, uses woocommerce_tax_based_on option with
 	 *                                   local pickup override. Null is kept for backward
@@ -1761,7 +1765,64 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * @since 3.0.0
 		 */
-		return apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
+		$taxable_address = apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
+
+		if ( 'base' === $tax_based_on ) {
+			return $taxable_address;
+		}
+
+		return $this->add_store_street_to_base_location_estimate( $address, $taxable_address );
+	}
+
+	/**
+	 * Add the store street to WooCommerce's tax estimate at the store.
+	 *
+	 * Since WooCommerce 11.4, a shopper who has not entered a postcode or city yet, at the
+	 * default customer location "Shop base address", is taxed at the store: a callback on
+	 * `woocommerce_customer_taxable_address` fills in the store postcode and city. It leaves
+	 * the street empty, so TaxJar would be asked about the store's postcode and city
+	 * rather than the store itself, in a request local pickup does not share.
+	 *
+	 * When the filtered address is the store's country, state, postcode and city, with
+	 * no street, and the shopper entered none of the postcode, city and street, this adds
+	 * the store street. The lookup is then the one local pickup sends: the store's exact
+	 * rate, and one cache entry for both. Any other address is returned as it is.
+	 *
+	 * @param Address $shopper         The shopper's address, before the filter.
+	 * @param mixed   $taxable_address The filtered taxable address.
+	 * @return mixed The filtered address, with the store street at index 4 in that case.
+	 */
+	private function add_store_street_to_base_location_estimate( Address $shopper, $taxable_address ) {
+		if ( ! is_array( $taxable_address ) || count( $taxable_address ) < 4 ) {
+			return $taxable_address;
+		}
+
+		if ( '' !== $shopper->postcode() || '' !== $shopper->city() || '' !== $shopper->street() ) {
+			return $taxable_address;
+		}
+
+		$tuple    = array_values( $taxable_address );
+		$filtered = Address::from_taxable_tuple( $tuple );
+		$store    = Address::from_store_settings( $this->get_store_settings() );
+
+		$postcode = wc_normalize_postcode( $filtered->postcode() );
+		$city     = wc_strtoupper( $filtered->city() );
+
+		if (
+			'' === $store->street()
+			|| '' !== $filtered->street()
+			|| ( '' === $postcode && '' === $city )
+			|| $filtered->country() !== $store->country()
+			|| $filtered->state() !== $store->state()
+			|| wc_normalize_postcode( $store->postcode() ) !== $postcode
+			|| wc_strtoupper( $store->city() ) !== $city
+		) {
+			return $taxable_address;
+		}
+
+		$tuple[4] = $store->street();
+
+		return $tuple;
 	}
 
 	/**
