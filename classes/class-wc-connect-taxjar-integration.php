@@ -8196,8 +8196,10 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Every line is re-taxed: the old rates belonged to the old address, or there were
 	 * none. A fee is taxed at the rates of a product in its tax class, or keeps the tax
-	 * WC gave it when no product in that class has rates from the lookup. The address
-	 * and the change are recorded in a note when the address changed or the tax moved.
+	 * WC gave it when no product in that class has rates from the lookup. A taxable
+	 * negative fee (a discount) takes off only the tax the other items now get (see
+	 * split_negative_fees_taxes()), whatever its tax class. The address and the change
+	 * are recorded in a note when the address changed or the tax moved.
 	 *
 	 * An answer without rates means the store has no nexus at the address. The tax WC
 	 * calculated from the rate table is kept then, as checkout and the admin Recalculate
@@ -8253,12 +8255,19 @@ class WC_Connect_TaxJar_Integration {
 		}
 		$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
 
-		$percents = array();
-		$untaxed  = array();
+		$percents      = array();
+		$untaxed       = array();
+		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_key => $item ) {
 			if ( 'taxable' !== $item->get_tax_status() ) {
 				$item->set_taxes( false );
 				$this->run_order_item_tax_hook( $item );
+				continue;
+			}
+
+			// A negative fee takes off the tax the other items get: split once they are taxed.
+			if ( $this->is_negative_fee( $item ) ) {
+				$negative_fees[] = $item;
 				continue;
 			}
 
@@ -8296,6 +8305,15 @@ class WC_Connect_TaxJar_Integration {
 
 			foreach ( $rates as $rate_id => $rate ) {
 				$percents[ $rate_id ] = array( 'rate_percent' => $rate['rate'] );
+			}
+		}
+
+		if ( $negative_fees ) {
+			$split = $this->split_negative_fees_taxes( $order );
+			foreach ( $negative_fees as $fee ) {
+				$fee_taxes = $split[ spl_object_id( $fee ) ] ?? array();
+				$fee->set_taxes( $fee_taxes ? array( 'total' => $fee_taxes ) : false );
+				$this->run_order_item_tax_hook( $fee );
 			}
 		}
 
