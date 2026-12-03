@@ -50,8 +50,66 @@ class WP_Test_WC_REST_Connect_Shipping_Carriers_Controller extends WC_Unit_Test_
 			->willReturn( $api_response );
 
 		$controller = new WC_REST_Connect_Shipping_Carriers_Controller( $this->api_client_mock, $this->setting_store_mock, $this->connect_logger_mock );
+		$actual     = $controller->get();
 
-		$this->assertSame( $api_response, $controller->get() );
+		$this->assertInstanceOf( WP_REST_Response::class, $actual );
+		$this->assertSame( 200, $actual->get_status() );
+		$this->assertSame(
+			array(
+				'success'  => true,
+				'carriers' => $api_response->carriers,
+			),
+			$actual->get_data()
+		);
+	}
+
+	/**
+	 * Bodies the client can hand back on a 200 that carry no carriers list.
+	 *
+	 * @return array[]
+	 */
+	public function provide_responses_without_carriers() {
+		return array(
+			'empty object'      => array( json_decode( '{}' ) ),
+			'JSON list'         => array( json_decode( '[{"id":"ca_123"}]' ) ),
+			'raw HTTP response' => array(
+				array(
+					'headers'  => array( 'content-type' => 'text/html' ),
+					'body'     => '<html></html>',
+					'response' => array(
+						'code'    => 200,
+						'message' => 'OK',
+					),
+				),
+			),
+		);
+	}
+
+	/**
+	 * @testdox GET connect/shipping/carriers answers an empty carriers list when the server body has none.
+	 *
+	 * @dataProvider provide_responses_without_carriers
+	 *
+	 * @param mixed $api_response What the client returns.
+	 */
+	public function test_get_without_carriers_returns_empty_list( $api_response ) {
+		$this->api_client_mock->expects( $this->once() )
+			->method( 'request' )
+			->with( 'GET', '/shipping/carriers' )
+			->willReturn( $api_response );
+
+		$controller = new WC_REST_Connect_Shipping_Carriers_Controller( $this->api_client_mock, $this->setting_store_mock, $this->connect_logger_mock );
+		$actual     = $controller->get();
+
+		$this->assertInstanceOf( WP_REST_Response::class, $actual );
+		$this->assertSame( 200, $actual->get_status() );
+		$this->assertSame(
+			array(
+				'success'  => true,
+				'carriers' => array(),
+			),
+			$actual->get_data()
+		);
 	}
 
 	/**

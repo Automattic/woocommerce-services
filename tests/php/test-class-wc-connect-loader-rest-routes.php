@@ -121,7 +121,7 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 	 * Register the plugin's routes for a store of the given type.
 	 *
 	 * @param bool                       $has_only_tax_functionality Whether the store is tax-only.
-	 * @param bool                       $wc_shipping_active        Whether WooCommerce Shipping is active.
+	 * @param bool                       $wc_shipping_active         Whether WooCommerce Shipping is active.
 	 * @param WC_Connect_API_Client|null $api_client                 API client to use, or null for a plain mock.
 	 */
 	private function register_routes_for_store( $has_only_tax_functionality, $wc_shipping_active, $api_client = null ) {
@@ -259,7 +259,33 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 		$response = $this->server->dispatch( new WP_REST_Request( 'GET', '/wc/v1/connect/shipping/carriers' ) );
 
 		$this->assertSame( 200, $response->get_status() );
-		$this->assertEquals( $carriers, $response->get_data() );
+		$this->assertEquals(
+			array(
+				'success'  => true,
+				'carriers' => $carriers->carriers,
+			),
+			$response->get_data()
+		);
+	}
+
+	/**
+	 * @testdox A grandfathered store answers GET connect/shipping/carriers with _fields=carriers.
+	 */
+	public function test_grandfathered_store_filters_carrier_accounts_by_fields() {
+		$carriers   = json_decode( '{"carriers":[{"id":"ca_123","carrier":"UPS","type":"UpsAccount","account":"A1B2C3"}]}' );
+		$api_client = $this->createMock( WC_Connect_API_Client_Live::class );
+		$api_client->method( 'get_carrier_accounts' )->willReturn( $carriers );
+
+		$this->register_routes_for_store( false, false, $api_client );
+
+		$request = new WP_REST_Request( 'GET', '/wc/v1/connect/shipping/carriers' );
+		$request->set_query_params( array( '_fields' => 'carriers' ) );
+
+		// WP_REST_Server::serve_request() applies _fields through this filter after dispatch().
+		$response = apply_filters( 'rest_post_dispatch', rest_ensure_response( $this->server->dispatch( $request ) ), $this->server, $request );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertEquals( array( 'carriers' => $carriers->carriers ), $response->get_data() );
 	}
 
 	/**
