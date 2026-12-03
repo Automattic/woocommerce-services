@@ -70,6 +70,17 @@ jobs:
                   echo "Accepted codes: ${codes:-none}"
                   echo "codes=$codes" >> "$GITHUB_OUTPUT"
 
+            # WP-CLI runs the check in the admin context, so WordPress raises PHP's
+            # memory limit to WP_MAX_MEMORY_LIMIT, 256M by default. The scan of this
+            # plugin peaks within a few MB of that, so small changes flip it between
+            # passing and "Allowed memory size of 268435456 bytes exhausted". The
+            # action has no input for it and writes its own .wp-env.json here, but
+            # wp-env merges .wp-env.override.json from the same folder into it.
+            - name: Raise the memory limit for the check
+              shell: bash
+              run: |
+                  echo '{ "config": { "WP_MAX_MEMORY_LIMIT": "512M" } }' > .wp-env.override.json
+
             - name: Run Plugin Check
               uses: WordPress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e # v1.1.9
               with:
