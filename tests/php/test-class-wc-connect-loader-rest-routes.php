@@ -97,16 +97,17 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 	/**
 	 * Build a loader whose dependencies are mocks, so rest_api_init() makes no remote calls.
 	 *
+	 * @param WC_Connect_API_Client|null $api_client API client to use, or null for a plain mock.
 	 * @return WC_Connect_Loader
 	 */
-	private function build_loader() {
+	private function build_loader( $api_client = null ) {
 		$loader = $this->getMockBuilder( 'WC_Connect_Loader' )
 			->disableOriginalConstructor()
 			->setMethods( null )
 			->getMock();
 
 		$loader->set_logger( $this->createMock( WC_Connect_Logger::class ) );
-		$loader->set_api_client( $this->createMock( WC_Connect_API_Client_Live::class ) );
+		$loader->set_api_client( $api_client ? $api_client : $this->createMock( WC_Connect_API_Client_Live::class ) );
 		$loader->set_service_schemas_store( $this->createMock( WC_Connect_Service_Schemas_Store::class ) );
 		$loader->set_service_settings_store( $this->createMock( WC_Connect_Service_Settings_Store::class ) );
 		$loader->set_payment_methods_store( $this->createMock( WC_Connect_Payment_Methods_Store::class ) );
@@ -119,10 +120,11 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 	/**
 	 * Register the plugin's routes for a store of the given type.
 	 *
-	 * @param bool $has_only_tax_functionality Whether the store is tax-only.
-	 * @param bool $wc_shipping_active         Whether WooCommerce Shipping is active.
+	 * @param bool                       $has_only_tax_functionality Whether the store is tax-only.
+	 * @param bool                       $wc_shipping_active        Whether WooCommerce Shipping is active.
+	 * @param WC_Connect_API_Client|null $api_client                 API client to use, or null for a plain mock.
 	 */
-	private function register_routes_for_store( $has_only_tax_functionality, $wc_shipping_active ) {
+	private function register_routes_for_store( $has_only_tax_functionality, $wc_shipping_active, $api_client = null ) {
 		add_filter( 'wc_connect_has_only_tax_functionality', $has_only_tax_functionality ? '__return_true' : '__return_false' );
 		add_filter(
 			'option_active_plugins',
@@ -135,7 +137,7 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 			}
 		);
 
-		$this->build_loader()->rest_api_init();
+		$this->build_loader( $api_client )->rest_api_init();
 	}
 
 	/**
@@ -240,6 +242,24 @@ class WP_Test_WC_Connect_Loader_REST_Routes extends WC_REST_Unit_Test_Case {
 
 		$this->assertSame( 200, $flag_response->get_status() );
 		$this->assertArrayHasKey( 'result', $flag_response->get_data() );
+	}
+
+	/**
+	 * @testdox A grandfathered store answers GET connect/shipping/carriers with the carrier accounts for an administrator.
+	 */
+	public function test_grandfathered_store_returns_carrier_accounts() {
+		$carriers   = json_decode( '{"carriers":[{"id":"ca_123","carrier":"UPS","type":"UpsAccount","account":"A1B2C3"}]}' );
+		$api_client = $this->createMock( WC_Connect_API_Client_Live::class );
+		$api_client->expects( $this->once() )
+			->method( 'get_carrier_accounts' )
+			->willReturn( $carriers );
+
+		$this->register_routes_for_store( false, false, $api_client );
+
+		$response = $this->server->dispatch( new WP_REST_Request( 'GET', '/wc/v1/connect/shipping/carriers' ) );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertEquals( $carriers, $response->get_data() );
 	}
 
 	/**

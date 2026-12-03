@@ -11,8 +11,13 @@ if ( class_exists( 'WC_REST_Connect_Shipping_Carriers_Controller' ) ) {
 class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_Controller {
 	protected $rest_base = 'connect/shipping/carriers';
 
+	/**
+	 * Get the store's carrier accounts from the Connect server.
+	 *
+	 * @return object|WP_Error The server's response body, or the error it returned.
+	 */
 	public function get() {
-		$response = $this->api_client->get_all_shipping_carriers();
+		$response = $this->api_client->get_carrier_accounts();
 		if ( is_wp_error( $response ) ) {
 			$error = new WP_Error(
 				$response->get_error_code(),
