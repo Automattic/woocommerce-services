@@ -44,6 +44,21 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $lookups = 0;
 
 	/**
+	 * Time limit each lookup was sent with, in seconds, after the http_request_args
+	 * filter WP_Http runs. proxy_request() sends every request with 60.
+	 *
+	 * @var int[]
+	 */
+	private $seen_timeouts = array();
+
+	/**
+	 * Failures the integration remembered with set_transient(), as name => expiration.
+	 *
+	 * @var array<string, int>
+	 */
+	private $remembered_failures = array();
+
+	/**
 	 * The integration, hooked by init() as on a store.
 	 *
 	 * @var WC_Connect_TaxJar_Integration
@@ -102,9 +117,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
 		delete_option( UntaxedOrdersNotice::OPTION_NAME );
 
-		$this->taxjar       = 'answer';
-		$this->lookups      = 0;
-		$this->failed_carts = array();
+		$this->taxjar              = 'answer';
+		$this->lookups             = 0;
+		$this->seen_timeouts       = array();
+		$this->remembered_failures = array();
+		$this->failed_carts        = array();
 
 		$this->integration = $this->make_integration();
 
@@ -232,6 +249,10 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	public function fake_taxjar( $path, $args ) {
 		++$this->lookups;
 		$body = json_decode( $args['body'], true );
+
+		// proxy_request() sends every request with a 60 s limit, then WP_Http runs this filter.
+		$sent                  = apply_filters( 'http_request_args', array( 'timeout' => 60 ), 'https://api.woocommerce.com/' . $path );
+		$this->seen_timeouts[] = $sent['timeout'];
 
 		if ( 'timeout' === $this->taxjar ) {
 			return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
@@ -1936,6 +1957,140 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The mark goes' );
 		$this->assertCount( $notes + 1, $this->notes( $order ), 'One note' );
 		$this->assertStringContainsString( 'because the sales tax service did not accept the order\'s address', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * Record the failures the integration remembers with set_transient().
+	 */
+	private function record_remembered_failures() {
+		add_action(
+			'set_transient',
+			function ( $transient, $value, $expiration ) {
+				if ( 0 === strpos( $transient, 'failed_' ) ) {
+					$this->remembered_failures[ $transient ] = $expiration;
+				}
+			},
+			10,
+			3
+		);
+	}
+
+	/**
+	 * Count the saves of existing orders, which send the order.updated webhook.
+	 *
+	 * @return ArrayObject Its count() is the number of saves since this was called.
+	 */
+	private function count_order_saves() {
+		$saves = new ArrayObject();
+		add_action(
+			'woocommerce_update_order',
+			static function ( $order_id ) use ( $saves ) {
+				$saves[] = $order_id;
+			}
+		);
+
+		return $saves;
+	}
+
+	/**
+	 * @testdox While TaxJar hangs, a payment page view waits at most the cart's time limit (10 s, wc_services_cart_tax_lookup_timeout), not the 60 s of other order lookups (D-5 on WOOTAX-470).
+	 */
+	public function test_pay_page_view_waits_at_most_the_cart_time_limit() {
+		$order               = $this->order_placed_during_an_outage( false );
+		$this->taxjar        = 'timeout';
+		$this->seen_timeouts = array();
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( array( 10 ), $this->seen_timeouts, 'One TaxJar request, with the cart limit' );
+
+		// A store that raised the cart limit raises this one too.
+		$second = $this->order_placed_during_an_outage( false );
+		add_filter(
+			'wc_services_cart_tax_lookup_timeout',
+			static function () {
+				return 25;
+			}
+		);
+		$this->taxjar        = 'timeout';
+		$this->seen_timeouts = array();
+
+		$this->show_pay_page( $second );
+
+		$this->assertSame( array( 25 ), $this->seen_timeouts, 'The filtered limit' );
+	}
+
+	/**
+	 * @testdox A payment page view whose lookup gets no answer is remembered for a minute for that order: views in that minute make no TaxJar request and do not recalculate or save the order (no order.updated webhook); another order still asks, and after the minute the view asks again.
+	 */
+	public function test_pay_page_view_failure_is_remembered_for_a_minute_per_order() {
+		$order = $this->order_placed_during_an_outage( false );
+		$other = $this->order_placed_during_an_outage( false );
+		$this->record_remembered_failures();
+		$this->taxjar = 'timeout';
+		$lookups      = $this->lookups;
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The first view asks' );
+		$this->assertSame( array( 60 ), array_values( $this->remembered_failures ), 'Remembered for one minute' );
+
+		$this->start_new_request();
+		$order    = wc_get_order( $order->get_id() );
+		$modified = $order->get_date_modified()->getTimestamp();
+		$saves    = $this->count_order_saves();
+		$this->show_pay_page( $order );
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Views in that minute ask nothing' );
+		$this->assertCount( 0, $saves, 'Nor save the order' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( $modified, $order->get_date_modified()->getTimestamp(), 'Not modified' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+
+		$this->show_pay_page( wc_get_order( $other->get_id() ) );
+		$this->assertSame( $lookups + 2, $this->lookups, 'Another order\'s view asks' );
+
+		foreach ( array_keys( $this->remembered_failures ) as $transient ) {
+			delete_transient( $transient );
+		}
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = wc_get_order( $order->get_id() );
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 3, $this->lookups, 'After the minute, the view asks again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'And shows the tax answered' );
+	}
+
+	/**
+	 * @testdox Pay after a payment page view whose lookup got no answer still asks TaxJar, with the full 60 s limit as placing an order does, and a view after it in that minute asks nothing.
+	 */
+	public function test_payment_after_a_failed_pay_page_view_asks_with_the_full_time_limit() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'timeout';
+		add_filter(
+			'wc_services_cart_tax_lookup_timeout',
+			static function () {
+				return 3;
+			}
+		);
+		$this->show_pay_page( $order );
+		$lookups             = $this->lookups;
+		$this->seen_timeouts = array();
+
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Pay asks although the view failed less than a minute ago' );
+		$this->assertSame( array( 60 ), $this->seen_timeouts, 'With the full limit, not the cart one' );
+		$this->assertStringStartsWith( 'Tax not calculated: the sales tax service did not answer when the customer paid', $this->notes( wc_get_order( $order->get_id() ) )[0] );
+
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'A view in the minute after Pay failed asks nothing' );
 	}
 
 	/**

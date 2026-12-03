@@ -372,6 +372,15 @@ class WC_Connect_TaxJar_Integration {
 	private const LOOKUP_UNANSWERED_META_KEY = '_wc_connect_taxjar_lookup_unanswered';
 
 	/**
+	 * Start of the name of the transient that remembers, for a minute, that the lookup of
+	 * an order on its payment page, or when its customer paid, got no answer. The order id
+	 * follows. While it is set, the order's payment page asks nothing (see
+	 * look_up_order_on_pay_page()), as a cart step skips a cart lookup that failed (see
+	 * is_failed_lookup_remembered()). Named like those, which start with failed_tj_tax_.
+	 */
+	private const PAY_PAGE_LOOKUP_FAILED_TRANSIENT = 'failed_tj_tax_order_';
+
+	/**
 	 * The US taxes in TaxJar's answers, in the order their rows are saved: City at
 	 * priority 1, County at 2, Special at 3 and State at 4. See get_answered_rates().
 	 */
@@ -418,6 +427,14 @@ class WC_Connect_TaxJar_Integration {
 	 * @var bool
 	 */
 	private $is_cart_lookup = false;
+
+	/**
+	 * Whether the lookups running now are for an order's payment page, so a customer is
+	 * waiting on them as on a cart step. See look_up_order_on_pay_page().
+	 *
+	 * @var bool
+	 */
+	private $is_pay_page_lookup = false;
 
 	/**
 	 * How many lookups in this request got no answer from the tax service.
@@ -492,8 +509,9 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Time limit in seconds for a cart lookup. A shopper is waiting on it, and each
-	 * checkout step can wait this long. Placing the order and order lookups keep the
-	 * API client's limit.
+	 * checkout step can wait this long. A view of an order's payment page uses it too.
+	 * Placing the order, paying for an order and other order lookups keep the API
+	 * client's limit.
 	 *
 	 * @var int
 	 */
@@ -570,7 +588,7 @@ class WC_Connect_TaxJar_Integration {
 		// Cache error response for 5 minutes.
 		$this->error_cache_time = MINUTE_IN_SECONDS * 5;
 
-		// Remember a failed cart lookup for 1 minute.
+		// Remember a failed cart lookup, or a failed lookup of an order on its payment page, for 1 minute.
 		$this->failed_lookup_cache_time = MINUTE_IN_SECONDS;
 
 		$this->is_itemized_tax_display = ( 'itemized' === get_option( 'woocommerce_tax_total_display' ) );
@@ -4437,8 +4455,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Each checkout step is its own request, so without this every step waits for the
 	 * same failing server. Placing the order always asks: its total is what the shopper
-	 * pays, and the server may be back. Order lookups always ask too, because no shopper
-	 * is waiting on them.
+	 * pays, and the server may be back. Order lookups do not use this. An order's payment
+	 * page remembers a failure by order instead (see look_up_order_on_pay_page()), and the
+	 * other order lookups always ask, because no shopper is waiting on them.
 	 *
 	 * @param string $cache_key Cache key of the lookup.
 	 * @return bool
@@ -4483,8 +4502,10 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * Raise it if the tax service often takes longer than this to answer your store. A
 		 * lookup that takes longer counts as failed, so the cart shows no tax until the
-		 * order is placed, and each step can make the shopper wait this long. Placing the
-		 * order and order lookups do not use this limit.
+		 * order is placed, and each step can make the shopper wait this long. From 3.7.8 it
+		 * also limits the lookup when the payment page of an order whose last lookup got no
+		 * answer is shown. Placing the order, paying for an order and other order lookups do
+		 * not use this limit.
 		 *
 		 * @since 3.7.7
 		 *
@@ -4496,16 +4517,19 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Send a lookup, with a short time limit when a shopper is waiting on a cart total.
+	 * Send a lookup, with a short time limit when a shopper is waiting on a cart total or
+	 * on an order's payment page.
 	 *
-	 * Placing the order keeps the long limit. A failure there charges $0 tax and cannot be
-	 * collected later, and the earlier steps skip a failed lookup, so it costs one wait.
+	 * Placing the order and paying for an order keep the long limit. A failure there
+	 * charges the saved rates or $0 tax, which cannot be collected later, and the earlier
+	 * steps and page views skip a failed lookup, so it costs one wait.
 	 *
 	 * @param string $json Request body.
 	 * @return mixed What smartcalcs_request() returned.
 	 */
 	private function send_lookup( $json ) {
-		if ( ! $this->is_cart_lookup || $this->is_placing_order() ) {
+		$short_limit = $this->is_pay_page_lookup || ( $this->is_cart_lookup && ! $this->is_placing_order() );
+		if ( ! $short_limit ) {
 			return $this->smartcalcs_request( $json );
 		}
 
@@ -6978,6 +7002,15 @@ class WC_Connect_TaxJar_Integration {
 	 * a note once (see get_refused_payment_lookup_note()). See
 	 * look_up_order_before_payment() for the payment itself.
 	 *
+	 * The customer waits on this as on a cart step, so it is treated as one (decision D-5
+	 * on WOOTAX-470): the lookup waits at most the cart's time limit (see
+	 * get_cart_lookup_timeout()), and a lookup of the order that got no answer here or at
+	 * payment is remembered for a minute (see remember_failed_pay_page_lookup()). Views in
+	 * that minute ask nothing, and do not recalculate or save the order, so they send no
+	 * order.updated webhook. While the tax service is down, views make at most one TaxJar
+	 * request per order per minute. The payment still asks, with the full time limit, as
+	 * placing an order does.
+	 *
 	 * Hooked to before_woocommerce_pay_form by init().
 	 *
 	 * @param WC_Order|mixed $order The order the customer is about to pay.
@@ -6987,10 +7020,36 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$outcome = $this->look_up_unanswered_order( $order, true );
-		if ( 'answered' !== $outcome && 'unanswered' !== $outcome ) {
+		if ( false !== get_transient( self::PAY_PAGE_LOOKUP_FAILED_TRANSIENT . (int) $order->get_id() ) ) {
+			// Logged even without debug logging, as a skipped cart step is (see smartcalcs_cache_request()).
+			$this->logger->log( 'Not requesting tax again for order #' . (int) $order->get_id() . ' on its payment page: its lookup failed less than a minute ago.', 'WCS Tax', true );
+
+			return;
+		}
+
+		$this->is_pay_page_lookup = true;
+		try {
+			$outcome = $this->look_up_unanswered_order( $order, true );
+		} finally {
+			$this->is_pay_page_lookup = false;
+		}
+
+		if ( 'unanswered' === $outcome ) {
+			$this->remember_failed_pay_page_lookup( $order );
+		} elseif ( 'answered' !== $outcome ) {
 			$this->add_order_tax_note( $order, $this->get_refused_payment_lookup_note( $order, $outcome ) );
 		}
+	}
+
+	/**
+	 * Remember for a minute that a lookup of an order before its customer pays got no
+	 * answer, so that its payment page does not ask again in that minute. See
+	 * look_up_order_on_pay_page(). The payment itself does not read it: it always asks.
+	 *
+	 * @param WC_Order $order The order.
+	 */
+	private function remember_failed_pay_page_lookup( WC_Order $order ) {
+		set_transient( self::PAY_PAGE_LOOKUP_FAILED_TRANSIENT . (int) $order->get_id(), 1, $this->failed_lookup_cache_time );
 	}
 
 	/**
@@ -7051,7 +7110,10 @@ class WC_Connect_TaxJar_Integration {
 	 * and add the note when it fails again. See look_up_order_before_payment().
 	 *
 	 * Each payment makes one TaxJar request, or none when the same request was answered
-	 * within the hour (see smartcalcs_cache_request()).
+	 * within the hour (see smartcalcs_cache_request()). It waits the API client's full
+	 * time limit, as placing an order does, and asks even when the payment page's lookup
+	 * failed less than a minute ago: the tax charged now is final. A lookup that gets no
+	 * answer here is remembered for the payment page (see look_up_order_on_pay_page()).
 	 *
 	 * @param WC_Order|mixed $order The order being paid.
 	 * @return bool Whether the answer changed the order's total, so the payment must not go ahead.
@@ -7065,6 +7127,7 @@ class WC_Connect_TaxJar_Integration {
 		$outcome      = $this->look_up_unanswered_order( $order, true );
 
 		if ( 'unanswered' === $outcome ) {
+			$this->remember_failed_pay_page_lookup( $order );
 			$this->add_order_tax_note(
 				$order,
 				sprintf(
