@@ -1102,20 +1102,40 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 	}
 
 	/**
-	 * The payload from WOOTAX-451, sent before the terms are accepted, leaves them unaccepted
-	 * after the next read migrates legacy options. The request must reach our guard even
-	 * on WooCommerce versions that already refuse unknown option names.
+	 * The two legacy writes that can accept terms after a subsequent read or page load.
+	 *
+	 * @return array
 	 */
-	public function test_legacy_tos_option_through_route_does_not_accept_tos() {
-		$this->allow_unknown_options_for_administrators();
+	public function provide_legacy_acceptance_options() {
+		return array(
+			'terms'  => array( 'wc_connect_tos_accepted' ),
+			'banner' => array( 'wc_connect_should_display_nux_after_jp_cxn_banner' ),
+		);
+	}
+
+	/**
+	 * Neither legacy write may accept terms on the owner's next admin page.
+	 * Use the native fallback on 11.1.0; newer versions need the permissions filter
+	 * to reach our guard rather than stop at WooCommerce's own permission check.
+	 *
+	 * @dataProvider provide_legacy_acceptance_options
+	 * @param string $name Legacy option name.
+	 */
+	public function test_legacy_option_through_route_does_not_accept_tos( $name ) {
+		if ( version_compare( WC_VERSION, '11.1.0', '>' ) ) {
+			$this->allow_unknown_options_for_administrators();
+		} else {
+			$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		}
 		delete_option( 'wc_connect_options' );
 		wp_set_current_user( $this->other_admin );
 
-		$response = $this->send( array( 'wc_connect_tos_accepted' => true ) );
+		$response = $this->send( array( $name => true ) );
+		$this->render_owner_banners();
 
-		$this->assert_refused( $response );
-		$this->assertFalse( get_option( 'wc_connect_tos_accepted' ) );
 		$this->assertFalse( $this->tos_accepted() );
+		$this->assert_refused( $response );
+		$this->assertFalse( get_option( $name ) );
 	}
 
 	/**
@@ -1340,6 +1360,10 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 		$this->assertFalse( WC_Connect_Nux::current_user_can_accept_tos() );
 		$this->assertSame( 200, $this->send( array( $name => 'yes' ) )->get_status() );
 		$this->assertSame( 'yes', get_option( $name ) );
+		$task = 'woocommerce_admin_dismissed_mobile_app_modal' === $name
+			? new Automattic\WooCommerce\Admin\Features\OnboardingTasks\Tasks\GetMobileApp()
+			: new Automattic\WooCommerce\Admin\Features\OnboardingTasks\Tasks\TourInAppMarketplace();
+		$this->assertTrue( $task->is_complete() );
 		$this->assertFalse( $this->tos_accepted() );
 
 		// An allowed dismissal must not permit another option in the same request.
