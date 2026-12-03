@@ -46,11 +46,12 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 	private $forget_answers_before_main_cart_total;
 
 	/**
-	 * WooCommerce's own estimate callback, unhooked for the test when this WooCommerce has one.
+	 * WooCommerce's own estimate callbacks, unhooked for the test when this WooCommerce has
+	 * one: each with its priority and accepted arguments, so tear_down() can hook it back.
 	 *
-	 * @var callable|null
+	 * @var array[]
 	 */
-	private $core_estimate_callback;
+	private $core_estimate_callbacks = array();
 
 	/**
 	 * $100 product in the cart.
@@ -107,13 +108,24 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 		$this->product->save();
 
 		// The test decides whether WooCommerce estimates, whatever this WooCommerce is.
-		$core_class = 'Automattic\WooCommerce\Internal\Tax\BaseLocationTaxEstimate';
-		if ( class_exists( $core_class ) ) {
-			$callback = array( wc_get_container()->get( $core_class ), 'estimate_base_location_address' );
-			if ( false !== has_filter( 'woocommerce_customer_taxable_address', $callback ) ) {
-				remove_filter( 'woocommerce_customer_taxable_address', $callback, 10 );
-				$this->core_estimate_callback = $callback;
+		// Found by class, not through wc_get_container()->get(): WooCommerce's test bootstrap
+		// swaps in a testing container, so get() returns another instance than the one
+		// WooCommerce hooked when it loaded (seen on WooCommerce 11.4.0-beta.1).
+		$this->core_estimate_callbacks = array();
+		$core_class                    = 'Automattic\WooCommerce\Internal\Tax\BaseLocationTaxEstimate';
+		$hook                          = isset( $GLOBALS['wp_filter']['woocommerce_customer_taxable_address'] ) ? $GLOBALS['wp_filter']['woocommerce_customer_taxable_address'] : null;
+		if ( $hook instanceof WP_Hook ) {
+			foreach ( $hook->callbacks as $priority => $callbacks ) {
+				foreach ( $callbacks as $callback ) {
+					$function = $callback['function'];
+					if ( is_array( $function ) && $function[0] instanceof $core_class && 'estimate_base_location_address' === $function[1] ) {
+						$this->core_estimate_callbacks[] = array( $function, $priority, $callback['accepted_args'] );
+					}
+				}
 			}
+		}
+		foreach ( $this->core_estimate_callbacks as $core_callback ) {
+			remove_filter( 'woocommerce_customer_taxable_address', $core_callback[0], $core_callback[1] );
 		}
 
 		$this->integration                           = $this->new_integration();
@@ -138,10 +150,10 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 		remove_filter( 'woocommerce_package_rates', array( $this, 'add_local_pickup' ) );
 		unset( $GLOBALS['wp']->query_vars['rest_route'] );
 
-		if ( $this->core_estimate_callback ) {
-			add_filter( 'woocommerce_customer_taxable_address', $this->core_estimate_callback, 10, 2 );
-			$this->core_estimate_callback = null;
+		foreach ( $this->core_estimate_callbacks as $core_callback ) {
+			add_filter( 'woocommerce_customer_taxable_address', $core_callback[0], $core_callback[1], $core_callback[2] );
 		}
+		$this->core_estimate_callbacks = array();
 
 		WC()->cart->empty_cart();
 		WC()->session->set( 'chosen_shipping_methods', array() );
