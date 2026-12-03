@@ -16,6 +16,18 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		);
 
 		/**
+		 * Non-compact options stored with autoload off.
+		 *
+		 * The service schemas are large and only the pages that use them read them,
+		 * so loading them on every request costs memory for nothing.
+		 *
+		 * @var array
+		 */
+		private static $not_autoloaded = array(
+			'services',
+		);
+
+		/**
 		 * Returns an array of option names for a given type.
 		 *
 		 * @param string $type The type of option to return. Defaults to 'compact'.
@@ -118,6 +130,9 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		 */
 		public static function update_option( $name, $value ) {
 			if ( self::is_valid( $name, 'non_compact' ) ) {
+				if ( in_array( $name, self::$not_autoloaded, true ) ) {
+					return update_option( "wc_connect_$name", $value, false );
+				}
 				return update_option( "wc_connect_$name", $value );
 			}
 			foreach ( array_keys( self::$grouped_options ) as $group ) {
@@ -127,6 +142,36 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 			}
 			wp_trigger_error( 'WC_Connect_Options::update_option', esc_html( sprintf( 'Invalid WooCommerce Tax option name: %s', $name ) ), E_USER_WARNING );
 			return false;
+		}
+
+		/**
+		 * Turns autoload off for options that older versions saved as autoloaded.
+		 *
+		 * An unchanged schema refresh does not save the option again, so its autoload
+		 * value would never change by itself. The check is a lookup in the autoloaded
+		 * options WordPress has already loaded, so it runs no query once the row is off.
+		 *
+		 * @since 3.7.8
+		 */
+		public static function maybe_disable_autoload() {
+			if ( wp_installing() ) {
+				return;
+			}
+
+			$alloptions = wp_load_alloptions();
+			foreach ( self::$not_autoloaded as $name ) {
+				$option = "wc_connect_$name";
+				if ( ! isset( $alloptions[ $option ] ) ) {
+					continue;
+				}
+
+				if ( ! wp_set_option_autoload( $option, false ) ) {
+					// The row is already off (or gone) but a persistent object cache still lists
+					// it. Drop the cached copy so the next request rebuilds it from the database
+					// instead of trying again on every request.
+					wp_cache_delete( 'alloptions', 'options' );
+				}
+			}
 		}
 
 		/**

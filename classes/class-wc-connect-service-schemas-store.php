@@ -57,6 +57,25 @@ if ( ! class_exists( 'WC_Connect_Service_Schemas_Store' ) ) {
 			return WC_Connect_Options::get_option( 'services', null );
 		}
 
+		/**
+		 * Whether service schemas are stored, without loading them when it can be avoided.
+		 *
+		 * Every successful fetch saves the fetch time, a small autoloaded option, and the
+		 * schemas, which are not autoloaded. The fetch time answers this on a normal
+		 * request. Without it, the schemas themselves are read.
+		 *
+		 * @since 3.7.8
+		 *
+		 * @return bool
+		 */
+		public function has_service_schemas() {
+			if ( null !== $this->get_last_fetch_timestamp() ) {
+				return true;
+			}
+
+			return (bool) $this->get_service_schemas();
+		}
+
 		protected function update_service_schemas( $service_schemas ) {
 			return WC_Connect_Options::update_option( 'services', $service_schemas );
 		}
