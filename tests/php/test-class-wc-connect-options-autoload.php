@@ -268,6 +268,57 @@ class WP_Test_WC_Connect_Options_Autoload extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A key that a filter adds to the autoloaded options is not a stored row: no query runs and
+	 * the cached autoloaded options are kept, however often the check runs.
+	 */
+	public function test_key_added_by_a_filter_runs_no_query_and_keeps_the_cache() {
+		add_filter(
+			'alloptions',
+			function ( $alloptions ) {
+				$alloptions[ self::SERVICES ] = 'added by a filter';
+				return $alloptions;
+			}
+		);
+		wp_load_alloptions();
+
+		$this->assertSame( 0, $this->count_queries( array( 'WC_Connect_Options', 'maybe_disable_autoload' ) ) );
+		$this->assertSame( 0, $this->count_queries( array( 'WC_Connect_Options', 'maybe_disable_autoload' ) ) );
+
+		$cached = wp_cache_get( 'alloptions', 'options' );
+		$this->assertIsArray( $cached );
+		$this->assertArrayHasKey( 'siteurl', $cached );
+		$this->assertNull( $this->autoload_in_db( self::SERVICES ) );
+	}
+
+	/**
+	 * When the row cannot be switched (the UPDATE changes nothing, as on a read-only database),
+	 * only this key leaves the cached autoloaded options, and the next check runs no query.
+	 */
+	public function test_failed_update_removes_only_this_key_from_the_cache() {
+		$this->store_autoloaded_row( $this->schemas() );
+		wp_load_alloptions();
+		$no_op_update = function ( $query ) {
+			if ( 0 === strpos( $query, 'UPDATE' ) && false !== strpos( $query, self::SERVICES ) ) {
+				global $wpdb;
+				return "UPDATE {$wpdb->options} SET autoload = autoload WHERE 1 = 0";
+			}
+			return $query;
+		};
+		add_filter( 'query', $no_op_update );
+
+		WC_Connect_Options::maybe_disable_autoload();
+		$queries_next_time = $this->count_queries( array( 'WC_Connect_Options', 'maybe_disable_autoload' ) );
+
+		remove_filter( 'query', $no_op_update );
+		$cached = wp_cache_get( 'alloptions', 'options' );
+		$this->assertIsArray( $cached );
+		$this->assertArrayHasKey( 'siteurl', $cached );
+		$this->assertArrayNotHasKey( self::SERVICES, $cached );
+		$this->assertSame( 0, $queries_next_time );
+		$this->assertSame( 'auto', $this->autoload_in_db( self::SERVICES ) );
+	}
+
+	/**
 	 * The plugin switches the row while it loads, before anything reads the schemas.
 	 */
 	public function test_plugin_load_runs_the_migration() {
