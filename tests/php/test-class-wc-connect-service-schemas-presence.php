@@ -353,4 +353,86 @@ class WP_Test_WC_Connect_Service_Schemas_Presence extends WC_Unit_Test_Case {
 
 		$this->assertNotFalse( wp_next_scheduled( 'wc_connect_fetch_service_schemas' ) );
 	}
+
+	/**
+	 * A read that finds the fetch time but no schemas row clears the fetch time, so the next
+	 * request fetches the schemas again.
+	 */
+	public function test_schema_read_without_row_clears_the_fetch_time() {
+		WC_Connect_Options::update_option( 'services_last_update', time() );
+		$store = $this->store_with_answer( $this->schemas() );
+
+		$this->assertNull( $store->get_service_schemas() );
+
+		$this->assertNull( $store->get_last_fetch_timestamp() );
+		$this->assertFalse( $store->has_service_schemas() );
+	}
+
+	/**
+	 * After that read, the next startup fetches the schemas and stores them with the fetch time.
+	 */
+	public function test_next_startup_fetches_after_a_read_found_no_row() {
+		WC_Connect_Options::update_option( 'services_last_update', time() );
+		$store  = $this->store_with_answer( $this->schemas() );
+		$loader = $this->loader_with_store( $store );
+		$store->get_all_shipping_method_ids();
+
+		$loader->schedule_service_schemas_fetch();
+
+		$this->assertEquals( $this->schemas(), $store->get_service_schemas() );
+		$this->assertNotNull( $store->get_last_fetch_timestamp() );
+		$this->assertSame( 'off', $this->autoload_in_db( self::SERVICES ) );
+	}
+
+	/**
+	 * With the schemas row there, a read writes and deletes nothing.
+	 */
+	public function test_schema_read_with_row_writes_nothing() {
+		$this->store_schemas();
+		$fetch_time = get_option( 'wc_connect_services_last_update' );
+		$changes    = 0;
+		$count      = function () use ( &$changes ) {
+			++$changes;
+		};
+		add_action( 'added_option', $count );
+		add_action( 'updated_option', $count );
+		add_action( 'deleted_option', $count );
+
+		$this->assertEquals( $this->schemas(), $this->store_with_answer( $this->schemas() )->get_service_schemas() );
+
+		$this->assertSame( 0, $changes );
+		$this->assertSame( $fetch_time, get_option( 'wc_connect_services_last_update' ) );
+	}
+
+	/**
+	 * The first fetch on a new store keeps its fetch time.
+	 */
+	public function test_first_fetch_keeps_the_fetch_time() {
+		$store = $this->store_with_answer( $this->schemas() );
+
+		$this->assertTrue( $store->fetch_service_schemas_from_connect_server() );
+
+		$this->assertNotNull( $store->get_last_fetch_timestamp() );
+		$this->assertEquals( $this->schemas(), $store->get_service_schemas() );
+	}
+
+	/**
+	 * A store whose last fetch was refused still waits for the daily fetch after the fetch time
+	 * was cleared, as a store without schemas does.
+	 */
+	public function test_auth_failure_is_not_retried_after_a_read_found_no_row() {
+		WC_Connect_Options::update_option( 'services_last_update', time() );
+		WC_Connect_Options::update_option( 'services_last_result_code', '401' );
+		$store = $this->getMockBuilder( 'WC_Connect_Service_Schemas_Store' )
+			->disableOriginalConstructor()
+			->onlyMethods( array( 'fetch_service_schemas_from_connect_server' ) )
+			->getMock();
+		$store->expects( $this->never() )->method( 'fetch_service_schemas_from_connect_server' );
+		$store->get_service_schemas();
+
+		$this->loader_with_store( $store )->schedule_service_schemas_fetch();
+
+		$this->assertNull( $store->get_last_fetch_timestamp() );
+		$this->assertNotFalse( wp_next_scheduled( 'wc_connect_fetch_service_schemas' ) );
+	}
 }
