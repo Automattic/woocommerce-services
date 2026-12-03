@@ -1303,4 +1303,70 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 		$this->assertSame( $before, get_option( $name ) );
 		$this->assertFalse( $this->tos_accepted() );
 	}
+
+	/**
+	 * Setup dismissals must work for both non-owners and stores without an owner.
+	 *
+	 * @return array
+	 */
+	public function provide_setup_dismissals() {
+		return array(
+			'mobile app, connected'    => array( 'woocommerce_admin_dismissed_mobile_app_modal', true ),
+			'marketplace, connected'   => array( 'woocommerce_admin_dismissed_in_app_marketplace_tour', true ),
+			'mobile app, unconnected'  => array( 'woocommerce_admin_dismissed_mobile_app_modal', false ),
+			'marketplace, unconnected' => array( 'woocommerce_admin_dismissed_in_app_marketplace_tour', false ),
+		);
+	}
+
+	/**
+	 * Preserve the setup task writes omitted from WooCommerce 11.1.0's default list.
+	 *
+	 * @dataProvider provide_setup_dismissals
+	 * @param string $name Option name.
+	 * @param bool   $connected Whether the store has a connection owner.
+	 */
+	public function test_setup_dismissal_through_route( $name, $connected ) {
+		if ( ! $connected ) {
+			WCS_Test_Jetpack_Connection::reset();
+			WCS_Test_Jetpack_Connection::set_offline( false );
+		}
+		wp_set_current_user( $this->other_admin );
+		if ( version_compare( WC_VERSION, '11.1.0', '>' ) ) {
+			$this->allow_unknown_options_for_administrators();
+		} else {
+			$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		}
+
+		$this->assertFalse( WC_Connect_Nux::current_user_can_accept_tos() );
+		$this->assertSame( 200, $this->send( array( $name => 'yes' ) )->get_status() );
+		$this->assertSame( 'yes', get_option( $name ) );
+		$this->assertFalse( $this->tos_accepted() );
+
+		// An allowed dismissal must not permit another option in the same request.
+		$response = $this->send(
+			array(
+				$name                  => 'no',
+				'jetpack_offline_mode' => '1',
+			)
+		);
+		$this->assert_refused( $response );
+		$this->assertSame( 'yes', get_option( $name ) );
+		$this->assertFalse( WC_Connect_Jetpack::is_offline_mode() );
+		delete_option( $name );
+	}
+
+	/**
+	 * An unrelated unknown option must not tell an unconnected admin to find an owner.
+	 */
+	public function test_unknown_option_has_endpoint_error_message() {
+		$this->allow_unknown_options_for_administrators();
+		WCS_Test_Jetpack_Connection::reset();
+		WCS_Test_Jetpack_Connection::set_offline( false );
+		wp_set_current_user( $this->other_admin );
+
+		$response = $this->send( array( 'thirdparty_setting' => 'yes' ) );
+		$this->assert_refused( $response );
+		$this->assertSame( 'This option cannot be changed through this endpoint.', $response->get_data()['message'] );
+		$this->assertFalse( get_option( 'thirdparty_setting' ) );
+	}
 }

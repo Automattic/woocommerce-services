@@ -339,8 +339,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		 * an accepted ToS on the next request by a user who can manage WooCommerce and may
 		 * accept the terms. A user who may not accept them may not change wc_connect_options
 		 * there at all; writing back its stored value is allowed. Other names must be in
-		 * WooCommerce's default allow-list: legacy grouped options can migrate into the ToS,
-		 * and Jetpack options can change the owner or enable offline mode. Unknown names
+		 * WooCommerce's default allow-list or its two legacy setup dismissals. Legacy grouped
+		 * options can migrate into the ToS, and Jetpack options can change the owner or enable
+		 * offline mode. Unknown names
 		 * are refused even for unchanged values or alternative spellings. Without an owner (not
 		 * connected, or a site-only connection) the opt-in stays writable, as WooCommerce
 		 * sets it in its tax task and when Jetpack registers the site, before the store has
@@ -371,20 +372,25 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				return null;
 			}
 
-			$changes_tos = false;
+			$changes_tos        = false;
+			$has_unknown_option = false;
 
-			// Without the list, every name counts as unknown, so the guard fails closed.
+			// Without the list, only the two known setup dismissals below remain allowed.
 			$default_permissions = array( 'Automattic\WooCommerce\Admin\API\Options', 'get_default_option_permissions' );
 			$permitted_options   = is_callable( $default_permissions ) ? call_user_func( $default_permissions ) : array();
 			if ( ! is_array( $permitted_options ) ) {
 				$permitted_options = array();
 			}
 
+			// WooCommerce 11.1.0 writes these setup dismissals but omits them from its list.
+			$permitted_options['woocommerce_admin_dismissed_mobile_app_modal']        = true;
+			$permitted_options['woocommerce_admin_dismissed_in_app_marketplace_tour'] = true;
+
 			foreach ( $params as $name => $value ) {
 				// Use exact names from the unfiltered list. The legacy route can write the
 				// Jetpack options our authorization check trusts, including via collation aliases.
 				if ( ! array_key_exists( $name, $permitted_options ) ) {
-					$changes_tos = true;
+					$has_unknown_option = true;
 					continue;
 				}
 
@@ -404,13 +410,15 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				}
 			}
 
-			if ( ! $changes_tos || self::current_user_can_accept_tos() ) {
+			if ( ( ! $changes_tos && ! $has_unknown_option ) || self::current_user_can_accept_tos() ) {
 				return null;
 			}
 
 			return new WP_Error(
 				'wc_connect_tos_owner_only',
-				__( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
+				$has_unknown_option
+					? __( 'This option cannot be changed through this endpoint.', 'woocommerce-services' )
+					: __( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
 				array( 'status' => rest_authorization_required_code() )
 			);
 		}
