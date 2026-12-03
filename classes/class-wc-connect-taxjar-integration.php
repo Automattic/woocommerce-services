@@ -6403,8 +6403,9 @@ class WC_Connect_TaxJar_Integration {
 	 * rates it was charged at (a rate it paid nothing under stays at $0); a new item or
 	 * fee, or one whose tax class or status changed, at the rates of an existing item in
 	 * the same tax class; a new shipping line at the rates of the existing shipping.
-	 * A negative fee that is new or changed takes off only the tax the other items get
-	 * (see split_discounts_by_charged_taxes()).
+	 * A taxable negative fee takes off only the tax the other items get (see
+	 * split_discounts_by_charged_taxes()), also when the edit left it as it was: its share
+	 * of each item follows what the items cost and are charged now, as on Recalculate.
 	 * If the edit removed the last item of that class (or all the shipping), the rates
 	 * the removed items were taxed at are used. With no such rate on the order, such an
 	 * item is left untaxed and the note says so, unless it is shipping on an order
@@ -6639,7 +6640,11 @@ class WC_Connect_TaxJar_Integration {
 				$is_rated = 0.0 !== (float) $this->get_order_item_saved_base( $item )['total'] || 0.0 === (float) $item->get_total();
 			}
 
-			if ( $is_known && ! in_array( (int) $item_id, $changed_ids, true ) ) {
+			$is_discount_fee = $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status();
+
+			// An item the edit left as it was keeps its tax. Not a discount fee: its tax
+			// follows the other items', split below.
+			if ( $is_known && ! in_array( (int) $item_id, $changed_ids, true ) && ! $is_discount_fee ) {
 				if ( isset( $snapshot['item_taxes'][ $key ] ) ) {
 					$planned[] = array(
 						'item'     => $item,
@@ -6660,8 +6665,9 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			// A negative fee takes off the tax the other items get, whether it is new,
-			// changed, or moved to another class or made taxable: split once they are planned.
-			if ( $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status() ) {
+			// changed, moved to another class or made taxable, or left as it was while
+			// the items it is shared over changed: split once they are planned.
+			if ( $is_discount_fee ) {
 				$negative_fees[ count( $planned ) ] = $item;
 				$planned[]                          = array(
 					'item'     => $item,

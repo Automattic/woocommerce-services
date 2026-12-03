@@ -746,9 +746,10 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	 * product, a $10 product that is not taxable and a taxable -$10 fee.
 	 *
 	 * @param array $shipping_lines Shipping lines. Default none.
+	 * @param array $more           More body keys, such as coupon_lines. Default none.
 	 * @return array{order: WC_Order, taxable: int, untaxed: int, fee: int}
 	 */
-	private function rest_create_with_discount_fee( array $shipping_lines = array() ) {
+	private function rest_create_with_discount_fee( array $shipping_lines = array(), array $more = array() ) {
 		$untaxed = $this->create_product( '10' );
 		$untaxed->set_tax_status( 'none' );
 		$untaxed->save();
@@ -776,7 +777,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 					),
 				),
 				'shipping_lines' => $shipping_lines,
-			)
+			) + $more
 		);
 
 		$lines = array_keys( $order->get_items() );
@@ -832,6 +833,123 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 		$this->assert_order_tax( $recalculated, 0.80, 0.0, 20.80 );
+	}
+
+	/**
+	 * @testdox A REST edit that adds a product and leaves the discount fee as it was splits the fee again, as Recalculate does, and asks TaxJar nothing.
+	 */
+	public function test_rest_edit_beside_unchanged_discount_fee_splits_it_again() {
+		$created = $this->rest_create_with_discount_fee();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		// The $100 product takes the $20 product's rates: 2.90 + 3.10. The fee is shared
+		// over 20 + 10 + 100 = 130, charged 2.9% 0.58 + 2.90 = 3.48 and 3.1% 0.62 + 3.10 = 3.72:
+		// 2.9%: -10 x 3.48 / 130 = -0.267692
+		// 3.1%: -10 x 3.72 / 130 = -0.286154
+		// Cart tax 0.58 + 2.90 - 0.27 + 0.62 + 3.10 - 0.29 = 6.64; total 120 + 6.64 = 126.64.
+		// Kept as it was, the fee would take off -0.40, for 6.80 and 126.80.
+		$expected = array(
+			array( 0.58, -0.267692 ),
+			array( 0.62, -0.286154 ),
+		);
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 6.64, 0.0, 126.64 );
+		$this->assertCount( 1, $this->requests, 'only the order\'s creation asked TaxJar' );
+
+		// A later Recalculate keeps that total.
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 6.64, 0.0, 126.64 );
+	}
+
+	/**
+	 * @testdox A REST-created order with a coupon and a discount fee splits the fee over the discounted items, as Recalculate does.
+	 */
+	public function test_rest_created_discount_fee_with_coupon_is_split_over_discounted_items() {
+		$coupon = WC_Helper_Coupon::create_coupon(
+			'tenoff',
+			array(
+				'discount_type' => 'fixed_cart',
+				'coupon_amount' => '10',
+			)
+		);
+
+		$created = $this->rest_create_with_discount_fee(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+			),
+			array( 'coupon_lines' => array( array( 'code' => 'tenoff' ) ) )
+		);
+		$order   = $created['order'];
+
+		// WooCommerce shares the fixed $10 coupon on an order evenly over the two lines: the
+		// $20 product is left at $15, the $10 one at $5; the shipping keeps its $10. Denver,
+		// 2.9% + 3.1%: the product's $15 is charged 0.435 + 0.465, the shipping 0.29 + 0.31.
+		// The fee is shared over 15 + 5 + 10 = 30:
+		// 2.9%: -10 x (0.435 + 0.29) / 30 = -0.241667
+		// 3.1%: -10 x (0.465 + 0.31) / 30 = -0.258333
+		// Cart tax 0.44 + 0.47 - 0.24 - 0.26 = 0.41, shipping tax 0.60,
+		// total 15 + 5 + 10 - 10 + 0.41 + 0.60 = 21.01.
+		// Split before the coupon (over 20 + 10 + 10 = 40), the fee would keep -0.2175 and
+		// -0.2325.
+		$expected = array(
+			array( 0.435, -0.241667 ),
+			array( 0.465, -0.258333 ),
+		);
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 0.41, 0.60, 21.01 );
+
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 0.41, 0.60, 21.01 );
+
+		$coupon->delete( true );
+	}
+
+	/**
+	 * @testdox A REST edit that leaves no taxed line beside a discount fee leaves the order at no tax, never below $0.
+	 */
+	public function test_rest_edit_that_leaves_no_taxed_line_beside_discount_fee_takes_no_tax_off() {
+		$created = $this->rest_create_with_discount_fee();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $created['taxable'],
+						'quantity' => 0,
+					),
+				),
+			)
+		);
+
+		// Only the $10 product that is not taxable is left: the fee takes no tax off.
+		// Kept as it was, it would take off -0.40, for tax of -0.40.
+		$this->assertSame( array(), array_filter( $this->taxes_by_rate( $order, $created['fee'] ) ), 'the fee takes no tax off' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 0.0 );
+		$this->assertCount( 1, $this->requests, 'only the order\'s creation asked TaxJar' );
 	}
 
 	/**

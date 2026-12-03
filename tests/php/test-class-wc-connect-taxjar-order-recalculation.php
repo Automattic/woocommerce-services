@@ -2190,7 +2190,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A new product beside a negative fee of its class takes only that class's rate.
+	 * @testdox A new product beside a negative fee of its class takes only that class's rate, and the fee is split again over it.
 	 */
 	public function test_new_item_beside_negative_fee_keeps_only_its_class_rate() {
 		$fixture = $this->create_placed_order_with_negative_fee();
@@ -2210,19 +2210,22 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 
 		$c_id = $this->other_line_item( $order, array( $fixture['a'], $fixture['r'] ) );
 
-		// C is Standard: $30 at 6% = 1.80. Everything else keeps its tax.
+		// C is Standard: $30 at 6% = 1.80. A and R keep their tax.
 		$this->assertEqualsWithDelta( array( $this->rate_id => 1.80 ), $this->item_taxes_by_rate( $order, $c_id ), 0.001, 'C is taxed at the Standard rate only' );
+		// The fee is shared over C too, as Recalculate shares it: cost 10 + 20 + 30 = 60,
+		// charged Standard 0.60 + 1.80 = 2.40, Reduced rate 0.40.
+		// Standard: -6 x 2.40 / 60 = -0.24. Reduced rate: -6 x 0.40 / 60 = -0.04.
 		$this->assertEqualsWithDelta(
 			array(
-				$this->rate_id              => -0.12,
-				$fixture['reduced_rate_id'] => -0.08,
+				$this->rate_id              => -0.24,
+				$fixture['reduced_rate_id'] => -0.04,
 			),
 			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
-			0.001,
-			'the fee keeps its split tax'
+			0.000001,
+			'the fee is split again over the new product'
 		);
-		$this->assertEqualsWithDelta( 2.60, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.80 + 1.80' );
-		$this->assertEqualsWithDelta( 56.60, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 6 + 30 + 2.60' );
+		$this->assertEqualsWithDelta( 2.52, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 + 0.40 + 1.80 - 0.24 - 0.04' );
+		$this->assertEqualsWithDelta( 56.52, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 6 + 30 + 2.52' );
 	}
 
 	/**
