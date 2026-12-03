@@ -1263,6 +1263,31 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox Recalculate with a slashed local pickup method posted asks at the store, as core unslashes the method again and saves local pickup.
+	 */
+	public function test_recalculate_with_slashed_local_pickup_posted_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		// A hand-built request: the items string carries local%5C_pickup, which parse_str() reads as local\_pickup.
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'local\_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', current( $order->get_shipping_methods() )->get_method_id(), 'core saved the unslashed method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
 	 * @testdox Recalculate after changing a local pickup line to delivery in the form asks at the posted address.
 	 */
 	public function test_recalculate_with_method_changed_to_delivery_in_form_asks_at_posted_address() {
@@ -1283,6 +1308,126 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assertCount( 1, $this->requests );
 		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
 		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate with local pickup posted for a shipping line whose id the form did not post asks at the posted address, as core keeps the saved method.
+	 */
+	public function test_recalculate_with_pickup_posted_without_its_line_id_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+		$saved       = $fixture['order']->get_item( $shipping_id )->get_method_id();
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method'       => array( $shipping_id => 'local_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertNotSame( 'local_pickup', $saved );
+		$this->assertSame( $saved, $order->get_item( $shipping_id )->get_method_id(), 'core kept the saved method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order with delivery posted for a shipping line whose id the form did not post asks at the store, as core keeps the saved method.
+	 */
+	public function test_recalculate_with_delivery_posted_without_its_line_id_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method'       => array( $shipping_id => 'flat_rate' ),
+				'shipping_method_title' => array( $shipping_id => 'Flat rate' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', $order->get_item( $shipping_id )->get_method_id(), 'core kept the saved method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order whose shipping line id is posted without a method asks at the posted address, as core saves the line with no method.
+	 */
+	public function test_recalculate_with_line_id_posted_without_its_method_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( '', $order->get_item( $shipping_id )->get_method_id(), 'core saved the line with no method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order whose method is posted as an array asks at the posted address, as core saves the line with no method.
+	 */
+	public function test_recalculate_with_method_posted_as_array_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => array( 'local_pickup' ) ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( '', $order->get_item( $shipping_id )->get_method_id(), 'core saved the line with no method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate with local pickup posted under a line id with trailing text asks at the store, as core saves it on the line with that numeric id.
+	 */
+	public function test_recalculate_with_pickup_posted_under_suffixed_line_id_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+		$posted_id   = $shipping_id . 'abc';
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $posted_id ),
+				'shipping_method'       => array( $posted_id => 'local_pickup' ),
+				'shipping_method_title' => array( $posted_id => 'Pickup' ),
+				'shipping_cost'         => array( $posted_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', $order->get_item( $shipping_id )->get_method_id(), 'core saved the method on the numeric id' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
 	}
 
 	/**
