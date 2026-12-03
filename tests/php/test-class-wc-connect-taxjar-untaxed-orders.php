@@ -1885,6 +1885,166 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A payment whose lookup the tax service refuses for the address (a 400 or 404) goes ahead with the order's tax, takes the mark off, and the note says the address was not accepted, not that the service did not answer.
+	 *
+	 * @dataProvider provide_refused_address
+	 *
+	 * @param string $refusal How the tax service refuses the address.
+	 */
+	public function test_payment_whose_lookup_is_refused_for_the_address_goes_ahead_with_a_note( $refusal ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = $refusal;
+		$lookups      = $this->lookups;
+		$notes        = $this->notes( $order );
+
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No "Tax not calculated" row' );
+		$new_notes = array_slice( $this->notes( $order ), 0, count( $this->notes( $order ) ) - count( $notes ) );
+		$this->assertCount( 1, $new_notes, 'One note: ' . wp_json_encode( $new_notes ) );
+		$this->assertStringStartsWith( 'Tax not calculated: the tax could not be looked up before the customer paid through the order\'s payment link, because the sales tax service did not accept the order\'s address. The order kept its current tax of ', $new_notes[0] );
+		$this->assertStringEndsWith( 'Check the order\'s address and its tax.', $new_notes[0] );
+		$this->assertStringNotContainsString( 'did not answer', $new_notes[0] );
+	}
+
+	/**
+	 * @testdox A payment page whose lookup the tax service refuses for the address takes the mark off and adds one note: later views and the payment ask nothing.
+	 *
+	 * @dataProvider provide_refused_address
+	 *
+	 * @param string $refusal How the tax service refuses the address.
+	 */
+	public function test_pay_page_lookup_refused_for_the_address_takes_the_mark_off_with_one_note( $refusal ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = $refusal;
+		$lookups      = $this->lookups;
+		$notes        = count( $this->notes( $order ) );
+
+		$this->show_pay_page( $order );
+
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->show_pay_page( $order );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked once, on the first view' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The mark goes' );
+		$this->assertCount( $notes + 1, $this->notes( $order ), 'One note' );
+		$this->assertStringContainsString( 'because the sales tax service did not accept the order\'s address', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * Pay for an order through the Store API (POST /wc/store/v1/checkout/<id>), with the
+	 * cheque gateway, as a guest with the order's key.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return WP_REST_Response
+	 */
+	private function pay_through_store_api( WC_Order $order ) {
+		update_option(
+			'woocommerce_cheque_settings',
+			array(
+				'enabled' => 'yes',
+				'title'   => 'Check payments',
+			)
+		);
+		WC()->payment_gateways()->init();
+		add_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+
+		$route = '/wc/store/v1/checkout/' . $order->get_id();
+		// What WordPress sets for a REST request, which rest_get_server()->dispatch() does not.
+		$GLOBALS['wp']->query_vars['rest_route'] = $route;
+
+		$address = array_merge(
+			self::address(),
+			array(
+				'first_name' => 'Ann',
+				'last_name'  => 'Lee',
+				'phone'      => '5555555555',
+			)
+		);
+		unset( $address['email'] );
+
+		$request = new WP_REST_Request( 'POST', $route );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body(
+			wp_json_encode(
+				array(
+					'key'              => $order->get_order_key(),
+					'billing_email'    => $order->get_billing_email(),
+					'billing_address'  => array_merge( $address, array( 'email' => $order->get_billing_email() ) ),
+					'shipping_address' => $address,
+					'payment_method'   => 'cheque',
+				)
+			)
+		);
+
+		try {
+			return rest_get_server()->dispatch( $request );
+		} finally {
+			remove_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+			unset( $GLOBALS['wp']->query_vars['rest_route'] );
+			delete_option( 'woocommerce_cheque_settings' );
+			WC()->payment_gateways()->init();
+		}
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route for an order asks TaxJar first, as the payment page does: a new total stops the payment once, then it goes through.
+	 */
+	public function test_store_api_payment_asks_the_tax_service_and_stops_once_for_a_new_total() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$this->assertSame( 'The tax on this order was updated. Check the new total, then pay again.', $response->get_data()['message'] );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+
+		$this->start_new_request();
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so.
+	 */
+	public function test_store_api_payment_while_the_tax_service_still_does_not_answer_goes_ahead_with_a_note() {
+		$order   = $this->order_placed_during_an_outage( false );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$payment_notes = array_filter(
+			$this->notes( $order ),
+			static function ( $note ) {
+				return 0 === strpos( $note, 'Tax not calculated: the sales tax service did not answer when the customer paid through the order\'s payment link' );
+			}
+		);
+		$this->assertCount( 1, $payment_notes, 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+	}
+
+	/**
 	 * @testdox An order shipped before payment (on account, cash on delivery) is locked: it keeps its tax, is not looked up on its payment page, at payment or on an edit, and shows no mark (George's ask 2).
 	 */
 	public function test_order_shipped_before_payment_is_locked_and_not_looked_up() {
@@ -2203,6 +2363,32 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$this->assertSame( $lookups, $this->lookups, 'The next renewal copies the tax: no TaxJar request' );
 		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox A renewal created in an AJAX request, as the Action Scheduler's async runner creates it, asks TaxJar for the subscription and the renewal too.
+	 */
+	public function test_renewal_created_in_an_ajax_request_is_looked_up() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			$renewal = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request for the subscription; the renewal\'s is answered from the cache' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertFalse( $renewal->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal was answered' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription was answered' );
 	}
 
 	/**
