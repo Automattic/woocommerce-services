@@ -74,6 +74,14 @@ final class TaxAreaRates {
 	private $origin;
 
 	/**
+	 * Keeps a merchant's state-wide rates off a merged set:
+	 * fn( string $state, string $area, string $label, string $tax_class, int[] $priorities, bool $dry_run ): int[].
+	 *
+	 * @var callable|null
+	 */
+	private $nullify;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable      $rate_name      fn( string $taxjar_key, string $area ): string, the name a lookup gives a tax's row.
@@ -81,13 +89,17 @@ final class TaxAreaRates {
 	 * @param TaxAreaLookup $lookup         Where typed addresses are matched to their tax area.
 	 * @param callable      $backup         fn(): bool, writes a CSV backup of the rate table.
 	 * @param callable      $origin         fn(): ?string, the store address and nexus lookups are made from now.
+	 * @param callable|null $nullify        fn( string $state, string $area, string $label, string $tax_class, int[] $priorities, bool $dry_run ): int[],
+	 *                                      adds (or, in a dry run, finds) a 0% row in a merged set at each priority where a
+	 *                                      state-wide rate would add to the set's taxes, and gives those priorities.
 	 */
-	public function __construct( callable $rate_name, callable $nullified_name, TaxAreaLookup $lookup, callable $backup, callable $origin ) {
+	public function __construct( callable $rate_name, callable $nullified_name, TaxAreaLookup $lookup, callable $backup, callable $origin, ?callable $nullify = null ) {
 		$this->rate_name      = $rate_name;
 		$this->nullified_name = $nullified_name;
 		$this->lookup         = $lookup;
 		$this->backup         = $backup;
 		$this->origin         = $origin;
+		$this->nullify        = $nullify;
 	}
 
 	/**
@@ -188,8 +200,8 @@ final class TaxAreaRates {
 	 * The variants of a tax area saved in a state, with the taxes each one has.
 	 *
 	 * Read from the rows: a lookup's rows limited to only one of the area's labels, with no
-	 * postcode, named after one of the taxes. A row a merchant renamed or limited to other
-	 * places is not one of them.
+	 * postcode, named after one of the taxes, above 0%. A row a merchant renamed or limited
+	 * to other places is not one of them.
 	 *
 	 * @param string $country Country code.
 	 * @param string $state   State code, as stored.
@@ -209,7 +221,7 @@ final class TaxAreaRates {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$results = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT rates.tax_rate_id, rates.tax_rate_name, locations.location_code
+				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate, locations.location_code
 				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
 				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON locations.tax_rate_id = rates.tax_rate_id AND locations.location_type = 'city'
 				WHERE rates.tax_rate_country = %s AND rates.tax_rate_state = %s
@@ -242,8 +254,9 @@ final class TaxAreaRates {
 				);
 			}
 
+			// A row at 0% charges no tax: a lookup saves none (WOOTAX-416).
 			$tax = array_search( (string) $result['tax_rate_name'], $names, true );
-			if ( false !== $tax ) {
+			if ( false !== $tax && 0.0 < (float) $result['tax_rate'] ) {
 				$variants[ $number ]['taxes'][] = $tax;
 			}
 		}
@@ -273,6 +286,21 @@ final class TaxAreaRates {
 	 *   deleted. Orders keep the tax lines (rate id, name, amounts) they were charged.
 	 * - Each typed address is matched to its variant (see TaxAreaLookup), so the rate table
 	 *   still taxes it when TaxJar does not answer.
+	 * - Rows saved before a 0% answer stopped changing a row (WOOTAX-416) get the old rule
+	 *   once, as a lookup gives them (see WC_Connect_TaxJar_Integration::get_old_rule_rows()):
+	 *   a row named after a tax at 0% is deleted and does not count as one of the address's
+	 *   taxes, as every lookup before WOOTAX-416 saved one for each tax it answered at 0%.
+	 *   An address a lookup has matched to a set since rates are saved by tax area stays on
+	 *   that set: the lookup's answer is newer than the address's rows, so its rows for a
+	 *   tax the set does not have are deleted, as that lookup answered the tax at 0%. This
+	 *   heals a table 3.7.7 saved with a row holding another tax's rate (Albany, NY: a row
+	 *   named City Tax holding County's 4%). An address with every tax at 0% and no match
+	 *   is left as it is, for its next lookup.
+	 * - Each merged set gets a 0% row at each priority where a merchant's state-wide rate
+	 *   above its taxes would match its addresses, as a lookup adds one. A set does not
+	 *   always get one from its addresses' rows: from WooCommerce 11.3.1, which matches a
+	 *   ZIP+4 to rows limited to its 5-digit ZIP, a ZIP+4 looked up after its plain ZIP
+	 *   relies on the plain ZIP's 0% row, and the two can go to different sets.
 	 *
 	 * Rows are left as they are when they may be a merchant's edit: a name a lookup does not
 	 * give, more than one postcode or city (and with it every row of the addresses it
@@ -290,7 +318,8 @@ final class TaxAreaRates {
 	 *     deleted: int,
 	 *     addresses: int,
 	 *     actions: string[],
-	 *     skipped: string[]
+	 *     skipped: string[],
+	 *     nullified: string[]
 	 * }
 	 */
 	public function merge( bool $dry_run ): array {
@@ -304,7 +333,24 @@ final class TaxAreaRates {
 			'addresses' => count( $plan['addresses'] ),
 			'actions'   => array(),
 			'skipped'   => $plan['skipped'],
+			'nullified' => array(),
 		);
+
+		foreach ( $plan['zero'] as $row ) {
+			++$report['deleted'];
+			$report['actions'][] = sprintf(
+				'%1$s %2$s %3$s, %4$s, class "%5$s", priority %6$d: delete rate %7$d at %8$s, %9$s',
+				$row['state'],
+				implode( ';', $row['postcodes'] ),
+				implode( ';', $row['cities'] ),
+				$row['name'],
+				$row['class'],
+				$row['priority'],
+				$row['id'],
+				self::format_rate( (float) $row['rate'] ),
+				0.0 === (float) $row['rate'] ? __( 'a 0% rate a lookup no longer saves', 'woocommerce-services' ) : __( 'a tax the last lookup for this address did not answer above 0%', 'woocommerce-services' )
+			);
+		}
 
 		foreach ( $plan['groups'] as $group ) {
 			$report['deleted']  += count( $group['delete'] );
@@ -322,7 +368,13 @@ final class TaxAreaRates {
 			);
 		}
 
-		if ( $dry_run || ( empty( $plan['groups'] ) && empty( $plan['addresses'] ) ) ) {
+		if ( empty( $plan['groups'] ) && empty( $plan['addresses'] ) && empty( $plan['zero'] ) ) {
+			return $report;
+		}
+
+		if ( $dry_run ) {
+			$report['nullified'] = $this->nullify_sets( $plan['sets'], true );
+
 			return $report;
 		}
 
@@ -356,6 +408,10 @@ final class TaxAreaRates {
 			}
 		}
 
+		foreach ( $plan['zero'] as $row ) {
+			WC_Tax::_delete_tax_rate( $row['id'] );
+		}
+
 		$origin = call_user_func( $this->origin );
 		if ( is_string( $origin ) && '' !== $origin ) {
 			$this->lookup->sync_origin( $origin );
@@ -376,7 +432,40 @@ final class TaxAreaRates {
 			);
 		}
 
+		$report['nullified'] = $this->nullify_sets( $plan['sets'], false );
+
 		return $report;
+	}
+
+	/**
+	 * Keep a merchant's state-wide rates off the merged sets, see merge().
+	 *
+	 * @param array[] $sets    The merged sets, see plan().
+	 * @param bool    $dry_run Only find the priorities.
+	 * @return string[] One line per 0% row added, or that a run would add.
+	 */
+	private function nullify_sets( array $sets, bool $dry_run ): array {
+		if ( null === $this->nullify ) {
+			return array();
+		}
+
+		$lines = array();
+		foreach ( $sets as $set ) {
+			$priorities = call_user_func( $this->nullify, $set['state'], $set['area'], $set['label'], $set['class'], $set['priorities'], $dry_run );
+
+			foreach ( is_array( $priorities ) ? $priorities : array() as $priority ) {
+				$lines[] = sprintf(
+					/* translators: 1: state, 2: tax area set, 3: tax class, 4: priority */
+					__( '%1$s %2$s, class "%3$s", priority %4$d: add a 0%% rate so a state-wide rate does not add to the set\'s taxes', 'woocommerce-services' ),
+					$set['state'],
+					$set['label'],
+					$set['class'],
+					(int) $priority
+				);
+			}
+		}
+
+		return $lines;
 	}
 
 	/**
@@ -420,6 +509,10 @@ final class TaxAreaRates {
 			$lines[] = sprintf( __( 'And %d more. wp wc-services merge-tax-area-rates --dry-run lists them all.', 'woocommerce-services' ), count( $report['actions'] ) - $limit );
 		}
 
+		foreach ( $report['nullified'] ?? array() as $nullified ) {
+			$lines[] = $nullified;
+		}
+
 		if ( $report['skipped'] ) {
 			/* translators: %d: number of rows left as they are */
 			$lines[] = sprintf( __( 'Left as they are, as they may have been edited (%d):', 'woocommerce-services' ), count( $report['skipped'] ) );
@@ -434,7 +527,7 @@ final class TaxAreaRates {
 	/**
 	 * What merge() does: the groups of rows to merge, the rows left alone and the addresses to match.
 	 *
-	 * @return array{groups: array[], skipped: string[], addresses: array[]}
+	 * @return array{groups: array[], skipped: string[], addresses: array[], sets: array[], zero: array[]}
 	 */
 	private function plan(): array {
 		$rows = $this->load_us_rows();
@@ -482,7 +575,7 @@ final class TaxAreaRates {
 				$area_rows[]  = $row;
 
 				$variant_key = $row['state'] . '|' . $row['area'];
-				if ( null !== $row['tax'] ) {
+				if ( null !== $row['tax'] && 0.0 < (float) $row['rate'] ) {
 					$variants[ $variant_key ][ $cities[0] ][] = $row['tax'];
 				} elseif ( ! isset( $variants[ $variant_key ][ $cities[0] ] ) ) {
 					$variants[ $variant_key ][ $cities[0] ] = array();
@@ -523,20 +616,31 @@ final class TaxAreaRates {
 			);
 		}
 
-		// Each typed address goes to the variant with its taxes.
+		// Each typed address goes to the set a lookup matched it to, or else to the variant
+		// with its taxes above 0%.
 		$addresses = array();
 		$targets   = array();
+		$zero      = array();
 		foreach ( $typed as $address ) {
 			$taxes = array();
 			foreach ( $address['rows'] as $row ) {
-				if ( null !== $row['tax'] ) {
+				if ( null !== $row['tax'] && 0.0 < (float) $row['rate'] ) {
 					$taxes[] = $row['tax'];
 				}
 			}
 
 			$variant_key = $address['place']['state'] . '|' . $address['place']['area'];
 			$known       = $variants[ $variant_key ] ?? array();
-			$label       = self::choose( $known, $address['place']['area'], $taxes );
+			$answered    = $this->answered_label( $address['place'], $known );
+
+			if ( null === $answered && array() === $taxes ) {
+				foreach ( $address['rows'] as $row ) {
+					$skipped[] = self::describe( $row, 'untaxed' );
+				}
+				continue;
+			}
+
+			$label = $answered ?? self::choose( $known, $address['place']['area'], $taxes );
 
 			if ( ! isset( $known[ $label ] ) ) {
 				$variants[ $variant_key ][ $label ] = self::normalize_taxes( $taxes );
@@ -546,7 +650,13 @@ final class TaxAreaRates {
 
 			foreach ( $address['rows'] as $row ) {
 				$row['label'] = $label;
-				$targets[]    = $row;
+
+				if ( null !== $row['tax'] && ( 0.0 === (float) $row['rate'] || ( null !== $answered && ! in_array( $row['tax'], $known[ $label ], true ) ) ) ) {
+					$zero[] = $row;
+					continue;
+				}
+
+				$targets[] = $row;
 			}
 		}
 
@@ -606,6 +716,7 @@ final class TaxAreaRates {
 
 			$planned[] = array(
 				'state'         => $keep['state'],
+				'area'          => $keep['area'],
 				'label'         => $keep['label'],
 				'class'         => $keep['class'],
 				'name'          => $keep['name'],
@@ -622,6 +733,7 @@ final class TaxAreaRates {
 
 		// Two kept rows at one priority: WooCommerce would use only one. Keep the first.
 		$result = array();
+		$sets   = array();
 		foreach ( $planned as $group ) {
 			$slot = $group['state'] . '|' . $group['label'] . '|' . $group['class'];
 			if ( isset( $taken[ $slot ][ $group['priority'] ] ) ) {
@@ -632,15 +744,55 @@ final class TaxAreaRates {
 			}
 			$taken[ $slot ][ $group['priority'] ] = true;
 
+			$sets[ $slot ] = array(
+				'state' => $group['state'],
+				'area'  => $group['area'],
+				'label' => $group['label'],
+				'class' => $group['class'],
+			);
+
 			unset( $group['rows'] );
 			$result[] = $group;
+		}
+
+		// The priorities each merged set has rows at after the merge.
+		foreach ( $sets as $slot => $set ) {
+			$sets[ $slot ]['priorities'] = array_map( 'intval', array_keys( $taken[ $slot ] ) );
 		}
 
 		return array(
 			'groups'    => $result,
 			'skipped'   => $skipped,
 			'addresses' => $addresses,
+			'sets'      => array_values( $sets ),
+			'zero'      => $zero,
 		);
+	}
+
+	/**
+	 * The set a lookup matched a typed address to since rates are saved by tax area, if it still has rows.
+	 *
+	 * @param array                   $place The typed address: country, state, postcode, city and area.
+	 * @param array<string, string[]> $known The area's sets, label => taxes, see variants().
+	 * @return string|null
+	 */
+	private function answered_label( array $place, array $known ): ?string {
+		$entry = $this->lookup->get(
+			Address::from_options(
+				array(
+					'to_country' => $place['country'],
+					'to_state'   => $place['state'],
+					'to_zip'     => $place['postcode'],
+					'to_city'    => $place['city'],
+				)
+			)
+		);
+
+		if ( null === $entry || $entry['area'] !== $place['area'] || ! isset( $known[ $entry['label'] ] ) ) {
+			return null;
+		}
+
+		return $entry['label'];
 	}
 
 	/**
@@ -765,7 +917,7 @@ final class TaxAreaRates {
 	 * One line about a row the tool leaves as it is.
 	 *
 	 * @param array  $row    The row.
-	 * @param string $reason Why: compound, locations, address, shipping or priority.
+	 * @param string $reason Why: compound, locations, address, shipping, priority or untaxed.
 	 * @return string
 	 */
 	private static function describe( array $row, string $reason ): string {
@@ -775,6 +927,7 @@ final class TaxAreaRates {
 			'shipping'  => __( 'Shipping differs from the other rows for this tax', 'woocommerce-services' ),
 			'priority'  => __( 'another row would take its priority', 'woocommerce-services' ),
 			'address'   => __( 'another rate for this address was edited', 'woocommerce-services' ),
+			'untaxed'   => __( 'every tax of this address is at 0%, left for its next lookup', 'woocommerce-services' ),
 		);
 
 		return sprintf(

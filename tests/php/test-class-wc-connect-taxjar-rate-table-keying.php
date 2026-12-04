@@ -1399,20 +1399,252 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		// Before WooCommerce 11.3.1 each ZIP+4 had a 0% row of its own, and the set keeps
 		// one. From 11.3.1 the ZIP+4s matched the 0% row of 81323 instead (see
 		// test_today_a_state_wide_rate_is_kept_off_each_typed_address_by_its_own_zero_rate_row()),
-		// so the set has none, and that row, left at 81323, still covers them.
-		$expected = array(
-			'1 MONTEZUMA DOLORES : City Tax'    => 4.0,
-			'3 MONTEZUMA DOLORES : Special Tax' => 0.4,
+		// so the merge adds one to the set beside the merchant's state-wide row.
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'    => 4.0,
+				'3 MONTEZUMA DOLORES : Special Tax' => 0.4,
+				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
+			),
+			$this->rates_at_area( 'MONTEZUMA DOLORES' )
 		);
-		if ( ! self::zip_plus_4_matches_its_zip() ) {
-			$expected['7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)'] = 0.0;
-		}
-		$this->assertSame( $expected, $this->rates_at_area( 'MONTEZUMA DOLORES' ) );
+		$this->assertCount( self::zip_plus_4_matches_its_zip() ? 1 : 0, $report['nullified'] );
 
 		// Either way the merchant's state-wide 1% stays off every address.
 		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), '81323' );
 		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), '81323-9733' );
 		$this->assertSame( 7.3, $this->table_rate( '81323-9744', 'Dolores' ), '81323-9744' );
+	}
+
+	/**
+	 * A plain ZIP and its ZIP+4 merged into different sets: 81323 outside town, 81323-9733
+	 * in town, with a merchant's Colorado 1% at priority 7.
+	 *
+	 * Before WooCommerce 11.3.1 each address gets a 0% row of its own at 7, and each set
+	 * keeps one. From 11.3.1 the ZIP+4, looked up after its plain ZIP, matches the plain
+	 * ZIP's 0% row instead and gets none (see
+	 * test_today_a_state_wide_rate_is_kept_off_each_typed_address_by_its_own_zero_rate_row()),
+	 * so the merge would leave its set without one and the table would add the merchant's
+	 * 1% to it: 8.3%. The merge adds a 0% row at 7 to each merged set that a state-wide rate
+	 * above its taxes would match, so both addresses keep what the table charged before
+	 * the merge on both versions. The dry run lists the rows it would add.
+	 */
+	public function test_merge_tool_keeps_a_state_wide_rate_off_a_set_split_from_its_plain_zip() {
+		$merchant_id = $this->insert_state_wide_row( 7 );
+
+		$this->look_up( self::dolores_outside_town(), '81323', 'Dolores' );
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+
+		$this->assertSame( 3.3, $this->table_rate( '81323', 'Dolores' ), '81323 before the merge' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), '81323-9733 before the merge' );
+
+		$this->save_rates_by_tax_area();
+		$preview = $this->merge( true );
+		$report  = $this->merge( false );
+		$this->assertTrue( $report['backed_up'] );
+
+		$this->assertSame( 3.3, $this->table_rate( '81323', 'Dolores' ), '81323 after the merge' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), '81323-9733 after the merge' );
+
+		$in_town      = $this->tax_area_of( '81323-9733', 'Dolores' );
+		$outside_town = $this->tax_area_of( '81323', 'Dolores' );
+		$this->assertNotNull( $in_town );
+		$this->assertNotNull( $outside_town );
+		$this->assertNotSame( $in_town['label'], $outside_town['label'], 'The two addresses were merged into one set.' );
+
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'        => 4.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
+			),
+			$this->rates_at_area( $in_town['label'] )
+		);
+		$this->assertSame(
+			array(
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
+			),
+			$this->rates_at_area( $outside_town['label'] )
+		);
+
+		// The merchant's row is not changed, and still taxes an address no lookup answered.
+		$merchant = WC_Tax::_get_tax_rate( $merchant_id );
+		$this->assertSame( array( '7', '1.0000' ), array( (string) $merchant['tax_rate_priority'], (string) $merchant['tax_rate'] ) );
+		$this->assertSame( 1.0, $this->table_rate( '80202', 'Denver' ) );
+
+		// The dry run listed the 0% row the run added: only from 11.3.1 is one missing.
+		$this->assertCount( self::zip_plus_4_matches_its_zip() ? 1 : 0, $preview['nullified'] ?? null, 'The dry run does not list the 0% row it would add.' );
+		$this->assertSame( $preview['nullified'], $report['nullified'] );
+
+		// A second run adds nothing.
+		$this->assertSame( array(), $this->merge( false )['nullified'] );
+	}
+
+	/**
+	 * A row of ours limited to one typed postcode and city, as a lookup saved it before.
+	 *
+	 * @param string $state    State.
+	 * @param string $name     Row name.
+	 * @param int    $priority Priority.
+	 * @param float  $rate     Rate, as a percentage.
+	 * @param string $postcode Postcode.
+	 * @param string $city     City.
+	 * @return int Row id.
+	 */
+	private function insert_typed_row( $state, $name, $priority, $rate, $postcode, $city ) {
+		$id = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => $state,
+				'tax_rate_name'     => $name,
+				'tax_rate_priority' => $priority,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate'          => $rate,
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $id, $postcode );
+		WC_Tax::_update_tax_rate_cities( $id, $city );
+
+		return (int) $id;
+	}
+
+	/**
+	 * Before WOOTAX-416 every lookup saved a row for each tax it answered, 0% too. So a
+	 * table saved then holds a 0% City row for Dolores outside town (81323-9704), and a
+	 * 0% County row for both addresses. A 0% row charges no tax, so it is not one of the
+	 * address's taxes: outside town still goes to a set of its own and keeps its 3.3%.
+	 * The merge deletes the 0% rows, as the first lookup after the update does (D-6),
+	 * since a lookup saves none now.
+	 *
+	 * Before WooCommerce 11.3.1, 81323-9704 is charged 3.3% from its own rows. From 11.3.1
+	 * it also matches the plain ZIP's rows, and is charged their 7.3%.
+	 */
+	public function test_merge_tool_deletes_zero_rate_rows_saved_before_and_keeps_them_out_of_the_set() {
+		foreach ( array(
+			'81323'     => 4.0,
+			'813239704' => 0.0,
+		) as $postcode => $city_rate ) {
+			$this->insert_typed_row( 'CO', 'MONTEZUMA DOLORES : City Tax', 1, $city_rate, $postcode, 'DOLORES' );
+			$this->insert_typed_row( 'CO', 'MONTEZUMA DOLORES : County Tax', 2, 0.0, $postcode, 'DOLORES' );
+			$this->insert_typed_row( 'CO', 'MONTEZUMA DOLORES : Special Tax', 3, 0.4, $postcode, 'DOLORES' );
+			$this->insert_typed_row( 'CO', 'MONTEZUMA DOLORES : State Sales Tax', 4, 2.9, $postcode, 'DOLORES' );
+		}
+		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ) );
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 3.3, $this->table_rate( '81323-9704', 'Dolores' ) );
+
+		$this->save_rates_by_tax_area();
+		$report = $this->merge( false );
+
+		$this->assertSame( array( 5, 3, 2 ), array( $report['kept'], $report['deleted'], $report['addresses'] ) );
+		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ) );
+		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'Outside town was merged into the set with the City tax.' );
+
+		$in_town      = $this->tax_area_of( '81323', 'Dolores' );
+		$outside_town = $this->tax_area_of( '81323-9704', 'Dolores' );
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'        => 4.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( $in_town['label'] )
+		);
+		$this->assertSame(
+			array(
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( $outside_town['label'] )
+		);
+		$this->assertCount( 5, $this->rows() );
+	}
+
+	/**
+	 * Albany, NY 12207 as 3.7.7 saved a coat and a shirt in one cart, each answered in its
+	 * own order: Special 0% at 1, County 4% at 2, a row named City Tax holding County's 4%
+	 * at 3, State 4% at 4. The table charges 12% for an 8% address.
+	 *
+	 * With rates saved by tax area, the coat's lookup saves County and State for the area
+	 * and matches the address to that set. Its typed rows still charge until the merge. The
+	 * lookup's answer is newer than them, so the merge keeps the address on that set and
+	 * deletes its rows for City and Special, which the lookup answered at 0%, as the first
+	 * lookup after the update does with typed rows (D-6). County and State keep the typed
+	 * rows' ids, the oldest. The table charges 8%. One TaxJar request, by the lookup.
+	 */
+	public function test_merge_tool_keeps_an_address_on_the_set_its_lookup_answered() {
+		$ids = array();
+		foreach ( array(
+			'Special'     => 0.0,
+			'County'      => 4.0,
+			'City'        => 4.0,
+			'State Sales' => 4.0,
+		) as $tax => $rate ) {
+			$ids[ $tax ] = $this->insert_typed_row( 'NY', 'ALBANY ALBANY : ' . $tax . ' Tax', count( $ids ) + 1, $rate, '12207', 'ALBANY' );
+		}
+		$this->assertSame( 12.0, $this->table_rate( '12207', 'Albany', 'NY' ) );
+
+		$coat  = array(
+			'jurisdictions' => array(
+				'county' => 'ALBANY',
+				'city'   => 'ALBANY',
+			),
+			'rates'         => array(
+				'combined_tax_rate'    => 0.08,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.04,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => 0.04,
+			),
+		);
+		$store = array(
+			'state'    => 'NY',
+			'postcode' => '12207',
+			'city'     => 'Albany',
+			'street'   => '4 Pine West Plaza',
+		);
+
+		$this->save_rates_by_tax_area();
+		$this->requests = array();
+		$this->look_up( $coat, '12207', 'Albany', 'NY', $store );
+		$report = $this->merge( false );
+
+		$this->assertSame( 8.0, $this->table_rate( '12207', 'Albany', 'NY' ) );
+		$this->assertSame(
+			array(
+				'area'  => 'ALBANY ALBANY',
+				'label' => 'ALBANY ALBANY',
+			),
+			( new \Automattic\WCServices\Tax\TaxAreaLookup() )->get(
+				\Automattic\WCServices\Tax\Address::from_options(
+					array(
+						'to_country' => 'US',
+						'to_state'   => 'NY',
+						'to_zip'     => '12207',
+						'to_city'    => 'Albany',
+					)
+				)
+			)
+		);
+		$this->assertSame(
+			array(
+				'2 ALBANY ALBANY : County Tax'      => 4.0,
+				'4 ALBANY ALBANY : State Sales Tax' => 4.0,
+			),
+			$this->rates_at_area( 'ALBANY ALBANY', 'NY' )
+		);
+		$kept = array();
+		foreach ( $this->rows() as $row ) {
+			$kept[] = $row['id'];
+		}
+		$this->assertSame( array( $ids['County'], $ids['State Sales'] ), $kept );
+		// Deleted: the lookup's two area rows, merged into the older typed rows, and the City and Special rows.
+		$this->assertSame( 4, $report['deleted'] );
+		$this->assertCount( 1, $this->requests, 'TaxJar requests' );
 	}
 
 	/**
