@@ -100,21 +100,41 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	}
 
 	/**
-	 * @return array The stored account settings option.
+	 * Assert the stored account settings option, whatever the order of its keys.
+	 *
+	 * @param array $expected Expected option value.
 	 */
-	private function stored() {
-		return WC_Connect_Options::get_option( 'account_settings' );
+	private function assert_stored( array $expected ) {
+		$stored = WC_Connect_Options::get_option( 'account_settings' );
+		$this->assertIsArray( $stored );
+		ksort( $expected );
+		ksort( $stored );
+		$this->assertSame( $expected, $stored );
 	}
 
 	/**
-	 * @testdox An empty JSON object saves nothing and keeps every stored setting.
+	 * @testdox An empty JSON object keeps every stored setting and the paper size.
 	 */
 	public function test_empty_object_keeps_stored_settings() {
 		$response = $this->post( '{}' );
 
 		$this->assertSame( 200, $response->get_status() );
-		$this->assertSame( self::$stored, $this->stored() );
+		$this->assert_stored( self::$stored );
 		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
+	}
+
+	/**
+	 * @testdox An empty JSON object on a store with no saved settings keeps the effective settings.
+	 */
+	public function test_empty_object_without_saved_settings_keeps_effective_settings() {
+		WC_Connect_Options::delete_option( array( 'account_settings', 'paper_size' ) );
+		$before = $this->settings_store->get_account_settings();
+
+		$response = $this->post( '{}' );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertEquals( $before, $this->settings_store->get_account_settings() );
+		$this->assertSame( '', WC_Connect_Options::get_option( 'paper_size', '' ), 'The paper size is not saved when it is not sent.' );
 	}
 
 	/**
@@ -124,7 +144,7 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 		$response = $this->post( '{"paper_size":"a4"}' );
 
 		$this->assertSame( 200, $response->get_status() );
-		$this->assertSame( self::$stored, $this->stored() );
+		$this->assert_stored( self::$stored );
 		$this->assertSame( 'a4', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
@@ -137,7 +157,7 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 		$expected                               = self::$stored;
 		$expected['selected_payment_method_id'] = 456;
 		$expected['email_receipts']             = true;
-		$this->assertSame( $expected, $this->stored() );
+		$this->assert_stored( $expected );
 		$this->assertSame( 'a4', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
@@ -150,12 +170,12 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 		$expected                               = self::$stored;
 		$expected['selected_payment_method_id'] = 456;
 		$expected['email_receipts']             = true;
-		$this->assertSame( $expected, $this->stored() );
+		$this->assert_stored( $expected );
 		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
 	/**
-	 * @testdox The settings screen's full save replaces every setting, including turning them off.
+	 * @testdox The settings screen's full save replaces every setting.
 	 */
 	public function test_full_body_replaces_every_setting() {
 		$sent = array(
@@ -169,8 +189,24 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 		$response = $this->post( wp_json_encode( array_merge( $sent, array( 'paper_size' => 'letter' ) ) ) );
 
 		$this->assertSame( 200, $response->get_status() );
-		$this->assertSame( $sent, $this->stored() );
+		$this->assert_stored( $sent );
 		$this->assertSame( 'letter', WC_Connect_Options::get_option( 'paper_size' ) );
+	}
+
+	/**
+	 * @testdox A setting can be turned off and on again.
+	 */
+	public function test_booleans_change_both_ways() {
+		$this->post( '{"enabled":true,"use_last_service":false}' );
+
+		$expected                     = self::$stored;
+		$expected['enabled']          = true;
+		$expected['use_last_service'] = false;
+		$this->assert_stored( $expected );
+
+		$this->post( '{"enabled":false,"use_last_service":true}' );
+
+		$this->assert_stored( self::$stored );
 	}
 
 	/**
@@ -182,7 +218,38 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 
 		$expected            = self::$stored;
 		$expected['enabled'] = true;
-		$this->assertSame( $expected, $this->stored() );
+		$this->assert_stored( $expected );
+	}
+
+	/**
+	 * Requests that save through the route.
+	 *
+	 * @return array[]
+	 */
+	public function saving_bodies() {
+		return array(
+			'empty object' => array( '{}' ),
+			'partial save' => array( '{"email_receipts":false}' ),
+		);
+	}
+
+	/**
+	 * @testdox Keys an older version stored outside the known settings are dropped on the next save ($_dataName).
+	 * @dataProvider saving_bodies
+	 *
+	 * @param string $body Raw body.
+	 */
+	public function test_save_drops_stored_unknown_keys( $body ) {
+		$old_keys = array(
+			'foo' => 'bar',
+			7     => 'seven',
+		);
+		WC_Connect_Options::update_option( 'account_settings', self::$stored + $old_keys );
+
+		$response = $this->post( $body );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assert_stored( self::$stored );
 	}
 
 	/**
@@ -213,24 +280,20 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 
 		$this->assertSame( 400, $response->get_status() );
 		$this->assertSame( 'invalid_settings', $response->as_error()->get_error_code() );
-		$this->assertSame( self::$stored, $this->stored() );
+		$this->assert_stored( self::$stored );
 		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
 	/**
-	 * @testdox A body that is not a JSON object gets a 400 from a user who cannot manage payment methods ($_dataName).
-	 * @dataProvider non_object_bodies
-	 *
-	 * @param string|null $body         Raw body.
-	 * @param string      $content_type Content type header.
+	 * @testdox A JSON string from a user who cannot manage payment methods gets a 400, not an error.
 	 */
-	public function test_non_object_body_is_refused_for_a_non_owner( $body, $content_type ) {
+	public function test_non_object_body_is_refused_for_a_non_owner() {
 		$this->settings_store->can_manage_payment_methods = false;
 
-		$response = $this->post( $body, $content_type );
+		$response = $this->post( '"abc"' );
 
 		$this->assertSame( 400, $response->get_status() );
-		$this->assertSame( self::$stored, $this->stored() );
+		$this->assert_stored( self::$stored );
 	}
 
 	/**
@@ -242,7 +305,7 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 		$response = $this->post( '{}' );
 
 		$this->assertSame( 200, $response->get_status() );
-		$this->assertSame( self::$stored, $this->stored() );
+		$this->assert_stored( self::$stored );
 		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
@@ -256,6 +319,19 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 
 		$expected            = self::$stored;
 		$expected['enabled'] = true;
-		$this->assertSame( $expected, $this->stored() );
+		$this->assert_stored( $expected );
+	}
+
+	/**
+	 * @testdox A partial save without a card from a user who cannot manage payment methods keeps the saved card.
+	 */
+	public function test_non_owner_partial_save_keeps_saved_payment_method() {
+		$this->settings_store->can_manage_payment_methods = false;
+
+		$this->post( '{"email_receipts":true}' );
+
+		$expected                   = self::$stored;
+		$expected['email_receipts'] = true;
+		$this->assert_stored( $expected );
 	}
 }

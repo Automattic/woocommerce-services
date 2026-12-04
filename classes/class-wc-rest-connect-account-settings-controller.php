@@ -66,16 +66,21 @@ class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_C
 			);
 		}
 
-		// The store merges what it gets, so a key saved here would never be cleared again.
-		$settings = array_intersect_key( $settings, array_flip( self::SETTINGS_KEYS ) );
+		$known_keys = array_flip( self::SETTINGS_KEYS );
+		$settings   = array_intersect_key( $settings, $known_keys );
 
 		if ( ! $this->settings_store->can_user_manage_payment_methods() ) {
-			// Ignore the user-provided payment method ID if they don't have permission to change it
-			$old_settings                           = $this->settings_store->get_account_settings();
-			$settings['selected_payment_method_id'] = $old_settings['selected_payment_method_id'];
+			// Ignore the user-provided payment method ID if they don't have permission to change it.
+			unset( $settings['selected_payment_method_id'] );
 		}
 
-		$result = $this->settings_store->update_account_settings( $settings );
+		// The store replaces the saved settings, so start from them: a setting the request leaves
+		// out keeps its value. The paper size is left out of the base, so it is saved only when
+		// the request sends it.
+		$base = array_intersect_key( $this->settings_store->get_account_settings(), $known_keys );
+		unset( $base['paper_size'] );
+
+		$result = $this->settings_store->update_account_settings( array_replace( $base, $settings ) );
 
 		if ( is_wp_error( $result ) ) {
 			$error = new WP_Error(

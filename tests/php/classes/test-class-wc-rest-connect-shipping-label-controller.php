@@ -519,8 +519,9 @@ class WP_Test_WC_REST_Connect_Shipping_Label_Controller extends WC_Unit_Test_Cas
 	 * @param WC_Connect_Service_Settings_Store $settings_store Settings store where shipping labels settings are stored.
 	 */
 	private function unset_selected_payment_method( WC_Connect_Service_Settings_Store $settings_store ) {
-		// Saving merges into the stored settings, so leaving the key out would keep the stored card.
-		$settings_store->set_selected_payment_method_id( 0 );
+		$account_settings = $settings_store->get_account_settings();
+		unset( $account_settings['selected_payment_method_id'] );
+		$settings_store->update_account_settings( $account_settings );
 	}
 
 	/**

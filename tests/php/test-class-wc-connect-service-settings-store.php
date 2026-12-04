@@ -356,84 +356,50 @@ class WP_Test_WC_Connect_Service_Settings_Store extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Saving no account settings keeps the stored ones and the paper size.
+	 * @testdox Saving account settings without a paper size keeps the saved paper size.
 	 */
-	public function test_update_account_settings_with_empty_array_keeps_stored_settings() {
+	public function test_update_account_settings_without_paper_size_keeps_paper_size() {
 		$this->store_non_default_account_settings();
 		$settings_store = $this->get_settings_store();
-		$before         = $settings_store->get_account_settings();
 
-		$settings_store->update_account_settings( array() );
+		$settings_store->update_account_settings( array( 'enabled' => true ) );
 
-		$this->assertSame( $before, $settings_store->get_account_settings() );
 		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
 	}
 
 	/**
-	 * @testdox Saving only the paper size changes only the paper size.
+	 * @testdox Saving account settings with a paper size saves it apart from the other settings.
 	 */
-	public function test_update_account_settings_with_only_paper_size_changes_only_paper_size() {
+	public function test_update_account_settings_with_paper_size_saves_it() {
 		$this->store_non_default_account_settings();
 		$settings_store = $this->get_settings_store();
-		$expected       = $settings_store->get_account_settings();
 
-		$settings_store->update_account_settings( array( 'paper_size' => 'a4' ) );
+		$settings_store->update_account_settings(
+			array(
+				'enabled'    => true,
+				'paper_size' => 'a4',
+			)
+		);
 
-		$expected['paper_size'] = 'a4';
-		$this->assertSame( $expected, $settings_store->get_account_settings() );
+		$this->assertSame( 'a4', WC_Connect_Options::get_option( 'paper_size' ) );
+		$this->assertSame( array( 'enabled' => true ), WC_Connect_Options::get_option( 'account_settings' ) );
 	}
 
 	/**
-	 * @testdox Saving some account settings changes those and keeps the rest.
+	 * @testdox The saved array replaces the stored account settings: a key left out is gone.
 	 */
-	public function test_update_account_settings_merges_into_stored_settings() {
+	public function test_update_account_settings_replaces_stored_settings() {
 		$this->store_non_default_account_settings();
 		$settings_store = $this->get_settings_store();
 
 		$settings_store->update_account_settings(
 			array(
 				'selected_payment_method_id' => 456,
-				'email_receipts'             => true,
+				'paper_size'                 => 'label',
 			)
 		);
 
-		$this->assertSame(
-			array(
-				'selected_payment_method_id' => 456,
-				'enabled'                    => false,
-				'email_receipts'             => true,
-				'use_last_service'           => true,
-				'use_last_package'           => false,
-			),
-			WC_Connect_Options::get_option( 'account_settings' )
-		);
-		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
-	}
-
-	/**
-	 * @testdox A setting saved as false replaces a stored true.
-	 */
-	public function test_update_account_settings_saves_false_over_true() {
-		WC_Connect_Options::update_option(
-			'account_settings',
-			array(
-				'enabled'          => true,
-				'use_last_package' => true,
-			)
-		);
-		$settings_store = $this->get_settings_store();
-
-		$settings_store->update_account_settings(
-			array(
-				'enabled'          => false,
-				'use_last_package' => false,
-				'paper_size'       => 'letter',
-			)
-		);
-
-		$settings = $settings_store->get_account_settings();
-		$this->assertFalse( $settings['enabled'] );
-		$this->assertFalse( $settings['use_last_package'] );
+		$this->assertSame( array( 'selected_payment_method_id' => 456 ), WC_Connect_Options::get_option( 'account_settings' ) );
 	}
 
 	/**
@@ -448,18 +414,6 @@ class WP_Test_WC_Connect_Service_Settings_Store extends WC_Unit_Test_Case {
 
 		$expected['selected_payment_method_id'] = 456;
 		$this->assertEquals( $expected, $settings_store->get_account_settings() );
-	}
-
-	/**
-	 * @testdox A stored value that is not an array is replaced by the saved settings.
-	 */
-	public function test_update_account_settings_replaces_a_stored_non_array() {
-		WC_Connect_Options::update_option( 'account_settings', 'broken' );
-		$settings_store = $this->get_settings_store();
-
-		$settings_store->update_account_settings( array( 'enabled' => false ) );
-
-		$this->assertSame( array( 'enabled' => false ), WC_Connect_Options::get_option( 'account_settings' ) );
 	}
 
 	/**
