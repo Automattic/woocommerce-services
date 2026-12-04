@@ -28,7 +28,66 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 		}
 
 		/**
+		 * Longest message kept in a log entry, in bytes of the original text.
+		 */
+		private const MESSAGE_LIMIT = 65536;
+
+		/**
+		 * Longest context kept in a log entry, in bytes of the original text.
+		 */
+		private const CONTEXT_LIMIT = 2048;
+
+		/**
+		 * Keep logged text on one line and within a length limit.
+		 *
+		 * Messages can carry text from a server, such as an error page, which may hold line
+		 * breaks or be very long. Control characters and the Unicode line separators are written
+		 * the way wp_json_encode() writes them (a line break becomes \n), so one entry stays one
+		 * line. Text over the limit is cut on a character boundary and marked with its length.
+		 * Text that needs neither is returned as it is.
+		 *
+		 * @param mixed $text  Text to log. Anything that is not a string is returned as it is.
+		 * @param int   $limit Most bytes of the original text to keep.
+		 * @return mixed
+		 */
+		private function clean_for_log( $text, $limit ) {
+			if ( ! is_string( $text ) ) {
+				return $text;
+			}
+
+			$pattern = '/[\x00-\x1F]|\xE2\x80[\xA8\xA9]/';
+			$length  = strlen( $text );
+			$is_long = $length > $limit;
+
+			if ( ! $is_long && ! preg_match( $pattern, $text ) ) {
+				return $text;
+			}
+
+			if ( $is_long ) {
+				$text = function_exists( 'mb_strcut' )
+					? mb_strcut( $text, 0, $limit, 'UTF-8' )
+					: substr( $text, 0, $limit );
+			}
+
+			$text = preg_replace_callback(
+				$pattern,
+				function ( $matches ) {
+					return substr( wp_json_encode( $matches[0] ), 1, -1 );
+				},
+				$text
+			);
+
+			if ( $is_long ) {
+				$text .= sprintf( ' ... [cut, %d bytes]', $length );
+			}
+
+			return $text;
+		}
+
+		/**
 		 * Format a message with optional context for logging.
+		 *
+		 * Each part is kept on one line and cut when it is too long, see clean_for_log().
 		 *
 		 * @param string|WP_Error $message Either a string message, or WP_Error object.
 		 * @param string          $context Optional. Context for the logged message.
@@ -42,8 +101,10 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 				$formatted_message = $message->get_error_code() . ' ' . $message->get_error_message();
 			}
 
+			$formatted_message = $this->clean_for_log( $formatted_message, self::MESSAGE_LIMIT );
+
 			if ( ! empty( $context ) ) {
-				$formatted_message .= ' (' . $context . ')';
+				$formatted_message .= ' (' . $this->clean_for_log( (string) $context, self::CONTEXT_LIMIT ) . ')';
 			}
 
 			return $formatted_message;
