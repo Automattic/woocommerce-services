@@ -59,10 +59,11 @@ if ( ! class_exists( 'WC_Connect_Service_Schemas_Store' ) ) {
 		public function get_service_schemas() {
 			$service_schemas = WC_Connect_Options::get_option( 'services', null );
 
-			if ( null === $service_schemas && null !== $this->get_last_fetch_timestamp() ) {
+			if ( ! $service_schemas && null !== $this->get_last_fetch_timestamp() ) {
 				// The fetch time says schemas are stored, but the row is gone (removed by a
-				// cleanup tool, or its write failed). Clear the fetch time so the next request
-				// fetches the schemas again instead of waiting for the daily fetch.
+				// cleanup tool, or its write failed) or holds no schemas (a value broken by a
+				// search-replace, or empty). Clear the fetch time so the next request fetches
+				// the schemas again instead of waiting for the daily fetch.
 				WC_Connect_Options::delete_option( 'services_last_update' );
 			}
 
@@ -75,9 +76,9 @@ if ( ! class_exists( 'WC_Connect_Service_Schemas_Store' ) ) {
 		 * Every successful fetch saves the fetch time, a small autoloaded option, before it
 		 * saves the schemas, which are not autoloaded. A fetch whose answer did not change
 		 * saves no schemas. So the fetch time answers this on a normal request, and without
-		 * it the schemas themselves are read. If the schemas row is missing while the fetch
-		 * time is set, the first read of the schemas clears the fetch time, and the next
-		 * request fetches them again.
+		 * it the schemas themselves are read. If the schemas row is missing or holds no
+		 * schemas while the fetch time is set, the first read of the schemas clears the
+		 * fetch time, and the next request fetches them again.
 		 *
 		 * @since 3.7.8
 		 *

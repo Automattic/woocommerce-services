@@ -435,4 +435,69 @@ class WP_Test_WC_Connect_Service_Schemas_Presence extends WC_Unit_Test_Case {
 		$this->assertNull( $store->get_last_fetch_timestamp() );
 		$this->assertNotFalse( wp_next_scheduled( 'wc_connect_fetch_service_schemas' ) );
 	}
+
+	/**
+	 * Store schemas and the fetch time, then replace the raw schemas value, as a search-replace
+	 * that breaks the string lengths or a bad import can leave it.
+	 *
+	 * @param string $raw Raw option_value.
+	 */
+	private function store_raw_schemas_row( $raw ) {
+		global $wpdb;
+		$this->store_schemas();
+		$wpdb->update( $wpdb->options, array( 'option_value' => $raw ), array( 'option_name' => self::SERVICES ) );
+		wp_cache_delete( 'alloptions', 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		wp_cache_delete( self::SERVICES, 'options' );
+		$this->schema_reads = 0;
+	}
+
+	/**
+	 * Rows that exist but hold no schemas.
+	 *
+	 * @return array
+	 */
+	public function provide_unusable_rows() {
+		return array(
+			'does not unserialize' => array( 'O:8:"stdClass":1:{s:8:"shipping";s:99:"short";}' ),
+			'empty'                => array( '' ),
+		);
+	}
+
+	/**
+	 * A read of a row that holds no schemas clears the fetch time, as a missing row does.
+	 *
+	 * @dataProvider provide_unusable_rows
+	 *
+	 * @param string $raw Raw option_value.
+	 */
+	public function test_unusable_row_clears_the_fetch_time( $raw ) {
+		$this->store_raw_schemas_row( $raw );
+		$store = $this->store_with_answer( $this->schemas() );
+
+		$this->assertEmpty( $store->get_service_schemas() );
+
+		$this->assertNull( $store->get_last_fetch_timestamp() );
+		$this->assertFalse( $store->has_service_schemas() );
+	}
+
+	/**
+	 * After that read, the next startup fetches the schemas and replaces the row.
+	 *
+	 * @dataProvider provide_unusable_rows
+	 *
+	 * @param string $raw Raw option_value.
+	 */
+	public function test_next_startup_replaces_an_unusable_row( $raw ) {
+		$this->store_raw_schemas_row( $raw );
+		$store  = $this->store_with_answer( $this->schemas() );
+		$loader = $this->loader_with_store( $store );
+		$store->get_all_shipping_method_ids();
+
+		$loader->schedule_service_schemas_fetch();
+
+		$this->assertEquals( $this->schemas(), $store->get_service_schemas() );
+		$this->assertNotNull( $store->get_last_fetch_timestamp() );
+		$this->assertSame( 'off', $this->autoload_in_db( self::SERVICES ) );
+	}
 }
