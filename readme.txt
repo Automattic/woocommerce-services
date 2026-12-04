@@ -88,6 +88,7 @@ This plugin relies on the following external services:
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
+* Fix   - Keep the saved shipping label settings when the WooCommerce mobile app or another request saves only some of them. The others were reset, so label creation could turn back on and the paper size go back to its default.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
 
 = 3.7.7 - 2026-11-17 =
