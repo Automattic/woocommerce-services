@@ -85,10 +85,10 @@ This plugin relies on the following external services:
 * Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Saving only some shipping label settings, as the WooCommerce mobile apps do, no longer resets the others to their defaults.
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
-* Fix   - Keep the saved shipping label settings when the WooCommerce mobile app or another request saves only some of them. The others were reset, so label creation could turn back on and the paper size go back to its default.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
 
 = 3.7.7 - 2026-11-17 =
