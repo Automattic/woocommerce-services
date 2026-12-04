@@ -58,7 +58,8 @@ class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_C
 		$settings = $request->get_json_params();
 
 		// No body, a form-encoded body and JSON scalars all arrive as something other than an array.
-		if ( ! is_array( $settings ) ) {
+		// A JSON list arrives as a list. [] is let through, as it decodes the same as {}.
+		if ( ! is_array( $settings ) || ( ! empty( $settings ) && wp_is_numeric_array( $settings ) ) ) {
 			return new WP_Error(
 				'invalid_settings',
 				__( 'Account settings must be a JSON object.', 'woocommerce-services' ),

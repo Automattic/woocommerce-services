@@ -102,14 +102,15 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	/**
 	 * Assert the stored account settings option, whatever the order of its keys.
 	 *
-	 * @param array $expected Expected option value.
+	 * @param array  $expected Expected option value.
+	 * @param string $message  Failure message.
 	 */
-	private function assert_stored( array $expected ) {
+	private function assert_stored( array $expected, $message = '' ) {
 		$stored = WC_Connect_Options::get_option( 'account_settings' );
-		$this->assertIsArray( $stored );
+		$this->assertIsArray( $stored, $message );
 		ksort( $expected );
 		ksort( $stored );
-		$this->assertSame( $expected, $stored );
+		$this->assertSame( $expected, $stored, $message );
 	}
 
 	/**
@@ -210,11 +211,10 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	}
 
 	/**
-	 * @testdox Keys the settings do not use and list items are not saved.
+	 * @testdox Keys the settings do not use are not saved.
 	 */
-	public function test_unknown_keys_and_list_items_are_not_saved() {
+	public function test_unknown_keys_are_not_saved() {
 		$this->post( '{"foo":"bar","enabled":true}' );
-		$this->post( '[1,2]' );
 
 		$expected            = self::$stored;
 		$expected['enabled'] = true;
@@ -278,12 +278,15 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	 */
 	public function non_object_bodies() {
 		return array(
-			'no body'      => array( null, 'application/json' ),
-			'null'         => array( 'null', 'application/json' ),
-			'string'       => array( '"abc"', 'application/json' ),
-			'number'       => array( '5', 'application/json' ),
-			'true'         => array( 'true', 'application/json' ),
-			'form-encoded' => array( 'enabled=1&paper_size=a4', 'application/x-www-form-urlencoded' ),
+			'no body'              => array( null, 'application/json' ),
+			'null'                 => array( 'null', 'application/json' ),
+			'string'               => array( '"abc"', 'application/json' ),
+			'number'               => array( '5', 'application/json' ),
+			'true'                 => array( 'true', 'application/json' ),
+			'form-encoded'         => array( 'enabled=1&paper_size=a4', 'application/x-www-form-urlencoded' ),
+			'JSON list of numbers' => array( '[1,2]', 'application/json' ),
+			'JSON list of strings' => array( '["a"]', 'application/json' ),
+			'JSON list of objects' => array( '[{"enabled":false,"paper_size":"a4"}]', 'application/json' ),
 		);
 	}
 
@@ -297,10 +300,33 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	public function test_non_object_body_is_refused( $body, $content_type ) {
 		$response = $this->post( $body, $content_type );
 
-		$this->assertSame( 400, $response->get_status() );
-		$this->assertSame( 'invalid_settings', $response->as_error()->get_error_code() );
-		$this->assert_stored( self::$stored );
-		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
+		$this->assertSame( 400, $response->get_status(), 'A body that is not a JSON object should get a 400.' );
+		$this->assertSame( 'invalid_settings', $response->as_error()->get_error_code(), 'The 400 should be invalid_settings.' );
+		$this->assert_stored( self::$stored, 'The stored settings should not change.' );
+		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ), 'The paper size should not change.' );
+	}
+
+	/**
+	 * @testdox An empty JSON list decodes like an empty JSON object, so it gets a 200 and changes nothing.
+	 */
+	public function test_empty_list_keeps_stored_settings() {
+		$response = $this->post( '[]' );
+
+		$this->assertSame( 200, $response->get_status(), 'An empty list should be read like {} and get a 200.' );
+		$this->assert_stored( self::$stored, 'The stored settings should not change.' );
+		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ), 'The paper size should not change.' );
+	}
+
+	/**
+	 * @testdox A JSON object whose only key is "0" decodes like the list ["x"], so it gets the same 400.
+	 */
+	public function test_object_with_only_numeric_keys_is_refused_like_a_list() {
+		$response = $this->post( '{"0":"x"}' );
+
+		$this->assertSame( 400, $response->get_status(), '{"0":"x"} decodes to array( 0 => "x" ), the same as ["x"], so it should get a 400.' );
+		$this->assertSame( 'invalid_settings', $response->as_error()->get_error_code(), 'The 400 should be invalid_settings.' );
+		$this->assert_stored( self::$stored, 'The stored settings should not change.' );
+		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ), 'The paper size should not change.' );
 	}
 
 	/**
