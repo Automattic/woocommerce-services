@@ -119,32 +119,29 @@ class WP_Test_WC_Connect_Logger extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Other control characters and the Unicode line separators are written as wp_json_encode() writes them.
+	 * Other control characters and the Unicode line breaks are written as wp_json_encode() writes them.
 	 */
 	public function test_other_control_characters_are_escaped() {
-		$entry = $this->log_entry( "a\tb\x00c\x1b[31md\x08e\x0cf\x7fg\xE2\x80\xA8h\xE2\x80\xA9i", "ctx\x01" );
+		$entry = $this->log_entry( "a\tb\x00c\x1b[31md\x08e\x0cf\x7fg\xE2\x80\xA8h\xE2\x80\xA9i\xC2\x85j", "ctx\x01" );
 
-		// DEL (0x7f) is not a control character for JSON and stays as it is. The line separators
-		// are built from a backslash (chr 92) so the expected text stays plain ASCII.
-		$line_separator      = chr( 92 ) . 'u2028';
-		$paragraph_separator = chr( 92 ) . 'u2029';
-		$this->assertSame( 'a\tb\u0000c\u001b[31md\be\ff' . "\x7f" . 'g' . $line_separator . 'h' . $paragraph_separator . 'i (ctx\u0001)', $entry );
+		// DEL (0x7f) is not a control character for JSON and stays as it is.
+		$this->assertSame( 'a\tb\u0000c\u001b[31md\be\ff' . "\x7f" . 'g\u2028h\u2029i\u0085j (ctx\u0001)', $entry );
 	}
 
 	/**
 	 * A context over the limit is cut and marked with its original length.
 	 */
 	public function test_long_context_is_cut_and_marked() {
-		$entry = $this->log_entry( 'short', str_repeat( 'c', 5000 ) );
+		$entry = $this->log_entry( 'short', str_repeat( 'c', 10000 ) );
 
-		$this->assertSame( 'short (' . str_repeat( 'c', 2048 ) . ' ... [cut, 5000 bytes])', $entry );
+		$this->assertSame( 'short (' . str_repeat( 'c', 8192 ) . ' ... [cut, 10000 bytes])', $entry );
 	}
 
 	/**
 	 * A context of exactly the limit is not cut.
 	 */
 	public function test_context_at_the_limit_is_not_cut() {
-		$context = str_repeat( 'c', 2048 );
+		$context = str_repeat( 'c', 8192 );
 
 		$this->assertSame( 'short (' . $context . ')', $this->log_entry( 'short', $context ) );
 	}
@@ -171,19 +168,38 @@ class WP_Test_WC_Connect_Logger extends WC_Unit_Test_Case {
 	 * The limit counts the original bytes, and the kept part is escaped after the cut.
 	 */
 	public function test_limit_counts_the_original_bytes() {
-		$entry = $this->log_entry( 'short', "a\n" . str_repeat( 'c', 3000 ) );
+		$entry = $this->log_entry( 'short', "a\n" . str_repeat( 'c', 9000 ) );
 
-		$this->assertSame( 'short (a\n' . str_repeat( 'c', 2046 ) . ' ... [cut, 3002 bytes])', $entry );
+		$this->assertSame( 'short (a\n' . str_repeat( 'c', 8190 ) . ' ... [cut, 9002 bytes])', $entry );
 	}
 
 	/**
-	 * The cut never splits a multibyte character.
+	 * A message and a context both over their limits are each cut and marked.
 	 */
-	public function test_cut_does_not_split_a_multibyte_character() {
-		// 2047 bytes, then a 3-byte euro sign across the 2048-byte limit.
-		$entry = $this->log_entry( 'short', str_repeat( 'c', 2047 ) . "\xE2\x82\xAC" . 'tail' );
+	public function test_message_and_context_over_their_limits_are_both_cut() {
+		$entry = $this->log_entry( str_repeat( 'm', 70000 ), str_repeat( 'c', 10000 ) );
 
-		$this->assertSame( 'short (' . str_repeat( 'c', 2047 ) . ' ... [cut, 2054 bytes])', $entry );
+		$this->assertSame( str_repeat( 'm', 65536 ) . ' ... [cut, 70000 bytes] (' . str_repeat( 'c', 8192 ) . ' ... [cut, 10000 bytes])', $entry );
+	}
+
+	/**
+	 * The cut never splits a multibyte character in the context.
+	 */
+	public function test_context_cut_does_not_split_a_multibyte_character() {
+		// 8191 bytes, then a 3-byte euro sign across the 8192-byte limit.
+		$entry = $this->log_entry( 'short', str_repeat( 'c', 8191 ) . "\xE2\x82\xAC" . 'tail' );
+
+		$this->assertSame( 'short (' . str_repeat( 'c', 8191 ) . ' ... [cut, 8198 bytes])', $entry );
+	}
+
+	/**
+	 * The cut never splits a multibyte character in the message.
+	 */
+	public function test_message_cut_does_not_split_a_multibyte_character() {
+		// 65535 bytes, then a 3-byte euro sign across the 65536-byte limit.
+		$entry = $this->log_entry( str_repeat( 'm', 65535 ) . "\xE2\x82\xAC" . 'x', 'WCS Tax' );
+
+		$this->assertSame( str_repeat( 'm', 65535 ) . ' ... [cut, 65539 bytes] (WCS Tax)', $entry );
 	}
 
 	/**
@@ -200,7 +216,7 @@ class WP_Test_WC_Connect_Logger extends WC_Unit_Test_Case {
 		unlink( $error_log ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
 		$this->assertSame( 'first\nFAKE ENTRY (WC_REST\rX)', $entry );
 		$this->assertStringContainsString( $entry, $written );
-		$this->assertSame( 1, substr_count( $written, "\n" ) );
+		$this->assertStringNotContainsString( "\n", trim( $written ) );
 	}
 
 	/**
