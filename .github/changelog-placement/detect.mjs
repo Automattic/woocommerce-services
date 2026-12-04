@@ -1,6 +1,5 @@
-// Vendored from woocommerce/escargot-dev-environment tools/changelog-sweep/detect.mjs at 7473416bca7870fa7dc9fbadeaa369546c9641b3.
+// Vendored from woocommerce/escargot-dev-environment tools/changelog-sweep/detect.mjs at fb7916f80fdf4426c70126282d4c9f61e9390e54.
 // Do not edit here; change the source and copy it again (see .github/workflows/changelog-placement.yml).
-// Plus the WOOTAX-469 heading regex fix from woocommerce/escargot-dev-environment#27; copy the file again once that is on trunk.
 /**
  * Pure detection logic for misplaced changelog entries.
  *
@@ -74,7 +73,10 @@ export function sectionAt( sections, lineIndex ) {
 	return sections.find( ( s ) => lineIndex > s.start && lineIndex < s.end ) || null;
 }
 
-/** Minimal LCS line diff. Changelogs are small; clarity beats cleverness here. */
+/**
+ * Minimal LCS line diff. Changelogs are small; clarity beats cleverness here.
+ * `kept` maps each line of `a` to its line in `b`, or -1 when it was removed.
+ */
 export function diffLines( aText, bText ) {
 	const a = aText.split( '\n' );
 	const b = bText.split( '\n' );
@@ -88,10 +90,12 @@ export function diffLines( aText, bText ) {
 	}
 	const added = [];
 	const removed = [];
+	const kept = new Int32Array( n ).fill( -1 );
 	let i = 0;
 	let j = 0;
 	while ( i < n && j < m ) {
 		if ( a[ i ] === b[ j ] ) {
+			kept[ i ] = j;
 			i++;
 			j++;
 		} else if ( dp[ i + 1 ][ j ] >= dp[ i ][ j + 1 ] ) {
@@ -104,7 +108,7 @@ export function diffLines( aText, bText ) {
 	}
 	while ( i < n ) removed.push( { line: i, text: a[ i++ ] } );
 	while ( j < m ) added.push( { line: j, text: b[ j++ ] } );
-	return { added, removed };
+	return { added, removed, kept };
 }
 
 const isEntry = ( t ) => /^\s*[*-]\s+\S/.test( t );
@@ -189,6 +193,15 @@ export function classify( baseText, mergedText, opts = {} ) {
  * `refs/pull/N/merge` either, so a per-repo workflow checking out the merge ref
  * is blind to exactly the same PRs. Only the merge base is always available.
  *
+ * Each misplaced entry has a `reason`:
+ *   'released' the base branch has dated (shipped) the section. For a section
+ *              the base renamed, `version` is the base's name for it.
+ *   'removed'  the section was on the base branch when the PR branched, and the
+ *              base has since removed it, so a merge has nowhere to put the
+ *              entry. A rename passes while the renamed section is unreleased.
+ *   'older'    the PR opened the section itself, but its version is not above
+ *              the newest version the base branch has shipped (`latest`)
+ *
  * @param {string} atMergeBase changelog at merge-base(base, head)
  * @param {string} atHead      changelog at the PR head
  * @param {string} currentBase changelog on the base branch as it is now
@@ -197,8 +210,68 @@ export function classifyTargeted( atMergeBase, atHead, currentBase, opts = {} ) 
 	const rewordThreshold = opts.rewordThreshold ?? 0.6;
 	const headSections = parseSections( atHead );
 	const mbSections = parseSections( atMergeBase );
-	const released = new Map( parseSections( currentBase ).map( ( s ) => [ s.version, s.released ] ) );
-	const { added, removed } = diffLines( atMergeBase, atHead );
+	const mbVersions = new Set( mbSections.map( ( s ) => s.version ) );
+	const baseSections = parseSections( currentBase );
+	const released = new Map( baseSections.map( ( s ) => [ s.version, s.released ] ) );
+	const latest = baseSections
+		.filter( ( s ) => s.released )
+		.map( ( s ) => s.version )
+		.reduce( ( max, v ) => ( max === null || compareVersions( v, max ) > 0 ? v : max ), null );
+	const { added, removed, kept: mbToHead } = diffLines( atMergeBase, atHead );
+
+	// Where a merge would put a line of the PR's head on the current base, for
+	// the rare section the base no longer has. Built only when needed.
+	let locate = null;
+	const landingSection = ( line, section ) => {
+		if ( ! locate ) {
+			const headLines = atHead.split( '\n' );
+			const headToMb = new Int32Array( headLines.length ).fill( -1 );
+			mbToHead.forEach( ( h, m ) => {
+				if ( h >= 0 ) headToMb[ h ] = m;
+			} );
+			const mbToBase = diffLines( atMergeBase, currentBase ).kept;
+			const baseLines = currentBase.split( '\n' );
+			const copies = ( lines ) => lines.reduce( ( c, l ) => c.set( l, ( c.get( l ) || 0 ) + 1 ), new Map() );
+			const mbCopies = copies( atMergeBase.split( '\n' ) );
+			const baseCopies = copies( baseLines );
+			// A line the base has added or dropped a copy of since the merge base
+			// (trunk ships 2.3.17 as 2.4.0, then opens 2.4.1 with the same
+			// "WooCommerce 10.9 Compatibility." line). The diff has to guess which
+			// copy is the old one, and git may pick the other. A line with as many
+			// copies on both sides keeps its pairing.
+			const unsure = ( t ) => ( mbCopies.get( t ) || 0 ) !== ( baseCopies.get( t ) || 0 );
+			locate = ( i, sec ) => {
+				const skipped = [];
+				// A non-blank line of the head that the merge base and the base still
+				// share - the line a merge keeps the PR's entry next to. Returns
+				// undefined to look further.
+				const anchor = ( k, below ) => {
+					const t = headLines[ k ];
+					if ( ! t.trim() || headToMb[ k ] < 0 ) return undefined;
+					if ( unsure( t ) ) {
+						skipped.push( t );
+						return undefined;
+					}
+					const j = mbToBase[ headToMb[ k ] ];
+					if ( j < 0 ) return undefined;
+					return baseSections.find( ( s ) => ( below ? s.start < j && j <= s.end : s.start <= j && j < s.end ) ) || null;
+				};
+				for ( let k = i - 1; k > sec.start; k-- ) {
+					const s = anchor( k, false );
+					if ( s !== undefined ) return s;
+				}
+				for ( let k = i + 1; k < sec.end; k++ ) {
+					const s = anchor( k, true );
+					if ( s !== undefined ) return s;
+				}
+				// Only skipped lines are left, and a merge may keep the entry next to
+				// any of their copies: a released section holding one wins.
+				const holders = baseSections.filter( ( s ) => baseLines.slice( s.start + 1, s.end ).some( ( l ) => skipped.includes( l ) ) );
+				return holders.find( ( s ) => s.released ) || holders[ 0 ] || null;
+			};
+		}
+		return locate( line, section );
+	};
 
 	// Entries the PR removed, from sections that have since shipped.
 	const removedFromReleased = removed
@@ -212,15 +285,37 @@ export function classifyTargeted( atMergeBase, atHead, currentBase, opts = {} ) 
 		if ( ! isEntry( a.text ) ) continue;
 		const section = sectionAt( headSections, a.line );
 		if ( ! section ) continue;
-		// A version the base branch does not know about is a new section the PR
-		// opened itself - fine by construction.
+		if ( ! released.has( section.version ) ) {
+			// A version the base branch does not have. If the base had it when the
+			// PR branched, the base renamed or removed it since (woocommerce-shipping
+			// renamed 2.3.17 to 2.4.0, say). A merge then puts the entry wherever
+			// its neighbouring lines went: under the renamed heading, when the
+			// base only renamed it. That is fine while the section is unreleased.
+			if ( mbVersions.has( section.version ) ) {
+				const lands = landingSection( a.line, section );
+				if ( lands && ! lands.released ) continue;
+				if ( lands ) {
+					misplaced.push( { text: a.text, version: lands.version, heading: lands.heading, reason: 'released' } );
+				} else {
+					misplaced.push( { text: a.text, version: section.version, heading: section.heading, reason: 'removed' } );
+				}
+				continue;
+			}
+			// Otherwise the PR opened the section itself. That is fine - unless the
+			// base has already shipped that version number or a higher one.
+			const cmp = latest === null ? null : compareVersions( section.version, latest );
+			if ( cmp !== null && cmp <= 0 ) {
+				misplaced.push( { text: a.text, version: section.version, heading: section.heading, reason: 'older', latest } );
+			}
+			continue;
+		}
 		if ( released.get( section.version ) !== true ) continue;
 
 		const reword = removedFromReleased.find(
 			( r ) => r.section.version === section.version && similarity( r.text, a.text ) >= rewordThreshold
 		);
 		if ( reword ) amended.push( { text: a.text, version: section.version, was: reword.text } );
-		else misplaced.push( { text: a.text, version: section.version, heading: section.heading } );
+		else misplaced.push( { text: a.text, version: section.version, heading: section.heading, reason: 'released' } );
 	}
 
 	for ( const r of removedFromReleased ) {
@@ -233,6 +328,23 @@ export function classifyTargeted( atMergeBase, atHead, currentBase, opts = {} ) 
 		misplaced,
 		amended,
 	};
+}
+
+/**
+ * Compare two version strings by their leading numeric parts ("2.3.17" <
+ * "2.4.0"). Returns null when either does not start with a number, so an
+ * unusual heading is never flagged on a guess.
+ */
+export function compareVersions( a, b ) {
+	const parts = ( v ) => String( v ).match( /^v?(\d+(?:\.\d+)*)/i )?.[ 1 ].split( '.' ).map( Number ) || null;
+	const x = parts( a );
+	const y = parts( b );
+	if ( ! x || ! y ) return null;
+	for ( let i = 0; i < Math.max( x.length, y.length ); i++ ) {
+		const d = ( x[ i ] || 0 ) - ( y[ i ] || 0 );
+		if ( d ) return Math.sign( d );
+	}
+	return 0;
 }
 
 /** True when the author has explicitly declared a deliberate amendment. */
