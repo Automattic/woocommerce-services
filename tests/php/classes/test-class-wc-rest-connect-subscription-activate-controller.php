@@ -46,8 +46,8 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	/**
 	 * Build a response in the shape wp_remote_request() returns.
 	 *
-	 * @param int    $code HTTP status code.
-	 * @param string $body Response body.
+	 * @param int|string $code HTTP status code.
+	 * @param string     $body Response body.
 	 * @return array
 	 */
 	private function http_response( $code, $body ) {
@@ -89,42 +89,80 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	 * @param string $message Expected message.
 	 */
 	private function assert_activation_failed( $actual, $message ) {
-		$this->assertInstanceOf( WP_Error::class, $actual );
-		$this->assertSame( 'activation_failed', $actual->get_error_code() );
-		$this->assertSame( $message, $actual->get_error_message() );
-		$this->assertSame( array( 'status' => 400 ), $actual->get_error_data() );
+		$this->assertInstanceOf( WP_Error::class, $actual, 'A failed activation must return a WP_Error.' );
+		$this->assertSame( 'activation_failed', $actual->get_error_code(), 'A failed activation must use the activation_failed code.' );
+		$this->assertSame( $message, $actual->get_error_message(), 'The message shown to the merchant is wrong.' );
+		$this->assertSame( array( 'status' => 400 ), $actual->get_error_data(), 'A failed activation must answer HTTP 400.' );
 	}
 
 	/**
-	 * A 200 answer is a successful activation.
+	 * Expect exactly one log line with the given text.
+	 *
+	 * @param string $text Expected log text.
 	 */
-	public function test_200_response_returns_success() {
+	private function expect_logged_once( $text ) {
+		$this->connect_logger_mock->expects( $this->once() )
+			->method( 'log' )
+			->with( $text, WC_REST_Connect_Subscription_Activate_Controller::class );
+	}
+
+	/**
+	 * Status codes WooCommerce.com can send for a successful activation.
+	 *
+	 * @return array
+	 */
+	public function success_code_provider() {
+		return array(
+			'integer 200' => array( 200 ),
+			'string 200'  => array( '200' ),
+		);
+	}
+
+	/**
+	 * A 200 answer is a successful activation, whether the code is an integer or a string.
+	 *
+	 * @dataProvider success_code_provider
+	 *
+	 * @param int|string $code HTTP status code.
+	 */
+	public function test_200_response_returns_success( $code ) {
 		$this->connect_logger_mock->expects( $this->never() )->method( 'log' );
 
-		$actual = $this->activate( $this->http_response( 200, '{"success":true}' ) );
+		$actual = $this->activate( $this->http_response( $code, '{"success":true}' ) );
 
-		$this->assertInstanceOf( WP_REST_Response::class, $actual );
-		$this->assertSame( 200, $actual->get_status() );
-		$this->assertSame( array( 'success' => true ), $actual->get_data() );
+		$this->assertInstanceOf( WP_REST_Response::class, $actual, 'A 200 answer must return a REST response.' );
+		$this->assertSame( 200, $actual->get_status(), 'A 200 answer must answer HTTP 200.' );
+		$this->assertSame( array( 'success' => true ), $actual->get_data(), 'A 200 answer must report success.' );
 	}
 
 	/**
 	 * A 200 answer is a success whatever its body says.
 	 */
 	public function test_200_response_with_already_connected_code_returns_success() {
+		$this->connect_logger_mock->expects( $this->never() )->method( 'log' );
+
 		$actual = $this->activate( $this->http_response( 200, '{"code":"already_connected","message":"Already connected."}' ) );
 
-		$this->assertInstanceOf( WP_REST_Response::class, $actual );
-		$this->assertSame( array( 'success' => true ), $actual->get_data() );
+		$this->assertInstanceOf( WP_REST_Response::class, $actual, 'A 200 answer must return a REST response.' );
+		$this->assertSame( array( 'success' => true ), $actual->get_data(), 'A 200 answer must report success.' );
+	}
+
+	/**
+	 * A 2xx answer other than 200 is not a successful activation.
+	 */
+	public function test_201_response_returns_generic_error() {
+		$this->expect_logged_once( 'activation_failed HTTP 201: The subscription could not be activated.' );
+
+		$actual = $this->activate( $this->http_response( 201, '{"success":true}' ) );
+
+		$this->assert_activation_failed( $actual, 'The subscription could not be activated.' );
 	}
 
 	/**
 	 * A non-200 answer with an error code returns the server's message as an error.
 	 */
 	public function test_non_200_response_returns_error_with_server_message() {
-		$this->connect_logger_mock->expects( $this->once() )
-			->method( 'log' )
-			->with( $this->isInstanceOf( WP_Error::class ), WC_REST_Connect_Subscription_Activate_Controller::class );
+		$this->expect_logged_once( 'activation_failed HTTP 404: Invalid product key.' );
 
 		$actual = $this->activate( $this->http_response( 404, '{"code":"invalid_product_key","message":"Invalid product key."}' ) );
 
@@ -135,7 +173,7 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	 * A non-200 answer with an empty body returns the generic error.
 	 */
 	public function test_non_200_response_with_empty_body_returns_generic_error() {
-		$this->connect_logger_mock->expects( $this->once() )->method( 'log' );
+		$this->expect_logged_once( 'activation_failed HTTP 500: The subscription could not be activated.' );
 
 		$actual = $this->activate( $this->http_response( 500, '' ) );
 
@@ -143,9 +181,11 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	}
 
 	/**
-	 * A non-200 answer that is not JSON returns the generic error.
+	 * A non-200 answer that is not JSON returns the generic error and logs the status, not the body.
 	 */
 	public function test_non_200_response_with_non_json_body_returns_generic_error() {
+		$this->expect_logged_once( 'activation_failed HTTP 500: The subscription could not be activated.' );
+
 		$actual = $this->activate( $this->http_response( 500, '<html><body>Server error</body></html>' ) );
 
 		$this->assert_activation_failed( $actual, 'The subscription could not be activated.' );
@@ -172,6 +212,8 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	 * @param string $body Response body.
 	 */
 	public function test_non_200_response_with_unusable_message_returns_generic_error( $body ) {
+		$this->expect_logged_once( 'activation_failed HTTP 403: The subscription could not be activated.' );
+
 		$actual = $this->activate( $this->http_response( 403, $body ) );
 
 		$this->assert_activation_failed( $actual, 'The subscription could not be activated.' );

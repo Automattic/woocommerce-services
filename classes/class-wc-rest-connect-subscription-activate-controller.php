@@ -26,7 +26,8 @@ class WC_REST_Connect_Subscription_Activate_Controller extends WC_REST_Connect_B
 			return $response;
 		}
 
-		if ( 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
+		$status_code = (int) wp_remote_retrieve_response_code( $response );
+		if ( 200 === $status_code ) {
 			return new WP_REST_Response(
 				array(
 					'success' => true,
@@ -46,10 +47,10 @@ class WC_REST_Connect_Subscription_Activate_Controller extends WC_REST_Connect_B
 			? $body['message']
 			: __( 'The subscription could not be activated.', 'woocommerce-services' );
 
-		$error = new WP_Error( 'activation_failed', $message, array( 'status' => 400 ) );
-		$this->logger->log( $error, __CLASS__ );
+		// The status goes to the log only, so support can tell a 500 page from a 403 or a 201.
+		$this->logger->log( 'activation_failed HTTP ' . $status_code . ': ' . $message, __CLASS__ );
 
-		return $error;
+		return new WP_Error( 'activation_failed', $message, array( 'status' => 400 ) );
 	}
 
 	/**
