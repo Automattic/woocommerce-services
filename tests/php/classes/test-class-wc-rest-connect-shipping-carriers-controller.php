@@ -70,9 +70,13 @@ class WP_Test_WC_REST_Connect_Shipping_Carriers_Controller extends WC_Unit_Test_
 	 */
 	public function provide_responses_without_carriers() {
 		return array(
-			'empty object'      => array( json_decode( '{}' ) ),
-			'JSON list'         => array( json_decode( '[{"id":"ca_123"}]' ) ),
-			'raw HTTP response' => array(
+			'empty object'          => array( json_decode( '{}' ) ),
+			'JSON list'             => array( json_decode( '[{"id":"ca_123"}]' ) ),
+			'carriers is null'      => array( json_decode( '{"carriers":null}' ) ),
+			'carriers is a string'  => array( json_decode( '{"carriers":"oops"}' ) ),
+			'carriers is a number'  => array( json_decode( '{"carriers":5}' ) ),
+			'carriers is an object' => array( json_decode( '{"carriers":{"ca_123":{"id":"ca_123"}}}' ) ),
+			'raw HTTP response'     => array(
 				array(
 					'headers'  => array( 'content-type' => 'text/html' ),
 					'body'     => '<html></html>',
@@ -101,14 +105,15 @@ class WP_Test_WC_REST_Connect_Shipping_Carriers_Controller extends WC_Unit_Test_
 		$controller = new WC_REST_Connect_Shipping_Carriers_Controller( $this->api_client_mock, $this->setting_store_mock, $this->connect_logger_mock );
 		$actual     = $controller->get();
 
-		$this->assertInstanceOf( WP_REST_Response::class, $actual );
-		$this->assertSame( 200, $actual->get_status() );
+		$this->assertInstanceOf( WP_REST_Response::class, $actual, 'The route should answer a REST response, not an error.' );
+		$this->assertSame( 200, $actual->get_status(), 'The route should answer 200.' );
 		$this->assertSame(
 			array(
 				'success'  => true,
 				'carriers' => array(),
 			),
-			$actual->get_data()
+			$actual->get_data(),
+			'carriers should be an empty list when the server body has no carriers list.'
 		);
 	}
 
