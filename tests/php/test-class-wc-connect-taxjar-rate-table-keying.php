@@ -1261,6 +1261,10 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
 		$this->look_up( self::delores_typo(), '81323', 'Delores' );
 		$before = $this->rows();
+		// 3.3% before WooCommerce 11.3.1. From 11.3.1 the plain ZIP's in-town City row also
+		// taxes 81323-9704, which has none of its own: 7.3%.
+		$outside_town = $this->table_rate( '81323-9704', 'Dolores' );
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 3.3, $outside_town );
 
 		$this->save_rates_by_tax_area();
 		$report = $this->merge( true );
@@ -1271,7 +1275,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->assertSame( array( 8, 3, 4 ), array( $report['kept'], $report['deleted'], $report['addresses'] ) );
 		$this->assertCount( 8, $report['actions'] );
 		$this->assertNull( $this->tax_area_of( '81323-9704', 'Dolores' ), 'The dry run matched an address.' );
-		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'The rows saved per address still tax it.' );
+		$this->assertSame( $outside_town, $this->table_rate( '81323-9704', 'Dolores' ), 'The rows saved per address still tax it.' );
 	}
 
 	/**
@@ -1391,14 +1395,24 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 		// 81323: City, Special, State and its 0% row; and the two State rows that disagree.
 		$this->assertCount( 6, $report['skipped'] );
-		$this->assertSame(
-			array(
-				'1 MONTEZUMA DOLORES : City Tax'    => 4.0,
-				'3 MONTEZUMA DOLORES : Special Tax' => 0.4,
-				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
-			),
-			$this->rates_at_area( 'MONTEZUMA DOLORES' )
+
+		// Before WooCommerce 11.3.1 each ZIP+4 had a 0% row of its own, and the set keeps
+		// one. From 11.3.1 the ZIP+4s matched the 0% row of 81323 instead (see
+		// test_today_a_state_wide_rate_is_kept_off_each_typed_address_by_its_own_zero_rate_row()),
+		// so the set has none, and that row, left at 81323, still covers them.
+		$expected = array(
+			'1 MONTEZUMA DOLORES : City Tax'    => 4.0,
+			'3 MONTEZUMA DOLORES : Special Tax' => 0.4,
 		);
+		if ( ! self::zip_plus_4_matches_its_zip() ) {
+			$expected['7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)'] = 0.0;
+		}
+		$this->assertSame( $expected, $this->rates_at_area( 'MONTEZUMA DOLORES' ) );
+
+		// Either way the merchant's state-wide 1% stays off every address.
+		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), '81323' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), '81323-9733' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9744', 'Dolores' ), '81323-9744' );
 	}
 
 	/**
