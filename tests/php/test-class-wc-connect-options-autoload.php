@@ -331,6 +331,22 @@ class WP_Test_WC_Connect_Options_Autoload extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The row is switched also when the plugin stays idle because WooCommerce Shipping and
+	 * WooCommerce Tax handle coexistence.
+	 */
+	public function test_plugin_load_runs_the_migration_under_coexistence() {
+		$this->store_autoloaded_row( $this->schemas() );
+		add_filter( 'wc_services_will_handle_coexistence_with_woo_shipping_and_woo_tax', '__return_true' );
+
+		$loader = new WC_Connect_Loader();
+		$loader->on_plugins_loaded();
+
+		remove_filter( 'wc_services_will_handle_coexistence_with_woo_shipping_and_woo_tax', '__return_true' );
+		$this->assertSame( 'off', $this->autoload_in_db( self::SERVICES ) );
+		$this->assertFalse( has_action( 'before_woocommerce_init', array( $loader, 'pre_wc_init' ) ) );
+	}
+
+	/**
 	 * On multisite each site switches its own row, and no other site's row is touched.
 	 *
 	 * @group ms-required
