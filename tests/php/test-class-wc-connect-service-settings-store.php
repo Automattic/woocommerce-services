@@ -417,6 +417,44 @@ class WP_Test_WC_Connect_Service_Settings_Store extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Stored account settings values that are not an array.
+	 *
+	 * @return array[]
+	 */
+	public function stored_non_arrays() {
+		return array(
+			'string'       => array( 'broken' ),
+			'number'       => array( 5 ),
+			'empty string' => array( '' ),
+			'false'        => array( false ),
+		);
+	}
+
+	/**
+	 * @testdox Reading account settings when the stored value is not an array ($_dataName) gives the defaults.
+	 * @dataProvider stored_non_arrays
+	 *
+	 * @param mixed $stored The stored value.
+	 */
+	public function test_get_account_settings_with_stored_non_array_returns_defaults( $stored ) {
+		WC_Connect_Options::update_option( 'account_settings', $stored );
+		WC_Connect_Options::update_option( 'paper_size', 'label' );
+		$settings_store = $this->get_settings_store();
+
+		$this->assertEquals(
+			array(
+				'selected_payment_method_id' => 0,
+				'enabled'                    => true,
+				'paper_size'                 => 'label',
+				'email_receipts'             => true,
+				'use_last_service'           => false,
+				'use_last_package'           => true,
+			),
+			$settings_store->get_account_settings()
+		);
+	}
+
+	/**
 	 * @testdox A value that is not an array is refused and changes nothing.
 	 */
 	public function test_update_account_settings_refuses_a_non_array() {

@@ -60,7 +60,11 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 				'enabled'                    => true,
 			);
 
-			$result               = WC_Connect_Options::get_option( 'account_settings', $default );
+			$result = WC_Connect_Options::get_option( 'account_settings', $default );
+			// A stored value that is not an array cannot hold settings, so read it as nothing saved.
+			if ( ! is_array( $result ) ) {
+				$result = $default;
+			}
 			$result['paper_size'] = $this->get_preferred_paper_size();
 			$result               = array_merge( $default, $result );
 

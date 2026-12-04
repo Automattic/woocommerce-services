@@ -253,6 +253,25 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	}
 
 	/**
+	 * @testdox A save repairs a stored value that is not an array, and reading works after it.
+	 */
+	public function test_save_repairs_a_stored_non_array() {
+		WC_Connect_Options::update_option( 'account_settings', 'broken' );
+
+		$response = $this->post( '{"enabled":false}' );
+
+		$this->assertSame( 200, $response->get_status() );
+		$stored = WC_Connect_Options::get_option( 'account_settings' );
+		$this->assertIsArray( $stored );
+		$this->assertFalse( $stored['enabled'] );
+
+		$response = $this->server->dispatch( new WP_REST_Request( 'GET', self::ROUTE ) );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertFalse( $response->get_data()['formData']['enabled'] );
+	}
+
+	/**
 	 * Bodies that are not a JSON object.
 	 *
 	 * @return array[]
