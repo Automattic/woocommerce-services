@@ -10,6 +10,18 @@ if ( class_exists( 'WC_REST_Connect_Account_Settings_Controller' ) ) {
 
 class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_Controller {
 
+	/**
+	 * The settings this route saves. Anything else in the body is ignored.
+	 */
+	private const SETTINGS_KEYS = array(
+		'selected_payment_method_id',
+		'enabled',
+		'email_receipts',
+		'use_last_service',
+		'use_last_package',
+		'paper_size',
+	);
+
 	protected $rest_base = 'connect/account/settings';
 
 	/*
@@ -44,6 +56,18 @@ class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_C
 
 	public function post( $request ) {
 		$settings = $request->get_json_params();
+
+		// No body, a form-encoded body and JSON scalars all arrive as something other than an array.
+		if ( ! is_array( $settings ) ) {
+			return new WP_Error(
+				'invalid_settings',
+				__( 'Account settings must be a JSON object.', 'woocommerce-services' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		// The store merges what it gets, so a key saved here would never be cleared again.
+		$settings = array_intersect_key( $settings, array_flip( self::SETTINGS_KEYS ) );
 
 		if ( ! $this->settings_store->can_user_manage_payment_methods() ) {
 			// Ignore the user-provided payment method ID if they don't have permission to change it
