@@ -349,6 +349,19 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Whether this WooCommerce matches a ZIP+4 to rows limited to its 5-digit ZIP.
+	 *
+	 * WooCommerce 11.3.1 started to ("Match ZIP+4 postcodes against shipping zones and tax
+	 * rates limited to their 5-digit ZIP code"). Before it, 81323-9733 matched no row
+	 * limited to 81323. CI tests both, so a test whose answer depends on it asks here.
+	 *
+	 * @return bool
+	 */
+	private static function zip_plus_4_matches_its_zip() {
+		return in_array( '81323', wc_get_wildcard_postcodes( '813239733', 'US' ), true );
+	}
+
+	/**
 	 * A merchant's own row for all of Colorado (no postcode, no city).
 	 *
 	 * @param int $priority Priority.
@@ -508,8 +521,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * Today the rate table taxes only the typed address a lookup saved rows for. That is
 	 * what WooCommerce charges when TaxJar does not answer (an outage or a timeout) and
 	 * what a REST or POS order is charged. Another ZIP+4 or spelling in the same tax area,
-	 * never looked up, matches no row: the plain ZIP's rows do not cover its ZIP+4s, and
-	 * a ZIP+4's rows do not cover the plain ZIP.
+	 * never looked up, matches no row: a ZIP+4's rows do not cover the plain ZIP or another
+	 * ZIP+4. (From WooCommerce 11.3.1 the plain ZIP's rows do cover its ZIP+4s, see
+	 * test_today_from_wc_11_3_1_the_plain_zips_rows_also_tax_its_zip_plus_4s().)
 	 *
 	 * The matched-rates path (`allow_street_address_for_matched_rates()`, used for price
 	 * display, shipping tax and coupons) finds the same rows.
@@ -544,6 +558,32 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 			$this->assertSame( $expected, round( (float) array_sum( wp_list_pluck( $matched, 'rate' ) ), 4 ), $case );
 		}
+	}
+
+	/**
+	 * Today the rows saved for the plain ZIP also tax its ZIP+4s, from WooCommerce 11.3.1,
+	 * which matches a ZIP+4 to rows limited to its 5-digit ZIP. Before 11.3.1 they do not.
+	 *
+	 * A ZIP+4 never looked up gets the plain ZIP's rates. A ZIP+4 that was looked up keeps
+	 * its own rows, but at a priority where it has none, the plain ZIP's row still matches:
+	 * 81323-9704 is outside town and TaxJar answers no City tax for it, so it gets no City
+	 * row, and the table charges it the in-town City tax of 81323 (7.3% instead of 3.3%).
+	 * Checkout charges the rate ids TaxJar answered, so this is what an order taxed from the
+	 * table is charged (a lookup TaxJar does not answer, a REST or POS order).
+	 *
+	 * WOOTAX-314 is expected to change which addresses a saved set covers.
+	 */
+	public function test_today_from_wc_11_3_1_the_plain_zips_rows_also_tax_its_zip_plus_4s() {
+		$covered = self::zip_plus_4_matches_its_zip();
+
+		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+
+		$this->assertSame( $covered ? 7.3 : 0.0, $this->table_rate( '81323-9704', 'Dolores' ), 'A ZIP+4 never looked up' );
+
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$this->assertSame( $covered ? 7.3 : 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'A ZIP+4 looked up outside town' );
+		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), 'The plain ZIP' );
 	}
 
 	/**
@@ -614,8 +654,14 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 	/**
 	 * Today a merchant's rate for all of Colorado above the answered taxes is kept off each
-	 * typed address by a 0% row of its own (WOOTAX-342 / WOOTAX-355). Two ZIP+4s in one
-	 * tax area get two such rows with the same name. The merchant's row is not changed.
+	 * typed address by a 0% row of its own (WOOTAX-342 / WOOTAX-355). The merchant's row is
+	 * not changed.
+	 *
+	 * Before WooCommerce 11.3.1, the plain ZIP and its ZIP+4 get two such rows with the same
+	 * name. From 11.3.1 the ZIP+4 matches the plain ZIP's 0% row, which outranks the
+	 * merchant's row there too, so it gets none of its own. The table charges both
+	 * addresses the answered 7.3% either way. A ZIP+4 never looked up gets the merchant's
+	 * rate before 11.3.1, and the plain ZIP's 7.3% from 11.3.1.
 	 *
 	 * WOOTAX-314 is expected to change how many of these rows a tax area gets.
 	 */
@@ -634,9 +680,11 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		}
 		sort( $nullified );
 
-		$this->assertSame( array( '81323 DOLORES', '813239733 DOLORES' ), $nullified );
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? array( '81323 DOLORES' ) : array( '81323 DOLORES', '813239733 DOLORES' ), $nullified );
 		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), 'The state-wide rate added to the town.' );
-		$this->assertSame( 1.0, $this->table_rate( '81323-9704', 'Dolores' ), 'An address never looked up gets the merchant rate.' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), 'The state-wide rate added to the ZIP+4.' );
+		// From WooCommerce 11.3.1 the plain ZIP's rows cover a ZIP+4 never looked up.
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 1.0, $this->table_rate( '81323-9704', 'Dolores' ), 'An address never looked up.' );
 
 		$merchant = WC_Tax::_get_tax_rate( $merchant_id );
 		$this->assertSame( array( 'Colorado', '1.0000', '5' ), array( $merchant['tax_rate_name'], $merchant['tax_rate'], (string) $merchant['tax_rate_priority'] ) );
