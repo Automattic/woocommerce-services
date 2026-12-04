@@ -500,4 +500,27 @@ class WP_Test_WC_Connect_Service_Schemas_Presence extends WC_Unit_Test_Case {
 		$this->assertNotNull( $store->get_last_fetch_timestamp() );
 		$this->assertSame( 'off', $this->autoload_in_db( self::SERVICES ) );
 	}
+
+	/**
+	 * A request that reads the schemas while the first fetch saves them does not clear the
+	 * fetch time, wherever it reads.
+	 */
+	public function test_read_during_first_fetch_keeps_the_fetch_time() {
+		$store    = $this->store_with_answer( $this->schemas() );
+		$parallel = $this->store_with_answer( $this->schemas() );
+		$read     = function () use ( $parallel ) {
+			$parallel->get_service_schemas();
+		};
+		add_action( 'added_option', $read );
+		add_action( 'updated_option', $read );
+
+		$this->assertTrue( $store->fetch_service_schemas_from_connect_server() );
+
+		remove_action( 'added_option', $read );
+		remove_action( 'updated_option', $read );
+		$this->assertNotNull( $store->get_last_fetch_timestamp() );
+		$this->schema_reads = 0;
+		$this->assertTrue( $store->has_service_schemas() );
+		$this->assertSame( 0, $this->schema_reads );
+	}
 }
