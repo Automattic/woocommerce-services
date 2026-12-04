@@ -15,6 +15,7 @@
 * Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Load less data on every request: the saved service data (about 70 KB) is no longer autoloaded.
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
