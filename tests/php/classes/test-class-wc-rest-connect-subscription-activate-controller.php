@@ -152,10 +152,27 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	}
 
 	/**
-	 * A server message that is not a string is not passed on.
+	 * Server messages that cannot be shown to the merchant.
+	 *
+	 * @return array
 	 */
-	public function test_non_200_response_with_non_string_message_returns_generic_error() {
-		$actual = $this->activate( $this->http_response( 403, '{"code":"expired","message":{"text":"Expired."}}' ) );
+	public function unusable_message_provider() {
+		return array(
+			'not a string'    => array( '{"code":"expired","message":{"text":"Expired."}}' ),
+			'empty string'    => array( '{"code":"expired","message":""}' ),
+			'only whitespace' => array( '{"code":"expired","message":"   "}' ),
+		);
+	}
+
+	/**
+	 * A server message that is not a usable string is not passed on.
+	 *
+	 * @dataProvider unusable_message_provider
+	 *
+	 * @param string $body Response body.
+	 */
+	public function test_non_200_response_with_unusable_message_returns_generic_error( $body ) {
+		$actual = $this->activate( $this->http_response( 403, $body ) );
 
 		$this->assert_activation_failed( $actual, 'The subscription could not be activated.' );
 	}
@@ -164,6 +181,8 @@ class WP_Test_WC_REST_Connect_Subscription_Activate_Controller extends WC_Unit_T
 	 * A non-200 already_connected answer keeps the already_active error.
 	 */
 	public function test_non_200_already_connected_response_returns_already_active_error() {
+		$this->connect_logger_mock->expects( $this->never() )->method( 'log' );
+
 		$actual = $this->activate( $this->http_response( 400, '{"code":"already_connected","message":"Already connected."}' ) );
 
 		$this->assertInstanceOf( WP_Error::class, $actual );

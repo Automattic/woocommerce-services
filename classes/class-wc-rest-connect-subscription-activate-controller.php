@@ -42,7 +42,7 @@ class WC_REST_Connect_Subscription_Activate_Controller extends WC_REST_Connect_B
 			);
 		}
 
-		$message = isset( $body['message'] ) && is_string( $body['message'] ) && '' !== $body['message']
+		$message = isset( $body['message'] ) && is_string( $body['message'] ) && '' !== trim( $body['message'] )
 			? $body['message']
 			: __( 'The subscription could not be activated.', 'woocommerce-services' );
 
