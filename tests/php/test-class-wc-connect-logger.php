@@ -129,6 +129,99 @@ class WP_Test_WC_Connect_Logger extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Each character the logger escapes, alone in a message and in a context.
+	 *
+	 * @dataProvider provide_escaped_characters
+	 *
+	 * @param string $character Raw character.
+	 * @param string $escaped   Text written in its place.
+	 */
+	public function test_each_escaped_character( $character, $escaped ) {
+		$entry = $this->log_entry( 'a' . $character . 'b', $character );
+
+		$this->assertSame( 'a' . $escaped . 'b (' . $escaped . ')', $entry, 'Character ' . bin2hex( $character ) . ' is not escaped as wp_json_encode() writes it.' );
+	}
+
+	/**
+	 * The 32 control characters and the three Unicode line breaks, with the text written for each.
+	 *
+	 * @return array
+	 */
+	public function provide_escaped_characters() {
+		return array(
+			'0x00'     => array( "\x00", '\u0000' ),
+			'0x01'     => array( "\x01", '\u0001' ),
+			'0x02'     => array( "\x02", '\u0002' ),
+			'0x03'     => array( "\x03", '\u0003' ),
+			'0x04'     => array( "\x04", '\u0004' ),
+			'0x05'     => array( "\x05", '\u0005' ),
+			'0x06'     => array( "\x06", '\u0006' ),
+			'0x07'     => array( "\x07", '\u0007' ),
+			'0x08'     => array( "\x08", '\b' ),
+			'0x09'     => array( "\x09", '\t' ),
+			'0x0a'     => array( "\x0a", '\n' ),
+			'0x0b'     => array( "\x0b", '\u000b' ),
+			'0x0c'     => array( "\x0c", '\f' ),
+			'0x0d'     => array( "\x0d", '\r' ),
+			'0x0e'     => array( "\x0e", '\u000e' ),
+			'0x0f'     => array( "\x0f", '\u000f' ),
+			'0x10'     => array( "\x10", '\u0010' ),
+			'0x11'     => array( "\x11", '\u0011' ),
+			'0x12'     => array( "\x12", '\u0012' ),
+			'0x13'     => array( "\x13", '\u0013' ),
+			'0x14'     => array( "\x14", '\u0014' ),
+			'0x15'     => array( "\x15", '\u0015' ),
+			'0x16'     => array( "\x16", '\u0016' ),
+			'0x17'     => array( "\x17", '\u0017' ),
+			'0x18'     => array( "\x18", '\u0018' ),
+			'0x19'     => array( "\x19", '\u0019' ),
+			'0x1a'     => array( "\x1a", '\u001a' ),
+			'0x1b'     => array( "\x1b", '\u001b' ),
+			'0x1c'     => array( "\x1c", '\u001c' ),
+			'0x1d'     => array( "\x1d", '\u001d' ),
+			'0x1e'     => array( "\x1e", '\u001e' ),
+			'0x1f'     => array( "\x1f", '\u001f' ),
+			'NEL'      => array( "\xC2\x85", '\u0085' ),
+			'LINE SEP' => array( "\xE2\x80\xA8", '\u2028' ),
+			'PARA SEP' => array( "\xE2\x80\xA9", '\u2029' ),
+		);
+	}
+
+	/**
+	 * Several escaped characters next to each other, with backslashes, quotes and DEL left as they are.
+	 */
+	public function test_mixed_text_is_escaped() {
+		$entry = $this->log_entry( "<p>\r\n\t\"C:\\dir\" \x7f\xC2\x85\xE2\x80\xA8\xE2\x80\xA9\x00</p>\n", 'WCS Tax' );
+
+		$this->assertSame( '<p>\r\n\t"C:\dir" ' . "\x7f" . '\u0085\u2028\u2029\u0000</p>\n (WCS Tax)', $entry, 'Mixed text is not escaped as before.' );
+	}
+
+	/**
+	 * Invalid UTF-8, including broken parts of the Unicode line breaks, is kept as it is around escaped characters.
+	 */
+	public function test_invalid_utf8_around_escaped_characters() {
+		$entry = $this->log_entry( "bad\xFF\n\xC2\xE2\x80\n\xE2\x80\xE2\x80\xA8\xC3\x28", "ctx\xC2\x0a\x85" );
+
+		$this->assertSame( "bad\xFF" . '\n' . "\xC2\xE2\x80" . '\n' . "\xE2\x80" . '\u2028' . "\xC3\x28 (ctx\xC2" . '\n' . "\x85)", $entry, 'Invalid UTF-8 next to escaped characters is not kept as before.' );
+	}
+
+	/**
+	 * A Unicode line break that fits before the limit is kept and escaped; one across the limit is dropped whole.
+	 */
+	public function test_unicode_line_breaks_at_the_cut() {
+		$fits = $this->log_entry( 'short', str_repeat( 'c', 8189 ) . "\xE2\x80\xA8" . 'tail' );
+		$this->assertSame( 'short (' . str_repeat( 'c', 8189 ) . '\u2028 ... [cut, 8196 bytes])', $fits, 'A line break that ends at the limit must be kept and escaped.' );
+
+		$this->logged = array();
+		$across       = $this->log_entry( 'short', str_repeat( 'c', 8190 ) . "\xE2\x80\xA9" . 'tail' );
+		$this->assertSame( 'short (' . str_repeat( 'c', 8190 ) . ' ... [cut, 8197 bytes])', $across, 'A line break across the limit must be dropped whole.' );
+
+		$this->logged = array();
+		$nel          = $this->log_entry( str_repeat( 'm', 65535 ) . "\xC2\x85" . 'x', 'WCS Tax' );
+		$this->assertSame( str_repeat( 'm', 65535 ) . ' ... [cut, 65538 bytes] (WCS Tax)', $nel, 'A NEL across the message limit must be dropped whole.' );
+	}
+
+	/**
 	 * A context over the limit is cut and marked with its original length.
 	 */
 	public function test_long_context_is_cut_and_marked() {

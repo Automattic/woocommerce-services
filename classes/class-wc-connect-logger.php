@@ -56,13 +56,8 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 				return $text;
 			}
 
-			$pattern = '/[\x00-\x1F]|\xC2\x85|\xE2\x80[\xA8\xA9]/';
 			$length  = strlen( $text );
 			$is_long = $length > $limit;
-
-			if ( ! $is_long && ! preg_match( $pattern, $text ) ) {
-				return $text;
-			}
 
 			if ( $is_long ) {
 				$text = function_exists( 'mb_strcut' )
@@ -70,19 +65,38 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 					: substr( $text, 0, $limit );
 			}
 
-			$text = preg_replace_callback(
-				$pattern,
-				function ( $matches ) {
-					return substr( wp_json_encode( $matches[0] ), 1, -1 );
-				},
-				$text
-			);
+			// A map built once keeps this to one pass, however many characters need escaping.
+			$text = strtr( $text, self::get_escape_map() );
 
 			if ( $is_long ) {
 				$text .= sprintf( ' ... [cut, %d bytes]', $length );
 			}
 
 			return $text;
+		}
+
+		/**
+		 * The characters clean_for_log() escapes, each mapped to the text wp_json_encode() writes for it.
+		 *
+		 * Built once from wp_json_encode() itself, so the escaped text cannot differ from it.
+		 *
+		 * @return array
+		 */
+		private static function get_escape_map() {
+			static $map = null;
+
+			if ( null === $map ) {
+				$map        = array();
+				$characters = array_map( 'chr', range( 0, 31 ) );
+				// NEL (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029) in UTF-8.
+				array_push( $characters, "\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9" );
+
+				foreach ( $characters as $character ) {
+					$map[ $character ] = substr( wp_json_encode( $character ), 1, -1 );
+				}
+			}
+
+			return $map;
 		}
 
 		/**
