@@ -86,6 +86,7 @@ This plugin relies on the following external services:
 * Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Saving only some shipping label settings, as the WooCommerce mobile apps do, no longer resets the others to their defaults.
 * Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
 * Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
