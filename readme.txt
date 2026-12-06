@@ -85,6 +85,7 @@ This plugin relies on the following external services:
 * Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
 * Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
