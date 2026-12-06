@@ -86,6 +86,8 @@ This plugin relies on the following external services:
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
 * Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
+* Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
+* Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
