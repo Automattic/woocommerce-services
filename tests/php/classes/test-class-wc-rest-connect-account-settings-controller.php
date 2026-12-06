@@ -330,6 +330,20 @@ class WP_Test_WC_REST_Connect_Account_Settings_Controller extends WC_REST_Unit_T
 	}
 
 	/**
+	 * @testdox A JSON object with a number key and a named key is saved, without the number key.
+	 */
+	public function test_object_with_numeric_and_named_keys_is_saved() {
+		$response = $this->post( '{"0":"x","enabled":true}' );
+
+		$expected            = self::$stored;
+		$expected['enabled'] = true;
+
+		$this->assertSame( 200, $response->get_status(), 'An object with one named key is not a list, so it should get a 200.' );
+		$this->assert_stored( $expected, 'Only enabled should change, and the "0" key should not be stored.' );
+		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ), 'The paper size should not change.' );
+	}
+
+	/**
 	 * @testdox A JSON string from a user who cannot manage payment methods gets a 400, not an error.
 	 */
 	public function test_non_object_body_is_refused_for_a_non_owner() {
