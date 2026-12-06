@@ -178,7 +178,8 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 				// False means no row needed a change (it is already off or gone, and a
 				// persistent object cache still lists it) or the UPDATE failed. Remove just
 				// this key from the cached copy, as WordPress does when it turns autoload off,
-				// so the next request does not try again.
+				// so this request (and, with a persistent object cache, the next ones) does
+				// not try again.
 				$cached = wp_cache_get( 'alloptions', 'options', true );
 				if ( is_array( $cached ) && isset( $cached[ $option ] ) ) {
 					unset( $cached[ $option ] );
