@@ -7534,12 +7534,23 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool
 	 */
 	private function order_awaits_lookup_before_payment( $order ) {
+		return $this->order_is_marked_before_payment( $order ) && ! $this->order_has_refunded_tax( $order );
+	}
+
+	/**
+	 * Whether an order whose last lookup got no answer in an earlier request is about to
+	 * be paid while it is not locked, whether or not it can be looked up. See
+	 * order_awaits_lookup_before_payment().
+	 *
+	 * @param mixed $order The order.
+	 * @return bool
+	 */
+	private function order_is_marked_before_payment( $order ) {
 		return $order instanceof WC_Order
 			&& ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] )
 			&& $this->order_records_unanswered_lookup( $order )
 			&& $order->needs_payment()
-			&& ! $this->order_tax_is_locked( $order )
-			&& ! $this->order_has_refunded_tax( $order );
+			&& ! $this->order_tax_is_locked( $order );
 	}
 
 	/**
@@ -7631,7 +7642,9 @@ class WC_Connect_TaxJar_Integration {
 	 * on WOOTAX-470: an outage does not stop a payment, as it does not stop a checkout).
 	 * When it refuses the order's address, the mark goes (the service answered), the note
 	 * says the address was not accepted, and the payment goes ahead unless the total
-	 * changed.
+	 * changed. An order with refunded tax is not looked up (see order_has_refunded_tax()):
+	 * the payment goes ahead with its current tax, it keeps the mark, and a note says why
+	 * (decision D-7 on WOOTAX-470).
 	 *
 	 * Hooked to woocommerce_before_pay_action by init(), which WooCommerce fires before it
 	 * takes the payment. See look_up_order_before_store_api_payment() for the Store API.
@@ -7686,6 +7699,20 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool Whether the recalculation changed the order's total, so the payment must not go ahead.
 	 */
 	private function ask_again_before_payment( $order ) {
+		// An order with refunded tax is not looked up (decision D-7 on WOOTAX-470): the
+		// payment goes ahead with its current tax, it keeps its mark, and a note says why.
+		if ( $this->order_is_marked_before_payment( $order ) && $this->order_has_refunded_tax( $order ) ) {
+			$this->add_order_tax_note(
+				$order,
+				sprintf(
+					/* translators: %s: the order's tax. */
+					__( 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of %s. Check the tax on this order.', 'woocommerce-services' ),
+					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
+				)
+			);
+			return false;
+		}
+
 		if ( ! $this->order_awaits_lookup_before_payment( $order ) ) {
 			return false;
 		}
@@ -7806,6 +7833,10 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
+		// An order with refunded tax is not looked up again (decision D-7 on WOOTAX-470).
+		if ( $this->order_has_refunded_tax( $order ) ) {
+			$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. The tax is not looked up again, because this order has refunded tax: the refunds are recorded against the tax rates the order has now. Check the tax on this order.', 'woocommerce-services' );
+		}
 
 		printf(
 			'<tr class="wc-connect-tax-not-calculated"><td class="label">%1$s</td><td width="1%%"></td><td class="total">%2$s</td></tr>',
