@@ -6532,6 +6532,160 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Press Recalculate on an order with a $20 Standard line charged 0.80 at 4% and $10 of
+	 * untaxed shipping, with a new -$10 discount fee and then a new $5 Reduced rate handling
+	 * fee at 2%, which WooCommerce taxes after the discount. The order costs $35.
+	 *
+	 * @param array $callbacks Array( hook, callback, priority ) each, hooked for the Recalculate only.
+	 * @return array{order: WC_Order, fee: int, reduced: int, shipping_taxed: int}
+	 */
+	private function recalculate_discount_before_handling_fee( array $callbacks ) {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$reduced = $this->insert_reduced_rate_row( '2.0000' );
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+
+		$this->start_new_request();
+		$handling = new WC_Order_Item_Fee();
+		$handling->set_name( 'Handling' );
+		$handling->set_total( '5' );
+		$handling->set_tax_status( 'taxable' );
+		$handling->set_tax_class( 'reduced-rate' );
+
+		$shipping_taxed = 0;
+		$callbacks[]    = array(
+			'woocommerce_order_item_shipping_after_calculate_taxes',
+			static function () use ( &$shipping_taxed ) {
+				++$shipping_taxed;
+			},
+			99,
+		);
+		foreach ( $callbacks as list( $hook, $callback, $priority ) ) {
+			add_action( $hook, $callback, $priority, 1 );
+		}
+		try {
+			$recalc = $this->recalculate_with_new_negative_fee( $fixture['order'], '-10.00', array( $handling ) );
+		} finally {
+			foreach ( $callbacks as list( $hook, $callback, $priority ) ) {
+				remove_action( $hook, $callback, $priority );
+			}
+		}
+
+		$names = array();
+		foreach ( $recalc['order']->get_fees() as $fee ) {
+			$names[] = $fee->get_name();
+		}
+		$this->assertSame( array( 'Discount', 'Handling' ), $names, 'the discount is taxed before the handling fee' );
+
+		$recalc['reduced']        = $reduced;
+		$recalc['shipping_taxed'] = $shipping_taxed;
+
+		return $recalc;
+	}
+
+	/**
+	 * @testdox WOOTAX-489: on Recalculate, a plugin that halves a discount fee's taxes after the split (priority 25 on the fee hook) keeps that half when a fee that adds is taxed after it: about -0.114286 at 4% only, $25.79.
+	 */
+	public function test_discount_fee_on_recalculate_keeps_a_later_callbacks_change_when_a_fee_that_adds_is_taxed_after_it() {
+		$halve  = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && 'Discount' === $item->get_name() ) {
+				$taxes = $item->get_taxes( 'edit' )['total'] ?? array();
+				$item->set_taxes(
+					array(
+						'total' => array_map(
+							static function ( $tax ) {
+								return (float) $tax / 2;
+							},
+							$taxes
+						),
+					)
+				);
+			}
+		};
+		$recalc = $this->recalculate_discount_before_handling_fee( array( array( 'woocommerce_order_item_fee_after_calculate_taxes', $halve, 25 ) ) );
+
+		// When the discount is taxed, the handling fee has no tax yet: -10 x 0.80 / 35 =
+		// -0.228571 at 4%, halved by the plugin to -0.1142855 (stored to 6 places). It keeps
+		// that when the handling fee (0.10 at 2%) and the shipping are taxed; split again it
+		// would be -0.228571 at 4% and -10 x 0.10 / 35 = -0.028571 at 2% (tax 0.64, $25.64).
+		// Cart tax 0.80 - 0.11 + 0.10 = 0.79; total 20 + 10 - 10 + 5 + 0.79.
+		$this->assertSame( 1, $recalc['shipping_taxed'], 'Recalculate taxed the shipping after the fees' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.1142855 ), 0.79, 0.0, 25.79 );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: on Recalculate, a discount fee whose taxes changed after the split is left alone for the rest of the calculation, also once a plugin sets them back to that split before the shipping is taxed.
+	 */
+	public function test_discount_fee_on_recalculate_changed_once_stays_alone_when_set_back_to_the_split() {
+		$discount  = null;
+		$split     = null;
+		$zero      = static function ( $item ) use ( &$discount, &$split ) {
+			if ( $item instanceof WC_Order_Item_Fee && 'Discount' === $item->get_name() ) {
+				$discount = $item;
+				$split    = $item->get_taxes( 'edit' );
+				$item->set_taxes( false );
+			}
+		};
+		$set_back  = static function ( $item ) use ( &$discount, &$split ) {
+			if ( $item instanceof WC_Order_Item_Fee && 'Handling' === $item->get_name() && $discount ) {
+				$discount->set_taxes( $split );
+			}
+		};
+		$recalc    = $this->recalculate_discount_before_handling_fee(
+			array(
+				array( 'woocommerce_order_item_fee_after_calculate_taxes', $zero, 25 ),
+				array( 'woocommerce_order_item_after_calculate_taxes', $set_back, 25 ),
+			)
+		);
+		$set_taxes = $split['total'] ?? array();
+
+		// The split when the discount is taxed: -10 x 0.80 / 35 = -0.228571 at 4%. The plugin
+		// zeroes it, so the handling fee's hook leaves it alone; the plugin then sets the
+		// split back. The shipping's hook leaves it alone too: split again it would also
+		// take -10 x 0.10 / 35 = -0.028571 off at 2% (tax 0.64, $25.64).
+		// Cart tax 0.80 - 0.23 + 0.10 = 0.67; total 20 + 10 - 10 + 5 + 0.67.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.228571 ), array_map( 'floatval', $set_taxes ), 0.000001, 'the split the plugin set back' );
+		$this->assertSame( 1, $recalc['shipping_taxed'], 'Recalculate taxed the shipping after the fees' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.228571 ), 0.67, 0.0, 25.67 );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: on Recalculate, a plugin that sets a discount fee's taxes again as the same amounts in floats does not stop the split: the discount still counts the fee that adds taxed after it.
+	 */
+	public function test_discount_fee_on_recalculate_set_again_as_floats_is_still_split() {
+		$as_floats = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && 'Discount' === $item->get_name() ) {
+				$item->set_taxes( array( 'total' => array_map( 'floatval', $item->get_taxes( 'edit' )['total'] ?? array() ) ) );
+			}
+		};
+		$recalc    = $this->recalculate_discount_before_handling_fee( array( array( 'woocommerce_order_item_fee_after_calculate_taxes', $as_floats, 25 ) ) );
+
+		// Split again once the handling fee is taxed: -10 x 0.80 / 35 = -0.228571 at 4% and
+		// -10 x 0.10 / 35 = -0.028571 at 2%.
+		// Cart tax 0.80 + 0.10 - 0.23 - 0.03 = 0.64; total 20 + 10 - 10 + 5 + 0.64.
+		$this->assert_discount_fee_result(
+			'Recalculate',
+			$recalc,
+			array(
+				$this->rate_id     => -0.228571,
+				$recalc['reduced'] => -0.028571,
+			),
+			0.64,
+			0.0,
+			25.64
+		);
+	}
+
+	/**
 	 * A Standard row for all of Colorado, with Shipping unticked.
 	 *
 	 * @param string $percent  Rate.

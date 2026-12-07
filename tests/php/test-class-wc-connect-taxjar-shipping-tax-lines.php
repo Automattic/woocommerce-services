@@ -2520,6 +2520,52 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox WOOTAX-489: a plugin that halves the first of two discount fees' taxes after the split (priority 25) keeps that half when the second is taxed: -0.04 and -0.133333, tax 0.63, $22.63.
+	 */
+	public function test_cart_discount_fee_keeps_a_later_callbacks_new_taxes_when_another_discount_is_taxed() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees    = static function ( $cart ) {
+			$cart->add_fee( 'First', -3, true );
+			$cart->add_fee( 'Second', -5, true );
+		};
+		$halve_first = static function ( $taxes, $fee ) {
+			if ( 'First' !== ( $fee->object->name ?? '' ) || ! is_array( $taxes ) ) {
+				return $taxes;
+			}
+
+			return array_map(
+				static function ( $tax ) {
+					return $tax / 2;
+				},
+				$taxes
+			);
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $halve_first, 25, 2 );
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $halve_first, 25 );
+		}
+
+		$rate = self::cart_line_rate_id();
+		$fees = self::cart_fee_results();
+		$this->assertSame( array( 'First', 'Second' ), array_keys( $fees ), 'the first discount is taxed first' );
+
+		// First's split when it is taxed: -3 x 0.80 / 30 = -0.08; the plugin halves it to
+		// -0.04, and it keeps that when Second is taxed. Second: -5 x 0.80 / 30 = -0.133333.
+		// Tax 0.80 - 0.04 - 0.13 = 0.63; total 20 + 10 - 3 - 5 + 0.63.
+		$this->assertEqualsWithDelta( array( $rate => -0.04 ), $fees['First'][0], 0.000001, 'the first discount keeps the taxes the plugin gave it' );
+		$this->assertEqualsWithDelta( -0.04, $fees['First'][1], 0.001, 'the first discount fee tax' );
+		$this->assertEqualsWithDelta( array( $rate => -0.133333 ), $fees['Second'][0], 0.000001, 'the second discount fee taxes' );
+		$this->assertEqualsWithDelta( 0.63, (float) WC()->cart->get_total_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 22.63, (float) WC()->cart->get_total( 'edit' ), 0.001, 'cart total' );
+	}
+
+	/**
 	 * @testdox WOOTAX-489: a discount a plugin changed after the split is left alone for the rest of that total, while the split's own discount is still split again for a fee taxed after it; the next total splits both again.
 	 */
 	public function test_cart_discount_fee_changed_by_a_later_callback_is_left_alone_until_the_next_total() {

@@ -166,8 +166,8 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * The taxes split_cart_negative_fee_by_charged_taxes() last gave each discount fee in
-	 * the cart total, in cents, by the key of $cart_fees_taxed. False for a discount a later
-	 * callback changed: it is left alone for the rest of that total.
+	 * the cart total, in cents, by the key of $cart_fees_taxed. False for a discount whose
+	 * taxes changed after a split: it is left alone for the rest of that total.
 	 *
 	 * @var array<int, array|false>
 	 */
@@ -175,9 +175,10 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * The taxes split_negative_fees_by_charged_taxes() last gave each discount fee of an
-	 * order WooCommerce is calculating the taxes of, as the fee's get_taxes() returns them,
-	 * by spl_object_id() of the fee, by order id (as $orders_calculating_taxes). False for a
-	 * discount a later callback changed: it is left alone for the rest of that calculation.
+	 * order WooCommerce is calculating the taxes of, as the fee's get_taxes( 'edit' ) returns
+	 * them, by spl_object_id() of the fee, by order id (as $orders_calculating_taxes). False
+	 * for a discount whose taxes changed after a split: it is left alone for the rest of that
+	 * calculation.
 	 *
 	 * @var array<int, array<int, array|false>>
 	 */
@@ -802,8 +803,8 @@ class WC_Connect_TaxJar_Integration {
 		// A discount fee takes off only the tax the order's items were charged, also when
 		// WooCommerce splits it itself (Recalculate on the order screen).
 		// WooCommerce taxes the lines, then the fees, then the shipping: the discounts are
-		// split again each time a fee or the shipping has its tax, unless a later callback
-		// changed them.
+		// split again each time a fee or the shipping has its tax, unless something changed
+		// them since the last split.
 		add_action( 'woocommerce_order_before_calculate_taxes', array( $this, 'remember_order_calculating_taxes' ), 5, 2 );
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'split_negative_fees_by_charged_taxes' ), 20, 1 );
 		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'split_negative_fees_by_charged_taxes' ), 20, 1 );
@@ -6331,10 +6332,12 @@ class WC_Connect_TaxJar_Integration {
 	 * line: the last split has every item's tax from this calculation.
 	 *
 	 * The fee just taxed is always split. Another discount fee is split again only while
-	 * it still has the taxes this split last gave it in this calculation: a callback after
-	 * this one (priority above 20 on the fee hooks) that changed them keeps its change, for
-	 * the rest of the calculation (see keeps_last_split()). The next calculation splits
-	 * every fee afresh.
+	 * it still has the taxes this split last gave it in this calculation. Any change to
+	 * them after that split stands, and the fee is not split again for the rest of the
+	 * calculation: a callback after this one on the same hook, one before this one on the
+	 * next fee's or the shipping's hook, or any other code (see keeps_last_split()). So
+	 * this plugin's own callbacks must not change a discount fee's taxes between these
+	 * hooks. The next calculation splits every fee afresh.
 	 *
 	 * Not on an order this plugin re-taxes once the totals are calculated (a REST or
 	 * programmatic edit, see preserve_order_taxes_on_recalculation()): that splits the
@@ -6368,13 +6371,19 @@ class WC_Connect_TaxJar_Integration {
 		$split    = $this->split_negative_fees_taxes( $order );
 		foreach ( $fees as $fee ) {
 			$key = spl_object_id( $fee );
-			if ( ! array_key_exists( $key, $split ) || ( $fee !== $item && ! self::keeps_last_split( $written, $key, $fee->get_taxes() ) ) ) {
+			if ( ! array_key_exists( $key, $split ) ) {
+				continue;
+			}
+
+			// Changed since the last split in this calculation: the change stands.
+			if ( $fee !== $item && ! self::keeps_last_split( $written, $key, $fee->get_taxes( 'edit' ) ) ) {
+				$written[ $key ] = false;
 				continue;
 			}
 
 			$taxes = $split[ $key ];
 			$fee->set_taxes( $taxes ? array( 'total' => $taxes ) : false );
-			$written[ $key ] = $fee->get_taxes();
+			$written[ $key ] = $fee->get_taxes( 'edit' );
 		}
 		$this->order_fees_split[ $order_id ] = $written;
 	}
@@ -6383,29 +6392,23 @@ class WC_Connect_TaxJar_Integration {
 	 * Whether a discount fee taxed earlier in this calculation still has the taxes the
 	 * split last gave it, so it can be split again.
 	 *
-	 * A callback after the split (another plugin's, on the same hook) may have changed
-	 * them: then they are its to keep, and the fee is not split again for the rest of the
-	 * calculation, even when they later match again. A fee the split has not given taxes
-	 * yet in this calculation is split.
+	 * Anything may have changed them after the split: then the change stands. A fee left
+	 * alone once (false) stays alone for the rest of the calculation, even when its taxes
+	 * later match again. A fee the split has not given taxes yet in this calculation can
+	 * be split. Only checks: the caller marks a changed fee false.
 	 *
 	 * @param array      $written The taxes the split last gave each fee, false for a fee
-	 *                            left alone, by key. Marks a changed fee false.
+	 *                            left alone, by key.
 	 * @param int|string $key     The fee's key.
 	 * @param mixed      $taxes   The fee's taxes now, in the form they were written.
 	 * @return bool
 	 */
-	private static function keeps_last_split( array &$written, $key, $taxes ) {
+	private static function keeps_last_split( array $written, $key, $taxes ) {
 		if ( ! array_key_exists( $key, $written ) ) {
 			return true;
 		}
 
-		if ( false !== $written[ $key ] && $written[ $key ] === $taxes ) {
-			return true;
-		}
-
-		$written[ $key ] = false;
-
-		return false;
+		return false !== $written[ $key ] && $written[ $key ] === $taxes;
 	}
 
 	/**
@@ -6460,9 +6463,12 @@ class WC_Connect_TaxJar_Integration {
 	 * taxable, and a VAT-exempt customer, keep WooCommerce's result, as on the order.
 	 *
 	 * The fee being taxed is always split. A discount before it is split again only while
-	 * it still has the taxes this split last gave it in this total: a callback after this
-	 * one (priority above 20) that changed them keeps its change, for the rest of the
-	 * total (see keeps_last_split()). The next cart total splits every fee afresh.
+	 * it still has the taxes this split last gave it in this total. Any change to them
+	 * after that split stands, and the discount is not split again for the rest of the
+	 * total: a callback after this one on the same filter, one before this one when the
+	 * next fee is taxed, or any other code (see keeps_last_split()). So this plugin's own
+	 * callbacks must not change a discount fee's taxes between these filters. The next
+	 * cart total splits every fee afresh.
 	 *
 	 * @internal Hooked to woocommerce_cart_totals_get_fees_from_cart_taxes.
 	 *
@@ -6522,8 +6528,9 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
-			// Changed by a callback after this one: the change stands.
+			// Changed since the last split in this total: the change stands.
 			if ( ! self::keeps_last_split( $this->cart_fees_split, $key, $row->taxes ?? null ) ) {
+				$this->cart_fees_split[ $key ] = false;
 				continue;
 			}
 
