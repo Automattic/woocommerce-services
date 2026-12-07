@@ -1,6 +1,6 @@
 === WooCommerce Tax (formerly WooCommerce Shipping & Tax) ===
 Contributors: woocommerce, automattic, woothemes, allendav, kellychoffman, jkudish, jeffstieler, nabsul, robobot3000, danreylop, mikeyarce, shaunkuschel, orangesareorange, pauldechov, dappermountain, radogeorgiev, bor0, royho, cshultz88, bartoszbudzanowski, harriswong, ferdev, superdav42
-Tags: tax, vat, gst, woocommerce, payment
+Tags: tax, sales tax, us sales tax, woocommerce
 Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
@@ -11,7 +11,7 @@ Stable tag: 3.7.7
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
-We’re here to help with tax rates: collect accurate sales tax, automatically.
+Automated sales tax for stores in the United States: collect accurate sales tax at checkout.
 
 == Description ==
 
@@ -21,7 +21,7 @@ Enable automated taxes
 That's it! Once you update your tax settings, your store will collect sales tax at checkout based on the store address in your WooCommerce Settings.
 
 Eliminate the need to even think about sales taxes for your store
-Automatically calculate how much sales tax should be collected for WooCommerce orders — by city, country, or state — at checkout.
+Automatically calculate how much sales tax to collect on WooCommerce orders — by state, county and city — at checkout. WooCommerce Tax is designed for stores based in the United States.
 
 == Installation ==
 
@@ -42,6 +42,10 @@ A WordPress.com connection is required to securely access our tax APIs, and to a
 = This works with WooCommerce, right? =
 
 Yep! We follow the L-2 policy, meaning if the latest version of WooCommerce is 8.7, we support back to WooCommerce version 8.5.
+
+= Does WooCommerce Tax work outside the United States? =
+
+WooCommerce Tax is designed for stores based in the United States. Stores in Canada, Australia, the United Kingdom and the EU can still turn on automated taxes. But the tax service behind it no longer officially supports these countries, so some rates can be wrong and may not be fixed. If your store is outside the US, check your rates, or use a tax solution made for your country.
 
 = Are there Terms of Service? =
 
@@ -93,6 +97,7 @@ This plugin relies on the following external services:
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
 * Tweak - WooCommerce 11.4 Compatibility.
+* Tweak - Say that WooCommerce Tax is designed for stores based in the United States, in the plugin description and the connect banners, and show a note under the Automated taxes setting and on the status page for stores outside the US. Automated taxes keep working in every country where they work today.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.

@@ -523,11 +523,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$supports_payments = $is_ppec_active && ( ! isset( $ppec_settings['enabled'] ) || 'yes' === $ppec_settings['enabled'] );
 
 			if ( $supports_payments && $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
+				$feature_list = __( 'automated sales tax calculation for US stores and smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_payments ) {
 				$feature_list = __( 'smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation', 'woocommerce-services' );
+				$feature_list = __( 'automated sales tax calculation for US stores', 'woocommerce-services' );
 			}
 
 			return $feature_list;

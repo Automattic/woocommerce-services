@@ -636,7 +636,8 @@ class WC_Connect_TaxJar_Integration {
 		$store_settings = $this->get_store_settings();
 		$store_country  = $store_settings['country'];
 
-		// TaxJar supports USA, Canada, Australia, and the European Union
+		// Automated taxes can be turned on in the countries get_supported_countries() lists.
+		// WooCommerce Tax is designed for US stores: stores elsewhere see a note under the setting.
 		if ( ! $this->is_supported_country( $store_country ) ) {
 			return;
 		}
@@ -804,7 +805,11 @@ class WC_Connect_TaxJar_Integration {
 
 		$tax_nexus_notice = '<p>' . $this->get_tax_tooltip() . '</p>';
 
-		$automated_taxes_description = join(
+		$store_settings    = $this->get_store_settings();
+		$outside_us_note   = $this->get_outside_us_note( $store_settings['country'] );
+		$outside_us_notice = '' !== $outside_us_note ? '<p>' . esc_html( $outside_us_note ) . '</p>' : '';
+
+		$automated_taxes_description = $outside_us_notice . join(
 			'',
 			$enabled ? array(
 				$powered_by_wct_notice,
@@ -840,6 +845,25 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $tax_settings;
+	}
+
+	/**
+	 * The note for a store based outside the United States.
+	 *
+	 * WooCommerce Tax is designed for US stores. The tax service still answers for the
+	 * other countries get_supported_countries() lists, but no longer officially supports
+	 * them, so their rates can be wrong. Automated taxes keep working there.
+	 *
+	 * @param string $country Two character country code of the store.
+	 *
+	 * @return string The note, or an empty string for a US store.
+	 */
+	public function get_outside_us_note( $country ) {
+		if ( 'US' === $country ) {
+			return '';
+		}
+
+		return __( 'WooCommerce Tax is designed for stores based in the United States. Outside the US, some tax rates can be wrong, and the tax service may not fix them. Check your rates at checkout.', 'woocommerce-services' );
 	}
 
 	/**
@@ -943,10 +967,14 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * TaxJar supports USA, Canada, Australia, and the European Union + Great Britain
-	 * See: https://developers.taxjar.com/api/reference/#countries
+	 * Countries where a store can turn on automated taxes: the USA, Canada, Australia,
+	 * the European Union and Great Britain. See: https://developers.taxjar.com/api/reference/#countries
 	 *
-	 * @return array Countries supported by TaxJar.
+	 * WooCommerce Tax is designed for US stores. TaxJar no longer officially supports the
+	 * other countries, so get_outside_us_note() warns those stores. The list stays, so
+	 * stores that use automated taxes today keep them.
+	 *
+	 * @return array Countries where automated taxes can be turned on.
 	 */
 	public function get_supported_countries() {
 		// Hard code list instead of using `WC()->countries->get_european_union_countries()` just in case anyone else decides to leave the EU.
