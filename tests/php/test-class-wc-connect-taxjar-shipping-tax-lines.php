@@ -2470,6 +2470,241 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The cart's fees by name: their taxes by rate id and their tax.
+	 *
+	 * @return array[] [ taxes by rate id, tax ] by fee name, in the order WooCommerce taxed them.
+	 */
+	private static function cart_fee_results() {
+		$out = array();
+		foreach ( WC()->cart->get_fees() as $fee ) {
+			$out[ $fee->name ] = array( self::rounded_taxes( $fee->tax_data ), round( (float) $fee->tax, 2 ) );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * @testdox WOOTAX-489: a plugin that zeroes the first of two discount fees after the split (priority 25) keeps it when the second is taxed: $20 at 4%, $10 untaxed shipping, -$3 and -$5: tax 0.67, $22.67.
+	 */
+	public function test_cart_discount_fee_keeps_a_later_callbacks_change_when_another_discount_is_taxed() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees   = static function ( $cart ) {
+			$cart->add_fee( 'First', -3, true );
+			$cart->add_fee( 'Second', -5, true );
+		};
+		$zero_first = static function ( $taxes, $fee ) {
+			return 'First' === ( $fee->object->name ?? '' ) ? array() : $taxes;
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $zero_first, 25, 2 );
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $zero_first, 25 );
+		}
+
+		$rate = self::cart_line_rate_id();
+		$fees = self::cart_fee_results();
+		$this->assertSame( array( 'First', 'Second' ), array_keys( $fees ), 'the first discount is taxed first' );
+
+		// First keeps the plugin's 0. Second: -5 x 0.80 / 30 = -0.133333.
+		// Tax 0.80 - 0.13 = 0.67; total 20 + 10 - 3 - 5 + 0.67.
+		$this->assertSame( array(), $fees['First'][0], 'the first discount keeps the taxes the plugin gave it' );
+		$this->assertEqualsWithDelta( 0.0, $fees['First'][1], 0.001, 'the first discount fee tax' );
+		$this->assertEqualsWithDelta( array( $rate => -0.133333 ), $fees['Second'][0], 0.000001, 'the second discount fee taxes' );
+		$this->assertEqualsWithDelta( 0.67, (float) WC()->cart->get_total_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 22.67, (float) WC()->cart->get_total( 'edit' ), 0.001, 'cart total' );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: a discount a plugin changed after the split is left alone for the rest of that total, while the split's own discount is still split again for a fee taxed after it; the next total splits both again.
+	 */
+	public function test_cart_discount_fee_changed_by_a_later_callback_is_left_alone_until_the_next_total() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees = static function ( $cart ) {
+			$cart->add_fee( 'First', -3, true );
+			$cart->add_fee( 'Second', -5, true );
+			$cart->add_fee( 'Handling', 5, true );
+		};
+		// WooCommerce sorts the fees that add first; here a plugin keeps the order they came in.
+		$as_added   = static function ( $order, $a, $b ) {
+			$rank = array(
+				'First'    => 0,
+				'Second'   => 1,
+				'Handling' => 2,
+			);
+
+			return $rank[ $a->name ] <=> $rank[ $b->name ];
+		};
+		$zero_first = static function ( $taxes, $fee ) {
+			return 'First' === ( $fee->object->name ?? '' ) ? array() : $taxes;
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		add_filter( 'woocommerce_sort_fees_callback', $as_added, 10, 3 );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $zero_first, 25, 2 );
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+			$with_plugin = self::cart_fee_results();
+			$tax         = (float) WC()->cart->get_total_tax();
+			$total       = (float) WC()->cart->get_total( 'edit' );
+
+			// The next total, without the plugin.
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $zero_first, 25 );
+			WC()->cart->calculate_totals();
+			$next       = self::cart_fee_results();
+			$next_tax   = (float) WC()->cart->get_total_tax();
+			$next_total = (float) WC()->cart->get_total( 'edit' );
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+			remove_filter( 'woocommerce_sort_fees_callback', $as_added, 10 );
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $zero_first, 25 );
+		}
+
+		$rate = self::cart_line_rate_id();
+		$this->assertSame( array( 'First', 'Second', 'Handling' ), array_keys( $with_plugin ), 'the discounts are taxed before the handling fee' );
+
+		// Charged: 0.80 on the $20 line, 0.20 on the $5 handling fee, nothing on the $10
+		// shipping. First keeps the plugin's 0 when Second and when Handling are taxed.
+		// Second is split again once Handling is taxed: -5 x 1.00 / 35 = -0.142857.
+		// Tax 0.80 + 0.20 - 0.14 = 0.86; total 20 + 10 - 3 - 5 + 5 + 0.86.
+		$this->assertSame( array(), $with_plugin['First'][0], 'the first discount keeps the taxes the plugin gave it' );
+		$this->assertEqualsWithDelta( array( $rate => -0.142857 ), $with_plugin['Second'][0], 0.000001, 'the second discount counts the handling fee' );
+		$this->assertEqualsWithDelta( array( $rate => 0.2 ), $with_plugin['Handling'][0], 0.000001, 'the handling fee taxes' );
+		$this->assertEqualsWithDelta( 0.86, $tax, 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 27.86, $total, 0.001, 'cart total' );
+
+		// The next total starts afresh: First -3 x 1.00 / 35 = -0.085714, Second -0.142857.
+		// Tax 0.80 + 0.20 - 0.09 - 0.14 = 0.77; total 27 + 0.77.
+		$this->assertEqualsWithDelta( array( $rate => -0.085714 ), $next['First'][0], 0.000001, 'next total: the first discount is split again' );
+		$this->assertEqualsWithDelta( array( $rate => -0.142857 ), $next['Second'][0], 0.000001, 'next total: the second discount' );
+		$this->assertEqualsWithDelta( 0.77, $next_tax, 0.001, 'next total: cart tax' );
+		$this->assertEqualsWithDelta( 27.77, $next_total, 0.001, 'next total: cart total' );
+	}
+
+	/**
+	 * A classic checkout order from a $20 line at 4%, $10 untaxed shipping and taxable fees.
+	 *
+	 * @param array $fees Fee amounts by name, in the order they are added.
+	 * @return WC_Order
+	 */
+	private function checkout_order_with_fees( array $fees ) {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees = static function ( $cart ) use ( $fees ) {
+			foreach ( $fees as $name => $amount ) {
+				$cart->add_fee( $name, $amount, true );
+			}
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+			$order = $this->classic_checkout_order();
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		}
+		$this->assertFalse( $order->is_paid(), 'The checkout order is unpaid' );
+		$this->assertCount( 1, $order->get_shipping_methods(), 'the order has its shipping line' );
+
+		return $order;
+	}
+
+	/**
+	 * An order's fees' taxes by rate id, by fee name.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array
+	 */
+	private static function order_fee_taxes( $order ) {
+		$out = array();
+		foreach ( $order->get_fees() as $fee ) {
+			$out[ $fee->get_name() ] = self::rounded_taxes( $fee->get_taxes()['total'] ?? array() );
+		}
+
+		return $out;
+	}
+
+	/**
+	 * @testdox WOOTAX-489: on Recalculate, a plugin that zeroes a -$10 discount fee's taxes after the split (priority 25 on the fee hook) keeps it when the shipping is taxed: $20.80; the next Recalculate without it splits the fee again: $20.53.
+	 */
+	public function test_recalculate_keeps_a_later_callbacks_change_to_a_discount_fee_when_the_shipping_is_taxed() {
+		$order       = $this->checkout_order_with_fees( array( 'Discount' => -10 ) );
+		$integration = $this->hooked[0];
+		$same        = static function () use ( $integration ) {
+			return $integration;
+		};
+		$this->assertEquals( array( -0.266667 ), array_values( self::order_discount_result( $order )['fee'] ), 'checkout: -10 x 0.80 / 30' );
+
+		$shipping_taxed = 0;
+		$count_shipping = static function () use ( &$shipping_taxed ) {
+			++$shipping_taxed;
+		};
+		$zero_discount  = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && (float) $item->get_total() < 0 ) {
+				$item->set_taxes( false );
+			}
+		};
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', $zero_discount, 25, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $count_shipping, 99 );
+		try {
+			$with_plugin = self::order_discount_result( $this->admin_recalculate( $order, 'C4', true, $same ) );
+		} finally {
+			remove_action( 'woocommerce_order_item_fee_after_calculate_taxes', $zero_discount, 25 );
+			remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $count_shipping, 99 );
+		}
+		$this->assertSame( 1, $shipping_taxed, 'Recalculate taxed the shipping after the fee' );
+
+		// The fee keeps the plugin's no tax: tax 0.80; total 20 + 10 - 10 + 0.80.
+		$this->assertSame( array(), $with_plugin['fee'], 'the discount fee keeps the taxes the plugin gave it' );
+		$this->assertEqualsWithDelta( 0.80, $with_plugin['tax'], 0.001, 'order tax' );
+		$this->assertEqualsWithDelta( 20.80, $with_plugin['total'], 0.001, 'order total' );
+
+		// The next Recalculate, by the same integration, without the plugin: split again.
+		$next = self::order_discount_result( $this->admin_recalculate( wc_get_order( $order->get_id() ), 'C4', true, $same ) );
+		$this->assertEqualsWithDelta( array( -0.266667 ), array_values( $next['fee'] ), 0.000001, 'next Recalculate: the discount fee is split again' );
+		$this->assertEqualsWithDelta( 0.53, $next['tax'], 0.001, 'next Recalculate: order tax' );
+		$this->assertEqualsWithDelta( 20.53, $next['total'], 0.001, 'next Recalculate: order total' );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: on Recalculate, a plugin that zeroes the first of two discount fees after the split keeps it when the second fee and the shipping are taxed; the second is still split: -5 x 0.80 / 30, $22.67.
+	 */
+	public function test_recalculate_leaves_a_discount_fee_a_later_callback_changed_for_the_rest_of_the_calculation() {
+		$order = $this->checkout_order_with_fees(
+			array(
+				'First'  => -3,
+				'Second' => -5,
+			)
+		);
+		$this->assertSame( array( 'First', 'Second' ), array_keys( self::order_fee_taxes( $order ) ), 'the order taxes the first discount first' );
+
+		$zero_first = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && 'First' === $item->get_name() ) {
+				$item->set_taxes( false );
+			}
+		};
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', $zero_first, 25, 1 );
+		try {
+			$order = $this->admin_recalculate( $order, 'C4' );
+		} finally {
+			remove_action( 'woocommerce_order_item_fee_after_calculate_taxes', $zero_first, 25 );
+		}
+
+		// First keeps the plugin's no tax. Second: -5 x 0.80 / 30 = -0.133333.
+		// Tax 0.80 - 0.13 = 0.67; total 20 + 10 - 3 - 5 + 0.67.
+		$fees = self::order_fee_taxes( $order );
+		$this->assertSame( array(), $fees['First'], 'the first discount keeps the taxes the plugin gave it' );
+		$this->assertEqualsWithDelta( array( -0.133333 ), array_values( $fees['Second'] ), 0.000001, 'the second discount fee taxes' );
+		$this->assertEqualsWithDelta( 0.67, round( (float) $order->get_total_tax(), 2 ), 0.001, 'order tax' );
+		$this->assertEqualsWithDelta( 22.67, round( (float) $order->get_total(), 2 ), 0.001, 'order total' );
+	}
+
+	/**
 	 * Run a cart with a fixed cart coupon through the cart, classic checkout and
 	 * Recalculate, and give each one's tax and total.
 	 *
