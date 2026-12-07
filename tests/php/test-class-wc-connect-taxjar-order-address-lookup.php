@@ -853,7 +853,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A REST edit that adds a product and leaves the discount fee as it was splits the fee again, as Recalculate does, and asks TaxJar nothing.
+	 * @testdox A REST edit that adds a product and leaves the discount fee as it was splits the fee again, as Recalculate does. The edit changes what the tax is based on, so it asks TaxJar (D-3 on WOOTAX-470).
 	 */
 	public function test_rest_edit_beside_unchanged_discount_fee_splits_it_again() {
 		$created = $this->rest_create_with_discount_fee();
@@ -883,7 +883,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		);
 		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
 		$this->assert_order_tax( $order, 6.64, 0.0, 126.64 );
-		$this->assertCount( 1, $this->requests, 'only the order\'s creation asked TaxJar' );
+		$this->assertCount( 2, $this->requests, 'the creation and the edit, which adds a product, asked TaxJar' );
 
 		// A later Recalculate keeps that total.
 		$this->forget_created_in_request();
@@ -966,7 +966,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		// Kept as it was, it would take off -0.40, for tax of -0.40.
 		$this->assertSame( array(), array_filter( $this->taxes_by_rate( $order, $created['fee'] ) ), 'the fee takes no tax off' );
 		$this->assert_order_tax( $order, 0.0, 0.0, 0.0 );
-		$this->assertCount( 1, $this->requests, 'only the order\'s creation asked TaxJar' );
+		$this->assertCount( 2, $this->requests, 'the creation and the edit, which removes the taxed line, asked TaxJar' );
 	}
 
 	/**
