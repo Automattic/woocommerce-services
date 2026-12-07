@@ -37,6 +37,12 @@
 class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 	/**
+	 * The label of the Dolores set saved second, outside town: the taxes it was saved with,
+	 * by the names of its rows.
+	 */
+	const OUTSIDE_TOWN_SET = 'MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)';
+
+	/**
 	 * The product in every lookup.
 	 *
 	 * @var WC_Product
@@ -260,13 +266,14 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * @param string $zip    Postcode as typed.
 	 * @param string $city   City as typed.
 	 * @param string $state  State.
-	 * @param array  $store  Store address.
+	 * @param array  $store   Store address.
+	 * @param string $country Country.
 	 * @return array calculate_tax() result.
 	 */
-	private function look_up( array $answer, $zip, $city, $state = 'CO', array $store = array() ) {
+	private function look_up( array $answer, $zip, $city, $state = 'CO', array $store = array(), $country = 'US' ) {
 		$taxes = $this->integration( $answer, $store )->calculate_tax(
 			array(
-				'to_country'      => 'US',
+				'to_country'      => $country,
 				'to_state'        => $state,
 				'to_zip'          => $zip,
 				'to_city'         => $city,
@@ -877,11 +884,24 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * @return array|null
 	 */
 	private function tax_area_of( $postcode, $city ) {
+		return $this->tax_area_of_address( 'US', 'CO', $postcode, $city );
+	}
+
+	/**
+	 * The tax area set a typed address in any country is matched to.
+	 *
+	 * @param string $country  Country.
+	 * @param string $state    State.
+	 * @param string $postcode Postcode as typed.
+	 * @param string $city     City as typed.
+	 * @return array|null
+	 */
+	private function tax_area_of_address( $country, $state, $postcode, $city ) {
 		return ( new \Automattic\WCServices\Tax\TaxAreaLookup() )->get(
 			\Automattic\WCServices\Tax\Address::from_options(
 				array(
-					'to_country' => 'US',
-					'to_state'   => 'CO',
+					'to_country' => $country,
+					'to_state'   => $state,
 					'to_zip'     => $postcode,
 					'to_city'    => $city,
 				)
@@ -979,7 +999,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 	/**
 	 * By tax area, an address where TaxJar answers another set of taxes than the area's
-	 * first set gets a second set, labelled "MONTEZUMA DOLORES 2" in its City location. In
+	 * first set gets a second set, labelled in its City location as an alternate with the
+	 * taxes it has (George, WOOTAX-314): "MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX +
+	 * SPECIAL TAX)". In
 	 * Dolores the 4 points between 7.3% in town and 3.3% outside town are the town's own
 	 * City tax (the August probes: City 4% in town, 0% outside, Special 0.4% and State
 	 * 2.9% in both), so the second set has no City row. Each set keeps its own rates.
@@ -1006,7 +1028,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
 				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
 			),
-			$this->rates_at_area( 'MONTEZUMA DOLORES 2' )
+			$this->rates_at_area( self::OUTSIDE_TOWN_SET )
 		);
 
 		$line = $this->line_id();
@@ -1028,6 +1050,192 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 		$this->assertSame( $ids, wp_list_pluck( $this->rows(), 'id' ) );
 		$this->assertSame( 3.0, $this->rates_at_area( 'MONTEZUMA DOLORES' )['4 MONTEZUMA DOLORES : State Sales Tax'] );
+	}
+
+	/**
+	 * Dolores with a county sales tax that has started: the fixture with a County rate.
+	 *
+	 * @param array $answer Dolores in town or outside town.
+	 * @return array
+	 */
+	private static function with_county_tax( array $answer ) {
+		$answer['rates']['county_tax_rate']    = 0.01;
+		$answer['rates']['combined_tax_rate'] += 0.01;
+
+		return $answer;
+	}
+
+	/**
+	 * The City location of each set saved for a tax area, in the order the sets were saved.
+	 *
+	 * @return string[]
+	 */
+	private function area_labels() {
+		$labels = array();
+		foreach ( $this->rows() as $row ) {
+			if ( array() === $row['postcodes'] && 1 === count( $row['cities'] ) ) {
+				$labels[ $row['cities'][0] ] = true;
+			}
+		}
+
+		return array_keys( $labels );
+	}
+
+	/**
+	 * By tax area, an alternate set lists its taxes by the names of their rows, always in
+	 * the same order (State, County, City, Special), whatever order TaxJar answers them in
+	 * (George, WOOTAX-314). Here outside town is looked up first, so the in-town set is the
+	 * alternate one.
+	 */
+	public function test_by_tax_area_an_alternate_set_lists_its_taxes_in_a_fixed_order() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$in_town          = self::dolores_in_town();
+		$in_town['rates'] = array_reverse( $in_town['rates'], true );
+		$this->look_up( $in_town, '81323-9733', 'Dolores' );
+
+		$this->assertSame(
+			array( 'MONTEZUMA DOLORES', 'MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + CITY TAX + SPECIAL TAX)' ),
+			$this->area_labels()
+		);
+		$this->assertSame(
+			array(
+				'area'  => 'MONTEZUMA DOLORES',
+				'label' => 'MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + CITY TAX + SPECIAL TAX)',
+			),
+			$this->tax_area_of( '81323-9733', 'Dolores' )
+		);
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ) );
+		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ) );
+	}
+
+	/**
+	 * By tax area, a set keeps its name after it is saved (George, WOOTAX-314): a new rate,
+	 * a new County tax in the set and a run of the merge tool leave both labels as they
+	 * were, and each address stays matched to its set.
+	 */
+	public function test_by_tax_area_a_set_keeps_its_name_after_it_is_saved() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+		$labels = array( 'MONTEZUMA DOLORES', self::OUTSIDE_TOWN_SET );
+		$this->assertSame( $labels, $this->area_labels() );
+
+		$outside                                  = self::dolores_outside_town();
+		$outside['rates']['state_sales_tax_rate'] = 0.03;
+		$outside['rates']['combined_tax_rate']    = 0.034;
+		$this->look_up( $outside, '81323-9704', 'Dolores' );
+		$this->assertSame( $labels, $this->area_labels(), 'A new rate renamed a set.' );
+
+		$this->look_up( self::with_county_tax( self::dolores_outside_town() ), '81323-9704', 'Dolores' );
+		$this->assertSame( $labels, $this->area_labels(), 'A new tax renamed a set.' );
+
+		$this->merge( false );
+		$this->assertSame( $labels, $this->area_labels(), 'The merge renamed a set.' );
+
+		$this->assertSame( 'MONTEZUMA DOLORES', $this->tax_area_of( '81323-9733', 'Dolores' )['label'] );
+		$this->assertSame( self::OUTSIDE_TOWN_SET, $this->tax_area_of( '81323-9704', 'Dolores' )['label'] );
+	}
+
+	/**
+	 * By tax area, a county that starts a sales tax updates the sets of its tax areas and
+	 * adds none (George's scenario, WOOTAX-314): each address then gets an answer with one
+	 * more tax, and each set gets a County row. An address never looked up before goes to
+	 * the set with its City and Special taxes. The table taxes each address with the new
+	 * tax.
+	 */
+	public function test_by_tax_area_a_new_county_tax_updates_the_sets_and_adds_none() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+		$labels = $this->area_labels();
+		$this->assertSame( array( 'MONTEZUMA DOLORES', self::OUTSIDE_TOWN_SET ), $labels );
+
+		$this->look_up( self::with_county_tax( self::dolores_in_town() ), '81323-9733', 'Dolores' );
+		$this->look_up( self::with_county_tax( self::dolores_outside_town() ), '81323-9704', 'Dolores' );
+		$this->look_up( self::with_county_tax( self::dolores_in_town() ), '81323-9600', 'Dolores' );
+		$this->look_up( self::with_county_tax( self::dolores_outside_town() ), '81323-9701', 'Dolores' );
+
+		$this->assertSame( $labels, $this->area_labels(), 'The number of sets grew.' );
+		$this->assertCount( 7, $this->rows() );
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'        => 4.0,
+				'2 MONTEZUMA DOLORES : County Tax'      => 1.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( 'MONTEZUMA DOLORES' )
+		);
+		$this->assertSame(
+			array(
+				'2 MONTEZUMA DOLORES : County Tax'      => 1.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( self::OUTSIDE_TOWN_SET )
+		);
+
+		$this->assertSame( 8.3, $this->table_rate( '81323-9733', 'Dolores' ), 'In town' );
+		$this->assertSame( 8.3, $this->table_rate( '81323-9600', 'Dolores' ), 'In town, first looked up after the new tax' );
+		$this->assertSame( 4.3, $this->table_rate( '81323-9704', 'Dolores' ), 'Outside town' );
+		$this->assertSame( 4.3, $this->table_rate( '81323-9701', 'Dolores' ), 'Outside town, first looked up after the new tax' );
+	}
+
+	/**
+	 * Saving by tax area applies only to US addresses (George, WOOTAX-314 point 8). A
+	 * lookup in Canada, even with an answer that names a county and city, and a VAT lookup
+	 * in Germany save the same rows with the filter on as with it off, and match no address
+	 * to a tax area.
+	 */
+	public function test_by_tax_area_addresses_outside_the_us_are_saved_as_before() {
+		$canada  = array(
+			'jurisdictions' => array(
+				'country' => 'CA',
+				'state'   => 'BC',
+				'county'  => 'GREATER VANCOUVER',
+				'city'    => 'VANCOUVER',
+			),
+			'rates'         => array(
+				'combined_tax_rate' => 0.12,
+				'gst_tax_rate'      => 0.05,
+				'pst_tax_rate'      => 0.07,
+			),
+		);
+		$germany = array(
+			'jurisdictions' => array( 'country' => 'DE' ),
+			'rates'         => array(
+				'combined_tax_rate' => 0.19,
+				'country_tax_rate'  => 0.19,
+			),
+		);
+
+		$saved = function () use ( $canada, $germany ) {
+			$this->reset_rate_table();
+			$this->look_up( $canada, 'V6B 1A1', 'Vancouver', 'BC', array(), 'CA' );
+			$this->look_up( $germany, '10115', 'Berlin', '', array(), 'DE' );
+
+			return array_map(
+				static function ( $row ) {
+					return array( $row['name'], $row['state'], $row['priority'], $row['rate'], $row['postcodes'], $row['cities'] );
+				},
+				$this->rows()
+			);
+		};
+
+		$before = $saved();
+		$this->assertContains( 'GST TAX', array_column( $before, 0 ), 'Expected the Canadian rows.' );
+		$this->assertContains( 'VAT', array_column( $before, 0 ), 'Expected the VAT row.' );
+
+		$this->save_rates_by_tax_area();
+
+		$this->assertSame( $before, $saved() );
+		$this->assertSame( array(), $this->area_labels() );
+		$this->assertNull( $this->tax_area_of_address( 'CA', 'BC', 'V6B 1A1', 'Vancouver' ) );
 	}
 
 	/**
@@ -1119,7 +1327,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 			),
 			$this->rates_at_area( 'MONTEZUMA DOLORES' )
 		);
-		$this->assertArrayHasKey( '4 MONTEZUMA DOLORES : State Sales Tax', $this->rates_at_area( 'MONTEZUMA DOLORES 2' ), 'The other set lost its State row.' );
+		$this->assertArrayHasKey( '4 MONTEZUMA DOLORES : State Sales Tax', $this->rates_at_area( self::OUTSIDE_TOWN_SET ), 'The other set lost its State row.' );
 	}
 
 	/**
@@ -1319,7 +1527,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
 				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
 			),
-			$this->rates_at_area( 'MONTEZUMA DOLORES 2' )
+			$this->rates_at_area( self::OUTSIDE_TOWN_SET )
 		);
 		$this->assertCount( 3, $this->rates_at_area( 'DOLORES RICO' ) );
 
@@ -1340,7 +1548,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->assertSame(
 			array(
 				'area'  => 'MONTEZUMA DOLORES',
-				'label' => 'MONTEZUMA DOLORES 2',
+				'label' => self::OUTSIDE_TOWN_SET,
 			),
 			$this->tax_area_of( '81323-9704', 'Dolores' )
 		);
@@ -1350,6 +1558,108 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
 		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
 		$this->assertSame( $ids, wp_list_pluck( $this->rows(), 'id' ) );
+	}
+
+	/**
+	 * Every rate row as WooCommerce's Import CSV restores it: all but its id and order, and
+	 * the order of its postcodes and cities, which the backup sorts.
+	 *
+	 * @return array[]
+	 */
+	private function restorable_rows() {
+		global $wpdb;
+
+		$rates = $wpdb->get_results( "SELECT tax_rate_id, tax_rate_country, tax_rate_state, tax_rate, tax_rate_name, tax_rate_priority, tax_rate_compound, tax_rate_shipping, tax_rate_class FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_id", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		$rows = array();
+		foreach ( $this->rows() as $index => $row ) {
+			$rate = $rates[ $index ];
+			sort( $row['postcodes'] );
+			sort( $row['cities'] );
+			$rows[] = array(
+				$rate['tax_rate_country'],
+				$rate['tax_rate_state'],
+				(float) $rate['tax_rate'],
+				$rate['tax_rate_name'],
+				(int) $rate['tax_rate_priority'],
+				(int) $rate['tax_rate_compound'],
+				(int) $rate['tax_rate_shipping'],
+				$rate['tax_rate_class'],
+				$row['postcodes'],
+				$row['cities'],
+			);
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * The merge tool's tax rate backups.
+	 *
+	 * @return string[] Paths.
+	 */
+	private static function tax_rate_backups() {
+		$files = glob( wp_upload_dir()['basedir'] . '/woocommerce_uploads/taxes/taxjar-wc_tax_rates-*.csv' );
+
+		return is_array( $files ) ? $files : array();
+	}
+
+	/**
+	 * The merge is undone with WooCommerce's own Import CSV (WooCommerce > Settings > Tax),
+	 * George's question on WOOTAX-314: after the merge, deleting all rates and importing the
+	 * CSV backup the tool saved brings back every row as it was, with its tax class,
+	 * locations, priority, compound and shipping settings. A merchant's rows in another tax
+	 * class come back in that class. The table then taxes each address as before the merge,
+	 * also with the filter still on (on WooCommerce 11.3.1 and later 81323-9704 also matches
+	 * the plain ZIP's in-town City row, before the merge and after the restore, see #3107).
+	 */
+	public function test_merge_tool_backup_restores_the_rows_with_woocommerce_import_csv() {
+		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$merchant = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate_name'     => 'Reduced, two towns',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 1,
+				'tax_rate_shipping' => 0,
+				'tax_rate'          => '1.5000',
+				'tax_rate_class'    => 'reduced-rate',
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $merchant, '81323;81324' );
+		WC_Tax::_update_tax_rate_cities( $merchant, 'DOLORES;CORTEZ' );
+
+		$before = $this->restorable_rows();
+		$this->assertContains( 'reduced-rate', array_column( $before, 7 ), 'Expected a row in another tax class.' );
+		$charged = array( $this->table_rate( '81323-9733', 'Dolores' ), $this->table_rate( '81323-9704', 'Dolores' ) );
+
+		// A backup's name has the second it was written, so one written by an earlier test in
+		// the same second would be overwritten rather than added.
+		foreach ( self::tax_rate_backups() as $old_backup ) {
+			wp_delete_file( $old_backup );
+		}
+
+		$this->save_rates_by_tax_area();
+		$report = $this->merge( false );
+		$this->assertTrue( $report['backed_up'] );
+		$this->assertNotSame( $before, $this->restorable_rows(), 'The merge changed nothing.' );
+
+		$backup = self::tax_rate_backups();
+		$this->assertCount( 1, $backup, 'Expected the merge\'s backup.' );
+
+		// What the merchant does: delete the rates, then Import CSV with the backup.
+		$this->reset_rate_table();
+		require_once ABSPATH . 'wp-admin/includes/class-wp-importer.php';
+		require_once WC()->plugin_path() . '/includes/admin/importers/class-wc-tax-rate-importer.php';
+		$this->expectOutputRegex( '/imported <strong>' . count( $before ) . '<\/strong> tax rates/' );
+		( new WC_Tax_Rate_Importer() )->import( $backup[0] );
+
+		$this->assertSame( $before, $this->restorable_rows() );
+		$this->assertSame( $charged, array( $this->table_rate( '81323-9733', 'Dolores' ), $this->table_rate( '81323-9704', 'Dolores' ) ) );
 	}
 
 	/**

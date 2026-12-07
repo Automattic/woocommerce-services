@@ -660,7 +660,7 @@ class WC_Connect_TaxJar_Integration {
 	 * Switching the locale reloads every loaded text domain, so it happens only when the
 	 * request is not in the site's language, and once per request.
 	 *
-	 * @return array{tax: string, nullified: string}
+	 * @return array{tax: string, nullified: string, alternate: string}
 	 */
 	private static function get_rate_name_words() {
 		$site_locale = get_locale();
@@ -676,6 +676,8 @@ class WC_Connect_TaxJar_Integration {
 			'tax'       => __( 'Tax', 'woocommerce-services' ),
 			/* translators: Name of a 0% tax rate added when automated taxes replace a store's manual rate for one town. */
 			'nullified' => __( 'Manual Rate Nullified (Automated Taxes)', 'woocommerce-services' ),
+			/* translators: Marks a second set of automated tax rates for one tax area, in the City column, as in "MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)". */
+			'alternate' => __( 'Alternate', 'woocommerce-services' ),
 		);
 
 		if ( $switched ) {
@@ -4656,13 +4658,17 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * On: a lookup in the US saves its rates in one set of rows per tax area TaxJar
 		 * answers with (county and city, such as "MONTEZUMA DOLORES" in the rows' City
-		 * column, no postcode), and a second set for the area ("MONTEZUMA DOLORES 2") only
-		 * where TaxJar answers a different set of taxes for some of its addresses. Each
+		 * column, no postcode), and a second set for the area ("MONTEZUMA DOLORES
+		 * (ALTERNATE: STATE SALES TAX + SPECIAL TAX)", named after the taxes it was saved
+		 * with) only where TaxJar answers different City or Special taxes for some of its
+		 * addresses. Each
 		 * address a lookup answered is matched to its set, and the rate table taxes it
 		 * from that set when TaxJar does not answer. An address never looked up gets no
 		 * saved rate, as before. Rows saved before stay until they are merged with the
 		 * "Merge automated tax rates by tax area" tool in WooCommerce > Status > Tools or
-		 * `wp wc-services merge-tax-area-rates`.
+		 * `wp wc-services merge-tax-area-rates`. Run it at the start of a filing period, so
+		 * no report for the period shows a place on two lines. Its CSV backup restores the
+		 * rates with WooCommerce > Settings > Tax > Import CSV.
 		 *
 		 * What a successful lookup charges does not change.
 		 *
@@ -4721,8 +4727,9 @@ class WC_Connect_TaxJar_Integration {
 
 		$current = $lookup->get( $typed );
 		$taxes   = $this->get_answered_taxes( $taxes, $taxjar_taxes );
-		$label   = TaxAreaRates::choose(
-			$this->get_tax_area_rates()->variants( $typed->country(), $typed->state_compact(), $area ),
+		$rates   = $this->get_tax_area_rates();
+		$label   = $rates->choose(
+			$rates->variants( $typed->country(), $typed->state_compact(), $area ),
 			$area,
 			$taxes,
 			null !== $current && $current['area'] === $area ? $current['label'] : null
@@ -4814,6 +4821,9 @@ class WC_Connect_TaxJar_Integration {
 					array( 'county' => (string) $area ),
 					(bool) $dry_run
 				);
+			},
+			static function () {
+				return self::get_rate_name_words()['alternate'];
 			}
 		);
 	}
@@ -5004,7 +5014,7 @@ class WC_Connect_TaxJar_Integration {
 			'desc'     => sprintf(
 				'<strong class="red">%1$s</strong> %2$s',
 				__( 'Note:', 'woocommerce-services' ),
-				__( 'Merges the automated tax rates saved for each postcode and city into one set per tax area, and deletes the rest. A CSV backup of all tax rates is saved first. Rates you renamed or limited to other places are left as they are. Orders keep the taxes they were charged. Run the preview first.', 'woocommerce-services' )
+				__( 'Merges the automated tax rates saved for each postcode and city into one set per tax area, and deletes the rest. Run it at the start of a filing period, so that no tax report for the period lists a place on two lines. A CSV backup of all tax rates is saved first. To undo the merge, delete all tax rates and import the backup with Import CSV in WooCommerce > Settings > Tax. Rates you renamed or limited to other places are left as they are. Orders keep the taxes they were charged. Run the preview first.', 'woocommerce-services' )
 			),
 			'callback' => array( $this, 'merge_tax_area_rates' ),
 		);
@@ -5041,9 +5051,12 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Merge the automated tax rates saved for each postcode and city into one set per tax area.
 	 *
-	 * Writes a CSV backup of all tax rates first, and changes nothing if that fails. Rates
-	 * renamed or limited to other places are left as they are. Orders keep the taxes they
-	 * were charged. Works only while the wc_services_save_tax_rates_by_tax_area filter is on.
+	 * Run it at the start of a filing period, so that no tax report for the period lists a
+	 * place on two lines. Writes a CSV backup of all tax rates first, and changes nothing if
+	 * that fails. To undo the merge, delete all tax rates and import the backup with Import
+	 * CSV in WooCommerce > Settings > Tax. Rates renamed or limited to other places are left
+	 * as they are. Orders keep the taxes they were charged. Works only while the
+	 * wc_services_save_tax_rates_by_tax_area filter is on.
 	 *
 	 * ## OPTIONS
 	 *

@@ -80,7 +80,7 @@ class TaxAreaLookup {
 	 *
 	 * @param Address $address The address as typed.
 	 * @param string  $area    The tax area, as in the rows' names (`MONTEZUMA DOLORES`).
-	 * @param string  $label   The variant's label in the rows' City location (`MONTEZUMA DOLORES 2`).
+	 * @param string  $label   The variant's label in the rows' City location (`MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)`).
 	 */
 	public function set( Address $address, string $area, string $label ): void {
 		$key = $this->transient_name( $address );

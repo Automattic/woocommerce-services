@@ -23,11 +23,16 @@ defined( 'ABSPATH' ) || exit;
  * in town pays the town's tax (7.3% in all) and one outside town does not (3.3%), both in
  * ZIP 81323 and both answered as MONTEZUMA / DOLORES. Each set of taxes gets its own set
  * of rows, a variant, labelled in the City location: "MONTEZUMA DOLORES" for the first,
- * "MONTEZUMA DOLORES 2" for the second, and so on.
+ * and for each other one an alternate label that lists the taxes it was saved with, by
+ * the names of its rows, always in the same order: "MONTEZUMA DOLORES (ALTERNATE: STATE
+ * SALES TAX + SPECIAL TAX)". A label never changes after it is saved.
  *
- * A variant is told apart by WHICH taxes apply (City, County, Special, State answered
- * above 0%), never by their rates, so a rate change updates a variant's rows in place.
- * The rows themselves say which taxes a variant has, so nothing else is stored for it.
+ * A variant is told apart by WHICH of the City and Special taxes apply (answered above
+ * 0%), never by their rates, so a rate change updates a variant's rows in place. The
+ * State and County taxes apply to the whole tax area (a county and a city), so they do
+ * not tell its variants apart: a county that starts a sales tax adds a row to each
+ * variant, and adds no variant. The rows themselves say which taxes a variant has, so
+ * nothing else is stored for it.
  *
  * @internal
  */
@@ -37,6 +42,16 @@ final class TaxAreaRates {
 	 * The US taxes a variant is told apart by, in the order their rows are saved.
 	 */
 	public const TAXES = array( 'city_tax_rate', 'county_tax_rate', 'special_tax_rate', 'state_sales_tax_rate' );
+
+	/**
+	 * The taxes that apply to every address in a tax area, so they do not tell its variants apart.
+	 */
+	private const AREA_TAXES = array( 'county_tax_rate', 'state_sales_tax_rate' );
+
+	/**
+	 * The order of the taxes in an alternate label: the widest first, as a return lists them.
+	 */
+	private const LABEL_ORDER = array( 'state_sales_tax_rate', 'county_tax_rate', 'city_tax_rate', 'special_tax_rate' );
 
 	/**
 	 * Name of a lookup's row for a tax in a tax area: fn( string $taxjar_key, string $area ): string.
@@ -82,6 +97,13 @@ final class TaxAreaRates {
 	private $nullify;
 
 	/**
+	 * The word that marks an alternate label: fn(): string.
+	 *
+	 * @var callable|null
+	 */
+	private $alternate;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable      $rate_name      fn( string $taxjar_key, string $area ): string, the name a lookup gives a tax's row.
@@ -92,50 +114,72 @@ final class TaxAreaRates {
 	 * @param callable|null $nullify        fn( string $state, string $area, string $label, string $tax_class, int[] $priorities, bool $dry_run ): int[],
 	 *                                      adds (or, in a dry run, finds) a 0% row in a merged set at each priority where a
 	 *                                      state-wide rate would add to the set's taxes, and gives those priorities.
+	 * @param callable|null $alternate      fn(): string, the word that marks an alternate label, in the language of the
+	 *                                      rows' names. Default "Alternate".
 	 */
-	public function __construct( callable $rate_name, callable $nullified_name, TaxAreaLookup $lookup, callable $backup, callable $origin, ?callable $nullify = null ) {
+	public function __construct( callable $rate_name, callable $nullified_name, TaxAreaLookup $lookup, callable $backup, callable $origin, ?callable $nullify = null, ?callable $alternate = null ) {
 		$this->rate_name      = $rate_name;
 		$this->nullified_name = $nullified_name;
 		$this->lookup         = $lookup;
 		$this->backup         = $backup;
 		$this->origin         = $origin;
 		$this->nullify        = $nullify;
+		$this->alternate      = $alternate;
 	}
 
 	/**
-	 * The City location label of a tax area's variant.
+	 * Whether a City location label is one of a tax area's variants.
 	 *
-	 * @param string $area   Tax area, as in the rows' names.
-	 * @param int    $number Variant number, from 1.
-	 * @return string
-	 */
-	public static function label( string $area, int $number ): string {
-		return $number <= 1 ? $area : $area . ' ' . $number;
-	}
-
-	/**
-	 * Which variant of a tax area a City location label is.
+	 * The first variant's label is the area. Every other one is the area followed by a part
+	 * in parentheses, see alternate_label(). Only the shape is read, so a label keeps
+	 * working when the site's language changes.
 	 *
 	 * @param string $area  Tax area, as in the rows' names.
 	 * @param string $label City location, as stored (upper-cased).
-	 * @return int|null The variant number, null when the label is not one of the area's.
+	 * @return bool
 	 */
-	public static function variant_number( string $area, string $label ): ?int {
+	public static function is_label( string $area, string $label ): bool {
 		$area = self::location( $area );
-
-		if ( $label === $area ) {
-			return 1;
+		if ( '' === $area ) {
+			return false;
 		}
 
-		if ( 0 === strpos( $label, $area . ' ' ) ) {
-			$number = substr( $label, strlen( $area ) + 1 );
+		if ( $label === $area ) {
+			return true;
+		}
 
-			if ( ctype_digit( $number ) && '0' !== $number[0] && (int) $number >= 2 ) {
-				return (int) $number;
+		$prefix = $area . ' (';
+
+		return strlen( $label ) > strlen( $prefix ) + 1 && 0 === strpos( $label, $prefix ) && ')' === substr( $label, -1 );
+	}
+
+	/**
+	 * The label of a tax area's alternate variant: "MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)".
+	 *
+	 * It lists the taxes by the names of their rows, in the order of LABEL_ORDER whatever
+	 * order TaxJar answers them in. A label is given once, when the variant's first rows
+	 * are saved, and is not changed after: a merchant files by it.
+	 *
+	 * @param string   $area   Tax area, as in the rows' names.
+	 * @param string[] $taxes  The variant's taxes, see TAXES.
+	 * @param int      $number 1, or a higher number when another variant already has the label.
+	 * @return string The label as stored.
+	 */
+	public function alternate_label( string $area, array $taxes, int $number = 1 ): string {
+		$names = array();
+		foreach ( self::LABEL_ORDER as $tax ) {
+			if ( in_array( $tax, $taxes, true ) ) {
+				// With no area, a row's name is the tax's own: "State Sales Tax".
+				$names[] = (string) call_user_func( $this->rate_name, $tax, '' );
 			}
 		}
 
-		return null;
+		$word = null === $this->alternate ? 'Alternate' : (string) call_user_func( $this->alternate );
+		if ( $number > 1 ) {
+			$word .= ' ' . $number;
+		}
+
+		return self::location( sprintf( '%1$s (%2$s: %3$s)', $area, $word, implode( ' + ', $names ) ) );
 	}
 
 	/**
@@ -156,12 +200,15 @@ final class TaxAreaRates {
 	/**
 	 * Which variant of a tax area an answer's set of taxes goes to.
 	 *
-	 * - An address matched to a variant before stays on it when this answer has fewer
-	 *   taxes than the variant, as when a product in the cart is exempt from one of them.
-	 *   A tax answered at 0% saves nothing (WOOTAX-416), so the variant's rows stay as
-	 *   they are.
-	 * - Otherwise the variant with exactly these taxes.
-	 * - Otherwise a new variant, with the next free number.
+	 * Variants are compared by their City and Special taxes only, see local_taxes().
+	 *
+	 * - An address matched to a variant before stays on it when this answer has no City or
+	 *   Special tax the variant lacks, as when a product in the cart is exempt from one of
+	 *   them, or when the county starts a sales tax. A tax answered at 0% saves nothing
+	 *   (WOOTAX-416), so the variant's rows stay as they are; a new tax gets a new row.
+	 * - Otherwise the variant with the same City and Special taxes.
+	 * - Otherwise a new variant: the area itself when it has none yet, else an alternate
+	 *   label, see alternate_label().
 	 *
 	 * An answer with no tax above 0% goes to the variant the address was on, or the first.
 	 *
@@ -171,10 +218,11 @@ final class TaxAreaRates {
 	 * @param string|null             $current   The label the address was matched to, if any.
 	 * @return string The variant's label.
 	 */
-	public static function choose( array $variants, string $area, array $taxes, ?string $current = null ): string {
+	public function choose( array $variants, string $area, array $taxes, ?string $current = null ): string {
 		$taxes = self::normalize_taxes( $taxes );
+		$local = self::local_taxes( $taxes );
 
-		if ( null !== $current && isset( $variants[ $current ] ) && array() === array_diff( $taxes, $variants[ $current ] ) ) {
+		if ( null !== $current && isset( $variants[ $current ] ) && array() === array_diff( $local, self::local_taxes( $variants[ $current ] ) ) ) {
 			return $current;
 		}
 
@@ -183,17 +231,21 @@ final class TaxAreaRates {
 		}
 
 		foreach ( $variants as $label => $variant_taxes ) {
-			if ( self::normalize_taxes( $variant_taxes ) === $taxes ) {
+			if ( self::local_taxes( $variant_taxes ) === $local ) {
 				return (string) $label;
 			}
 		}
 
-		$number = 1;
-		while ( isset( $variants[ self::location( self::label( $area, $number ) ) ] ) ) {
-			++$number;
+		if ( ! isset( $variants[ self::location( $area ) ] ) ) {
+			return self::location( $area );
 		}
 
-		return self::location( self::label( $area, $number ) );
+		$number = 1;
+		do {
+			$label = $this->alternate_label( $area, $taxes, $number++ );
+		} while ( isset( $variants[ $label ] ) );
+
+		return $label;
 	}
 
 	/**
@@ -206,7 +258,7 @@ final class TaxAreaRates {
 	 * @param string $country Country code.
 	 * @param string $state   State code, as stored.
 	 * @param string $area    Tax area, as in the rows' names.
-	 * @return array<string, string[]> Label => taxes, by variant number.
+	 * @return array<string, string[]> Label => taxes, the area itself first, then in the order they were saved.
 	 */
 	public function variants( string $country, string $state, string $area ): array {
 		global $wpdb;
@@ -239,36 +291,31 @@ final class TaxAreaRates {
 
 		$names = $this->tax_names( $area );
 
-		$variants = array();
+		// The area itself first, then the alternates by their oldest row.
+		$variants = array( $location => null );
 		foreach ( is_array( $results ) ? $results : array() as $result ) {
-			$number = self::variant_number( $area, (string) $result['location_code'] );
-			if ( null === $number ) {
+			$label = (string) $result['location_code'];
+			if ( ! self::is_label( $area, $label ) ) {
 				continue;
 			}
 
-			$label = (string) $result['location_code'];
-			if ( ! isset( $variants[ $number ] ) ) {
-				$variants[ $number ] = array(
-					'label' => $label,
-					'taxes' => array(),
-				);
+			if ( ! isset( $variants[ $label ] ) ) {
+				$variants[ $label ] = array();
 			}
 
 			// A row at 0% charges no tax: a lookup saves none (WOOTAX-416).
 			$tax = array_search( (string) $result['tax_rate_name'], $names, true );
 			if ( false !== $tax && 0.0 < (float) $result['tax_rate'] ) {
-				$variants[ $number ]['taxes'][] = $tax;
+				$variants[ $label ][] = $tax;
 			}
 		}
 
-		ksort( $variants );
-
-		$by_label = array();
-		foreach ( $variants as $variant ) {
-			$by_label[ $variant['label'] ] = self::normalize_taxes( $variant['taxes'] );
-		}
-
-		return $by_label;
+		return array_map(
+			static function ( array $taxes ) {
+				return self::normalize_taxes( $taxes );
+			},
+			array_filter( $variants, 'is_array' )
+		);
 	}
 
 	/**
@@ -308,7 +355,8 @@ final class TaxAreaRates {
 	 * apart from a lookup's, as today.
 	 *
 	 * A run that changes anything first writes a CSV backup of the rate table, and changes
-	 * nothing when the backup fails.
+	 * nothing when the backup fails. Deleting all rates and importing the backup with
+	 * WooCommerce's Import CSV (WooCommerce > Settings > Tax) undoes the merge.
 	 *
 	 * @param bool $dry_run Only report what a run would do.
 	 * @return array{
@@ -494,7 +542,7 @@ final class TaxAreaRates {
 		}
 
 		if ( true === $report['backed_up'] ) {
-			$lines[] = __( 'A CSV backup of the tax rates was saved in wp-content/uploads/woocommerce_uploads/taxes.', 'woocommerce-services' );
+			$lines[] = __( 'A CSV backup of the tax rates was saved in wp-content/uploads/woocommerce_uploads/taxes. To undo the merge, delete all tax rates and import the backup with Import CSV in WooCommerce > Settings > Tax.', 'woocommerce-services' );
 		}
 
 		$list = static function ( array $items ) use ( $limit ) {
@@ -569,7 +617,7 @@ final class TaxAreaRates {
 				continue;
 			}
 
-			if ( array() === $postcodes && 1 === count( $cities ) && null !== self::variant_number( $row['area'], $cities[0] ) ) {
+			if ( array() === $postcodes && 1 === count( $cities ) && self::is_label( $row['area'], $cities[0] ) ) {
 				// Already saved for its tax area.
 				$row['label'] = $cities[0];
 				$area_rows[]  = $row;
@@ -640,7 +688,7 @@ final class TaxAreaRates {
 				continue;
 			}
 
-			$label = $answered ?? self::choose( $known, $address['place']['area'], $taxes );
+			$label = $answered ?? $this->choose( $known, $address['place']['area'], $taxes );
 
 			if ( ! isset( $known[ $label ] ) ) {
 				$variants[ $variant_key ][ $label ] = self::normalize_taxes( $taxes );
@@ -911,6 +959,16 @@ final class TaxAreaRates {
 		$taxes = array_values( array_unique( array_intersect( self::TAXES, $taxes ) ) );
 
 		return $taxes;
+	}
+
+	/**
+	 * The taxes that tell a tax area's variants apart: City and Special, not the area-wide State and County.
+	 *
+	 * @param string[] $taxes TaxJar keys.
+	 * @return string[]
+	 */
+	private static function local_taxes( array $taxes ): array {
+		return array_values( array_diff( self::normalize_taxes( $taxes ), self::AREA_TAXES ) );
 	}
 
 	/**
