@@ -10,6 +10,18 @@ if ( class_exists( 'WC_REST_Connect_Account_Settings_Controller' ) ) {
 
 class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_Controller {
 
+	/**
+	 * The settings this route saves. Anything else in the body is ignored.
+	 */
+	private const SETTINGS_KEYS = array(
+		'selected_payment_method_id',
+		'enabled',
+		'email_receipts',
+		'use_last_service',
+		'use_last_package',
+		'paper_size',
+	);
+
 	protected $rest_base = 'connect/account/settings';
 
 	/*
@@ -45,13 +57,32 @@ class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_C
 	public function post( $request ) {
 		$settings = $request->get_json_params();
 
-		if ( ! $this->settings_store->can_user_manage_payment_methods() ) {
-			// Ignore the user-provided payment method ID if they don't have permission to change it
-			$old_settings                           = $this->settings_store->get_account_settings();
-			$settings['selected_payment_method_id'] = $old_settings['selected_payment_method_id'];
+		// No body, a form-encoded body and JSON scalars all arrive as something other than an array.
+		// A JSON list, or an object whose keys are all numbers, arrives as a list.
+		// [] is let through, as it decodes the same as {}.
+		if ( ! is_array( $settings ) || ( ! empty( $settings ) && wp_is_numeric_array( $settings ) ) ) {
+			return new WP_Error(
+				'invalid_settings',
+				__( 'Account settings must be a JSON object.', 'woocommerce-services' ),
+				array( 'status' => 400 )
+			);
 		}
 
-		$result = $this->settings_store->update_account_settings( $settings );
+		$known_keys = array_flip( self::SETTINGS_KEYS );
+		$settings   = array_intersect_key( $settings, $known_keys );
+
+		if ( ! $this->settings_store->can_user_manage_payment_methods() ) {
+			// Ignore the user-provided payment method ID if they don't have permission to change it.
+			unset( $settings['selected_payment_method_id'] );
+		}
+
+		// The store replaces the saved settings, so start from them: a setting the request leaves
+		// out keeps its value. The paper size is left out of the base, so it is saved only when
+		// the request sends it.
+		$base = array_intersect_key( $this->settings_store->get_account_settings(), $known_keys );
+		unset( $base['paper_size'] );
+
+		$result = $this->settings_store->update_account_settings( array_replace( $base, $settings ) );
 
 		if ( is_wp_error( $result ) ) {
 			$error = new WP_Error(

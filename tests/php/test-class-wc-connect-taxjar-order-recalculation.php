@@ -2190,7 +2190,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A new product beside a negative fee of its class takes only that class's rate.
+	 * @testdox A new product beside a negative fee of its class takes only that class's rate, and the fee is split again over it.
 	 */
 	public function test_new_item_beside_negative_fee_keeps_only_its_class_rate() {
 		$fixture = $this->create_placed_order_with_negative_fee();
@@ -2210,19 +2210,22 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 
 		$c_id = $this->other_line_item( $order, array( $fixture['a'], $fixture['r'] ) );
 
-		// C is Standard: $30 at 6% = 1.80. Everything else keeps its tax.
+		// C is Standard: $30 at 6% = 1.80. A and R keep their tax.
 		$this->assertEqualsWithDelta( array( $this->rate_id => 1.80 ), $this->item_taxes_by_rate( $order, $c_id ), 0.001, 'C is taxed at the Standard rate only' );
+		// The fee is shared over C too, as Recalculate shares it: cost 10 + 20 + 30 = 60,
+		// charged Standard 0.60 + 1.80 = 2.40, Reduced rate 0.40.
+		// Standard: -6 x 2.40 / 60 = -0.24. Reduced rate: -6 x 0.40 / 60 = -0.04.
 		$this->assertEqualsWithDelta(
 			array(
-				$this->rate_id              => -0.12,
-				$fixture['reduced_rate_id'] => -0.08,
+				$this->rate_id              => -0.24,
+				$fixture['reduced_rate_id'] => -0.04,
 			),
 			$this->item_taxes_by_rate( $order, $fixture['fee'] ),
-			0.001,
-			'the fee keeps its split tax'
+			0.000001,
+			'the fee is split again over the new product'
 		);
-		$this->assertEqualsWithDelta( 2.60, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.80 + 1.80' );
-		$this->assertEqualsWithDelta( 56.60, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 6 + 30 + 2.60' );
+		$this->assertEqualsWithDelta( 2.52, (float) $order->get_cart_tax(), 0.001, 'cart tax: 0.60 + 0.40 + 1.80 - 0.24 - 0.04' );
+		$this->assertEqualsWithDelta( 56.52, (float) $order->get_total(), 0.001, 'order total: 10 + 20 - 6 + 30 + 2.52' );
 	}
 
 	/**
@@ -2695,7 +2698,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	 *
 	 * Each line is array( price, tax class, taxes by rate id ). The shipping is taxed at
 	 * $shipping_taxes (none: untaxed, as Colorado leaves shipping). Each tax line is
-	 * array( rate id, percent ); its totals come from the lines and the shipping. Rows the
+	 * array( rate id, percent ), or array( rate id, percent, true ) for a compound rate;
+	 * its totals come from the lines and the shipping. Rows the
 	 * order was taxed at may since have changed in the table: the test sets the table.
 	 *
 	 * @param array $lines          Product lines.
@@ -2747,7 +2751,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			$tax_line->set_rate_code( 'US-RATE-' . $line[0] );
 			$tax_line->set_label( 'Tax ' . $line[1] . '%' );
 			$tax_line->set_rate_percent( $line[1] );
-			$tax_line->set_compound( false );
+			$tax_line->set_compound( ! empty( $line[2] ) );
 			$tax_line->set_tax_total( $cart_by_rate[ $line[0] ] ?? 0 );
 			$tax_line->set_shipping_tax_total( $shipping_taxes[ $line[0] ] ?? 0 );
 			$order->add_item( $tax_line );
@@ -2892,9 +2896,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order taxes the shipping's share at every rate its class's lines paid, when the shipping paid only some of them.
+	 * @testdox A new negative fee on an unpaid order takes the shipping's share off only at the rates the shipping paid, when its class's lines paid more.
 	 */
-	public function test_shipping_share_of_negative_fee_uses_class_rates_when_shipping_paid_fewer() {
+	public function test_shipping_share_of_negative_fee_takes_off_only_rates_shipping_paid() {
 		// A $100 Standard product at 4% and 3%, and $10 shipping at the 4% only: the 3% row
 		// has Shipping unticked.
 		$std     = $this->rate_id;
@@ -2929,22 +2933,22 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-22.00' );
 		$order = $added['order'];
 
-		// WooCommerce puts the shipping's $10 in the Standard class with the product, so
-		// the whole -$22 is taxed at both Standard rates: -0.88 at 4% and -0.66 at 3%.
-		// Taxing the shipping's -$2 share at the 4% only gives -0.60 at 3%.
+		// The order costs $110. 4%: the product and the shipping paid it, -22 x (4 + 0.40)
+		// / 110 = -0.88. 3%: only the product paid it, -22 x 3 / 110 = -0.60. WooCommerce
+		// puts the shipping in the Standard class and takes -0.66 off at 3%.
 		$this->assertEqualsWithDelta(
 			array(
 				$std    => -0.88,
-				$second => -0.66,
+				$second => -0.60,
 			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at every Standard rate'
+			'the shipping\'s share takes off only the 4% it paid'
 		);
-		// Cart tax: 7.00 - 0.88 - 0.66.
-		$this->assertEqualsWithDelta( 5.46, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: 7.00 - 0.88 - 0.60.
+		$this->assertEqualsWithDelta( 5.52, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
-		$this->assertEqualsWithDelta( 93.86, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 5.46 + 0.40' );
+		$this->assertEqualsWithDelta( 93.92, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 5.52 + 0.40' );
 	}
 
 	/**
@@ -2982,9 +2986,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order taxes the shipping's share at the rate table's Standard rate when no line is Standard.
+	 * @testdox A new negative fee on an unpaid order takes nothing off for the untaxed shipping's share, not the rate table's Standard rate, when no line is Standard.
 	 */
-	public function test_shipping_share_of_negative_fee_uses_rate_table_without_standard_line() {
+	public function test_shipping_share_of_negative_fee_takes_no_tax_off_untaxed_shipping_without_standard_line() {
 		// The Standard row is 6% in the table now. The order has no Standard line and its
 		// shipping was not taxed, as Colorado leaves it.
 		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
@@ -2999,28 +3003,26 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$order = $added['order'];
 
 		// The order costs $30. The Reduced rate line takes -$6.666667 of the fee at the 2%
-		// it was charged; the shipping -$3.333333 at the Standard rate WooCommerce finds
-		// for the order's address, 6%.
+		// it was charged: -0.40 x 6.666667 / 20 = -0.133333. The shipping's -$3.333333 was
+		// charged nothing, so it takes nothing off. WooCommerce takes it off at the Standard
+		// rate it finds for the address, 6% (-0.20), though the order never charged it.
 		$this->assertEqualsWithDelta(
-			array(
-				$reduced       => -0.133333,
-				$this->rate_id => -0.20,
-			),
+			array( $reduced => -0.133333 ),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at the Standard rate'
+			'the shipping\'s share takes no tax off'
 		);
-		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
-		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: Reduced 0.40 - 0.13.
+		$this->assertEqualsWithDelta( 0.27, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'the shipping stays untaxed' );
-		$this->assertEqualsWithDelta( 20.07, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07' );
+		$this->assertEqualsWithDelta( 20.27, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.27' );
 		$this->assertFalse( $this->has_untaxed_note( $order ) );
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order with no Standard line taxes the shipping's share at the rate table's Standard rate, not at the shipping's rate in another class.
+	 * @testdox A new negative fee on an unpaid order with no Standard line takes the shipping's share off at the shipping's rate in another class, not at the rate table's Standard rate.
 	 */
-	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_of_other_class() {
+	public function test_shipping_share_of_negative_fee_takes_off_shipping_rate_of_other_class() {
 		// The shipping was charged 5% under its own row, in another class. The Standard
 		// row is 6% in the table, which the order's shipping was not charged at.
 		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
@@ -3047,29 +3049,29 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
 		$order = $added['order'];
 
-		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
-		// -$3.333333 share at the Standard rate WooCommerce finds for the order's address,
-		// 6%, as WooCommerce takes it off. The 5% the shipping was charged is in the Zero
-		// rate class, so it is left out.
+		// The order costs $30. The Reduced rate line's -$6.666667 share at the 2% it paid:
+		// -10 x 0.40 / 30 = -0.133333. The shipping's -$3.333333 share at the 5% it paid:
+		// -10 x 0.50 / 30 = -0.166667. WooCommerce takes the shipping's share off at the
+		// Standard rate it finds for the address instead, 6% (-0.20), which nothing paid.
 		$this->assertEqualsWithDelta(
 			array(
-				$reduced       => -0.133333,
-				$this->rate_id => -0.20,
+				$reduced  => -0.133333,
+				$shipping => -0.166667,
 			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at the Standard rate only'
+			'the shipping\'s share takes off the 5% it paid'
 		);
-		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
-		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: Reduced 0.40 - 0.13, shipping's row -0.17 (the fee's tax rounded per line).
+		$this->assertEqualsWithDelta( 0.10, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.50, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
-		$this->assertEqualsWithDelta( 20.57, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.50' );
+		$this->assertEqualsWithDelta( 20.60, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.10 + 0.50' );
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order with no Standard line leaves out the shipping's Standard rate once its row is gone, and takes the share off at the row that replaced it.
+	 * @testdox A new negative fee on an unpaid order with no Standard line takes the shipping's share off at the rate the shipping paid, also once its row is gone, not at the row that replaced it.
 	 */
-	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_whose_row_is_gone() {
+	public function test_shipping_share_of_negative_fee_takes_off_shipping_rate_whose_row_is_gone() {
 		// $10 shipping charged at a Standard 6% row. The table was rewritten since: that row
 		// is gone, and a new Standard row holds the 6% for the address. No line is Standard.
 		$reduced = $this->insert_reduced_rate_row();
@@ -3097,17 +3099,18 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
 		$order = $added['order'];
 
-		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
-		// -$3.333333 share at the 6% of the Standard row WooCommerce finds now, once. The
-		// gone row is not taken off a second time.
+		// The order costs $30. The Reduced rate line's -$6.666667 share at the 2% it paid:
+		// -0.133333. The shipping's -$3.333333 share at the 6% it paid under the gone row:
+		// -10 x 0.60 / 30 = -0.20, under that row's id, once. WooCommerce takes it off at
+		// the new row instead, which the order never charged.
 		$this->assertEqualsWithDelta(
 			array(
-				$reduced       => -0.133333,
-				$this->rate_id => -0.20,
+				$reduced => -0.133333,
+				$old     => -0.20,
 			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at the Standard rate once'
+			'the shipping\'s share takes off the rate it paid, once'
 		);
 		// Cart tax: Reduced 0.40 - 0.13, Standard -0.20.
 		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
@@ -3116,9 +3119,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order with a Standard line taxes the shipping's share at the Standard line's rate, not at the shipping's rate in another class.
+	 * @testdox A new negative fee on an unpaid order with a Standard line takes the shipping's share off at the shipping's rate in another class, not at the Standard line's rate.
 	 */
-	public function test_shipping_share_of_negative_fee_with_line_in_class_leaves_out_shipping_rate_of_other_class() {
+	public function test_shipping_share_of_negative_fee_with_line_in_class_takes_off_shipping_rate_of_other_class() {
 		// A $100 Standard product at 4%, and $10 shipping charged 5% under its own row, in
 		// the Zero rate class.
 		$std      = $this->rate_id;
@@ -3144,26 +3147,29 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-22.00' );
 		$order = $added['order'];
 
-		// WooCommerce puts the shipping's $10 in the Standard class with the product, so the
-		// whole -$22 is taxed at the Standard rate only: -0.88 at 4%. The 5% the shipping was
-		// charged is in the Zero rate class, so it is left out. Taking the shipping's -$2
-		// share off at it as well gives -0.10 more.
+		// The order costs $110. The product's -$20 share at the 4% it paid: -22 x 4 / 110 =
+		// -0.80. The shipping's -$2 share at the 5% it paid: -22 x 0.50 / 110 = -0.10.
+		// WooCommerce puts the shipping in the Standard class with the product and takes the
+		// whole -$22 off at 4% (-0.88), a rate the shipping did not pay.
 		$this->assertEqualsWithDelta(
-			array( $std => -0.88 ),
+			array(
+				$std      => -0.80,
+				$shipping => -0.10,
+			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at the Standard rate only'
+			'each share takes off the rate its item paid'
 		);
-		// Cart tax: 4.00 - 0.88.
-		$this->assertEqualsWithDelta( 3.12, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: 4.00 - 0.80 - 0.10.
+		$this->assertEqualsWithDelta( 3.10, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.50, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
-		$this->assertEqualsWithDelta( 91.62, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 3.12 + 0.50' );
+		$this->assertEqualsWithDelta( 91.60, (float) $order->get_total(), 0.001, 'order total: 100 + 10 - 22 + 3.10 + 0.50' );
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order with no Standard line taxes the shipping's share at every Standard rate, also one with Shipping unticked.
+	 * @testdox A new negative fee on an unpaid order with no Standard line takes the shipping's share off only at the Standard rate the shipping paid, not at one with Shipping unticked.
 	 */
-	public function test_shipping_share_of_negative_fee_uses_class_rates_without_line_in_class() {
+	public function test_shipping_share_of_negative_fee_takes_off_only_rate_shipping_paid_without_line_in_class() {
 		// A $20 Reduced rate product at 2%, and $10 shipping at the Standard 4% only: the
 		// Standard 3% row has Shipping unticked. The order records the 4% row, which is 0%
 		// in the table now. No line is Standard.
@@ -3190,30 +3196,29 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
 		$order = $added['order'];
 
-		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. WooCommerce
-		// taxes the shipping's -$3.333333 share at both Standard rows it finds for the
-		// address: the 4% the order recorded (taken off once, though the shipping was also
-		// charged at it) and the 3% the shipping was not charged at.
+		// The order costs $30. The Reduced rate line's -$6.666667 share at the 2% it paid:
+		// -0.133333. The shipping's -$3.333333 share at the 4% it paid: -10 x 0.40 / 30 =
+		// -0.133333. WooCommerce also takes the share off at the 3% row it finds for the
+		// address (-0.10), which the shipping was not charged.
 		$this->assertEqualsWithDelta(
 			array(
 				$reduced       => -0.133333,
 				$this->rate_id => -0.133333,
-				$second        => -0.10,
 			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at every Standard rate'
+			'the shipping\'s share takes off only the 4% it paid'
 		);
-		// Cart tax: Reduced 0.40 - 0.13, Standard 4% -0.13, Standard 3% -0.10.
-		$this->assertEqualsWithDelta( 0.04, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: Reduced 0.40 - 0.13, Standard 4% -0.13.
+		$this->assertEqualsWithDelta( 0.14, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
-		$this->assertEqualsWithDelta( 20.44, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.04 + 0.40' );
+		$this->assertEqualsWithDelta( 20.54, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.14 + 0.40' );
 	}
 
 	/**
-	 * @testdox A new negative fee on an unpaid order with no Standard line leaves out the shipping's Standard rate that WooCommerce does not find for the address.
+	 * @testdox A new negative fee on an unpaid order with no Standard line takes the shipping's share off at the Standard rate it paid, also one WooCommerce does not find for the address.
 	 */
-	public function test_shipping_share_of_negative_fee_leaves_out_shipping_rate_not_found_without_line_in_class() {
+	public function test_shipping_share_of_negative_fee_takes_off_shipping_rate_not_found_without_line_in_class() {
 		// A $20 Reduced rate product at 2%, and $10 shipping charged at a Standard 4% row.
 		// The merchant's Standard 6% row has the same priority and comes first, so it is the
 		// only Standard rate WooCommerce finds for the address. No line is Standard.
@@ -3241,29 +3246,29 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-10.00' );
 		$order = $added['order'];
 
-		// The order costs $30. The Reduced rate line's -$6.666667 share at 2%. The shipping's
-		// -$3.333333 share at the 6% WooCommerce finds for the address, as Recalculate takes
-		// it off. The 4% the shipping was charged is not found, so it is left out: taking the
-		// share off at it as well gives -0.13 more.
+		// The order costs $30. The Reduced rate line's -$6.666667 share at the 2% it paid:
+		// -0.133333. The shipping's -$3.333333 share at the 4% it paid: -10 x 0.40 / 30 =
+		// -0.133333. WooCommerce takes the share off at the 6% row it finds for the address
+		// instead (-0.20), which the order never charged.
 		$this->assertEqualsWithDelta(
 			array(
-				$reduced       => -0.133333,
-				$this->rate_id => -0.20,
+				$reduced  => -0.133333,
+				$shipping => -0.133333,
 			),
 			$this->item_taxes_by_rate( $order, $added['fee'] ),
 			0.000001,
-			'the shipping\'s share is taxed at the rate WooCommerce finds only'
+			'the shipping\'s share takes off the 4% it paid'
 		);
-		// Cart tax: Reduced 0.40 - 0.13, Standard 6% -0.20.
-		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		// Cart tax: Reduced 0.40 - 0.13, Standard 4% -0.13.
+		$this->assertEqualsWithDelta( 0.14, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
 		$this->assertEqualsWithDelta( 0.40, (float) $order->get_shipping_tax(), 0.001, 'the shipping keeps its tax' );
-		$this->assertEqualsWithDelta( 20.47, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07 + 0.40' );
+		$this->assertEqualsWithDelta( 20.54, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.14 + 0.40' );
 	}
 
 	/**
-	 * @testdox A negative fee changed on an unpaid order with no Standard line taxes the shipping's share at the Standard rate the order recorded.
+	 * @testdox A negative fee changed on an unpaid order with no Standard line takes nothing off for the untaxed shipping's share, though the order recorded a Standard rate.
 	 */
-	public function test_shipping_share_of_changed_negative_fee_keeps_recorded_standard_rate() {
+	public function test_shipping_share_of_changed_negative_fee_takes_no_tax_off_untaxed_shipping() {
 		// At checkout WooCommerce split the -$6 fee: the Reduced rate line's -$4 at 2%, the
 		// shipping's -$2 at the Standard 6%. The Standard row has since been overwritten to
 		// 0% in the table; the order still records 6%.
@@ -3308,18 +3313,17 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			)
 		);
 
-		// -$6.666667 at 2%, the shipping's -$3.333333 at the 6% the order recorded.
+		// The line's -$6.666667 share at the 2% it paid: -10 x 0.40 / 30 = -0.133333. The
+		// shipping was charged nothing, so its -$3.333333 share takes nothing off, though
+		// the cart took 6% off it at checkout (a recorded rate is not a charged one).
 		$this->assertEqualsWithDelta(
-			array(
-				$reduced       => -0.133333,
-				$this->rate_id => -0.20,
-			),
+			array( $reduced => -0.133333 ),
 			$this->item_taxes_by_rate( $order, $fee->get_id() ),
 			0.000001,
-			'the shipping\'s share is taxed at the rate the order recorded, not the table\'s'
+			'the shipping\'s share takes no tax off'
 		);
-		$this->assertEqualsWithDelta( 0.07, (float) $order->get_cart_tax(), 0.001, 'cart tax: Reduced 0.40 - 0.13, Standard -0.20' );
-		$this->assertEqualsWithDelta( 20.07, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.07' );
+		$this->assertEqualsWithDelta( 0.27, (float) $order->get_cart_tax(), 0.001, 'cart tax: Reduced 0.40 - 0.13' );
+		$this->assertEqualsWithDelta( 20.27, (float) $order->get_total(), 0.001, 'order total: 20 + 10 - 10 + 0.27' );
 	}
 
 	/**
@@ -6087,5 +6091,953 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$this->assertCount( 1, $notes );
 		$this->assertStringContainsString( 'Difference: $0.00.', $notes[0] );
 		$this->assertStringNotContainsString( '-$0.00', $notes[0] );
+	}
+
+	// -------------------------------------------------------------------------
+	// WOOTAX-471: a discount fee takes off only tax that was charged, on the
+	// REST/app edit and on WooCommerce's Recalculate alike.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Add a taxable discount fee to an order the way the order screen does, then press
+	 * Recalculate. WooCommerce's own split warns when no line is in the shipping's class,
+	 * or in a fee's.
+	 *
+	 * @param WC_Order            $order     Order.
+	 * @param string              $total     Fee total, below $0.
+	 * @param WC_Order_Item_Fee[] $more_fees Optional: fees added after the discount.
+	 * @return array{order: WC_Order, fee: int}
+	 */
+	private function recalculate_with_new_negative_fee( WC_Order $order, $total, array $more_fees = array() ) {
+		$order = wc_get_order( $order->get_id() );
+		$fee   = new WC_Order_Item_Fee();
+		$fee->set_name( 'Discount' );
+		$fee->set_total( $total );
+		$fee->set_tax_status( 'taxable' );
+		$fee->set_tax_class( '' );
+		$order->add_item( $fee );
+		foreach ( $more_fees as $more_fee ) {
+			$order->add_item( $more_fee );
+		}
+		$order->save();
+
+		$previous = set_error_handler( // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Test only.
+			static function ( $errno, $errstr, $errfile, $errline ) use ( &$previous ) {
+				$is_undefined_key = ( E_WARNING === $errno && 0 === strpos( $errstr, 'Undefined array key ' ) ) || ( E_NOTICE === $errno && 0 === strpos( $errstr, 'Undefined index: ' ) );
+				if ( $is_undefined_key && 'class-wc-order-item-fee.php' === basename( $errfile ) ) {
+					return true;
+				}
+
+				return $previous ? $previous( $errno, $errstr, $errfile, $errline ) : false;
+			}
+		);
+		try {
+			$order = $this->press_recalculate( $order );
+		} finally {
+			restore_error_handler();
+		}
+
+		$fees = $order->get_fees();
+
+		return array(
+			'order' => $order,
+			'fee'   => reset( $fees )->get_id(),
+		);
+	}
+
+	/**
+	 * Check one path's result for a discount fee: the fee's taxes, cart tax, shipping tax
+	 * and total.
+	 *
+	 * @param string $path       'REST' or 'Recalculate', for the messages.
+	 * @param array  $result     What add_negative_fee() or recalculate_with_new_negative_fee() gave.
+	 * @param array  $fee_taxes  Expected fee taxes by rate id.
+	 * @param float  $cart_tax   Expected cart tax.
+	 * @param float  $ship_tax   Expected shipping tax.
+	 * @param float  $total      Expected total.
+	 */
+	private function assert_discount_fee_result( $path, array $result, array $fee_taxes, $cart_tax, $ship_tax, $total ) {
+		$order  = $result['order'];
+		$actual = $this->item_taxes_by_rate( $order, $result['fee'] );
+		$this->assertEqualsWithDelta( $fee_taxes, $actual, 0.000001, "{$path}: fee taxes" );
+		$this->assertEqualsWithDelta( $cart_tax, (float) $order->get_cart_tax(), 0.001, "{$path}: cart tax" );
+		$this->assertEqualsWithDelta( $ship_tax, (float) $order->get_shipping_tax(), 0.001, "{$path}: shipping tax" );
+		$this->assertEqualsWithDelta( $total, (float) $order->get_total(), 0.001, "{$path}: total" );
+	}
+
+	/**
+	 * @testdox WOOTAX-471: with no line in the shipping's class and untaxed shipping, a discount fee takes off only the line's 2%, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_without_line_in_shipping_class() {
+		// Colorado as TaxJar writes it: Standard 6% and Reduced 2%, Shipping unticked.
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '6.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$reduced = $this->insert_reduced_rate_row( '2.0000' );
+		WC_Tax::_update_tax_rate( $reduced, array( 'tax_rate_shipping' => 0 ) );
+		$make = function () use ( $reduced ) {
+			return $this->create_placed_order_with_shipping(
+				array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+				array(),
+				array( array( $reduced, 2.0 ) )
+			);
+		};
+
+		// The order costs $30: the line takes -$6.666667 of the fee and was charged 2%
+		// (0.40 / 20 x -6.666667 = -0.133333); the shipping's -$3.333333 was charged nothing.
+		// Cart tax 0.40 - 0.13 = 0.27; total 20 + 10 - 10 + 0.27 = 20.27.
+		$before = $this->tax_service_requests;
+		$rest   = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assertSame( $before, $this->tax_service_requests, 'the REST edit asks TaxJar nothing' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $reduced => -0.133333 ), 0.27, 0.0, 20.27 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $reduced => -0.133333 ), 0.27, 0.0, 20.27 );
+	}
+
+	/**
+	 * @testdox WOOTAX-453: a discount fee takes nothing off the untaxed shipping's share when a Standard line is on the order, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_beside_untaxed_shipping() {
+		// Denver as on the real site: the mug $20 at 4%, $10 shipping untaxed.
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$make = function () {
+			return $this->create_placed_order_with_shipping(
+				array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+				array(),
+				array( array( $this->rate_id, 4.0 ) )
+			);
+		};
+
+		// The mug's -$6.666667 share at the 4% it was charged: -0.266667. The shipping's
+		// -$3.333333 share takes nothing off. Cart tax 0.80 - 0.27 = 0.53; total 20.53.
+		$before = $this->tax_service_requests;
+		$rest   = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assertSame( $before, $this->tax_service_requests, 'the REST edit asks TaxJar nothing' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+	}
+
+	/**
+	 * @testdox A discount fee takes the shipping's share off only at the rates the shipping was charged, not at a class rate with Shipping unticked, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_where_shipping_paid_fewer_rates() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+		$second = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '3.0000',
+				'tax_rate_name'     => 'Not on shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$make   = function () use ( $second ) {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array(
+						'100',
+						'',
+						array(
+							$this->rate_id => '4',
+							$second        => '3',
+						),
+					),
+				),
+				array( $this->rate_id => '0.4' ),
+				array( array( $this->rate_id, 4.0 ), array( $second, 3.0 ) )
+			);
+		};
+
+		// The order costs $110. 4%: -22 x (4 + 0.40) / 110 = -0.88. 3%: only the product
+		// paid it, -22 x 3 / 110 = -0.60 (WooCommerce takes -0.66: it also takes 3% off
+		// the shipping's share). Cart tax 7 - 1.48 = 5.52; total 100 + 10 - 22 + 5.52 + 0.40.
+		$rest = $this->add_negative_fee( $make()['order']->get_id(), '-22.00' );
+		$this->assert_discount_fee_result(
+			'REST',
+			$rest,
+			array(
+				$this->rate_id => -0.88,
+				$second        => -0.60,
+			),
+			5.52,
+			0.40,
+			93.92
+		);
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-22.00' );
+		$this->assert_discount_fee_result(
+			'Recalculate',
+			$recalc,
+			array(
+				$this->rate_id => -0.88,
+				$second        => -0.60,
+			),
+			5.52,
+			0.40,
+			93.92
+		);
+	}
+
+	/**
+	 * @testdox A discount fee takes nothing off the share of a line that was exempt in a taxed class, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_of_exempt_line_in_taxed_class() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$make = function () {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array( '10', '', array( $this->rate_id => '0' ) ),
+					array( '20', '', array( $this->rate_id => '1.2' ) ),
+				),
+				array( $this->rate_id => '0.6' ),
+				array( array( $this->rate_id, 6.0 ) )
+			);
+		};
+
+		// The order costs $40 and was charged 1.20 + 0.60 at 6%: -10 x 1.80 / 40 = -0.45.
+		// WooCommerce takes 6% off the whole -$10 (-0.60), also the exempt line's -$2.50.
+		// Cart tax 1.20 - 0.45 = 0.75; total 40 - 10 + 0.75 + 0.60 = 31.35.
+		$rest = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.45 ), 0.75, 0.60, 31.35 );
+
+		// On Recalculate the line is exempt again: TaxJar answers it at 0% (here a callback,
+		// as TaxJar is not reachable in tests and WooCommerce would tax it from the table).
+		$this->start_new_request();
+		$fixture  = $make();
+		$exempt   = $fixture['lines'][0];
+		$exemptor = static function ( $item ) use ( $exempt ) {
+			if ( $item instanceof WC_Order_Item_Product && (int) $item->get_id() === (int) $exempt ) {
+				$item->set_taxes( false );
+			}
+		};
+		add_action( 'woocommerce_order_item_after_calculate_taxes', $exemptor, 20, 1 );
+		try {
+			$recalc = $this->recalculate_with_new_negative_fee( $fixture['order'], '-10.00' );
+		} finally {
+			remove_action( 'woocommerce_order_item_after_calculate_taxes', $exemptor, 20 );
+		}
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.45 ), 0.75, 0.60, 31.35 );
+	}
+
+	/**
+	 * @testdox A discount fee takes the shipping's share off at the rate the shipping paid in another class, not at the table's Standard rate, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_off_shipping_rate_of_other_class_it_paid() {
+		// Standard 6% and Reduced 2% with Shipping unticked; the shipping paid 5% under a
+		// row in the Zero rate class, which the table now has at 0%.
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '6.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$reduced = $this->insert_reduced_rate_row( '2.0000' );
+		WC_Tax::_update_tax_rate( $reduced, array( 'tax_rate_shipping' => 0 ) );
+		$shipping_row = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'Shipping',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => 'zero-rate',
+			)
+		);
+		$make         = function () use ( $reduced, $shipping_row ) {
+			return $this->create_placed_order_with_shipping(
+				array( array( '20', 'reduced-rate', array( $reduced => '0.4' ) ) ),
+				array( $shipping_row => '0.5' ),
+				array( array( $reduced, 2.0 ), array( $shipping_row, 5.0 ) )
+			);
+		};
+
+		// The order costs $30. The line's -$6.666667 share at the 2% it paid: -0.133333.
+		// The shipping's -$3.333333 share at the 5% it paid: -10 x 0.50 / 30 = -0.166667.
+		// Cart tax 0.27 - 0.17 = 0.10 (rounded per line); total 20 + 10 - 10 + 0.10 + 0.50.
+		$expected = array(
+			$reduced      => -0.133333,
+			$shipping_row => -0.166667,
+		);
+		$rest     = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, $expected, 0.10, 0.50, 20.60 );
+
+		// On Recalculate the shipping pays the 5% again: TaxJar's answer, here a callback.
+		$this->start_new_request();
+		$answer = static function ( $item ) use ( $shipping_row ) {
+			$item->set_taxes( array( 'total' => array( $shipping_row => 0.5 ) ) );
+		};
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20, 1 );
+		try {
+			$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		} finally {
+			remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20 );
+		}
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, $expected, 0.10, 0.50, 20.60 );
+	}
+
+	/**
+	 * @testdox On Recalculate, a discount fee takes nothing off at a merchant row that TaxJar's answer did not apply to the order's items.
+	 */
+	public function test_discount_fee_on_recalculate_takes_nothing_off_at_merchant_row_taxjar_did_not_apply() {
+		// TaxJar's 4% row, and a 1% row the merchant added for the same address, both
+		// on shipping. TaxJar's answer taxes the line and the shipping at 4% only.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+		$merchant = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '1.0000',
+				'tax_rate_name'     => 'Merchant',
+				'tax_rate_priority' => 2,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$fixture  = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array( $this->rate_id => '0.4' ),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+		$rate_id  = $this->rate_id;
+		$answer   = static function ( $item ) use ( $rate_id ) {
+			if ( $item instanceof WC_Order_Item_Product ) {
+				$item->set_taxes(
+					array(
+						'total'    => array( $rate_id => 0.8 ),
+						'subtotal' => array( $rate_id => 0.8 ),
+					)
+				);
+			} elseif ( $item instanceof WC_Order_Item_Shipping ) {
+				$item->set_taxes( array( 'total' => array( $rate_id => 0.4 ) ) );
+			}
+		};
+		add_action( 'woocommerce_order_item_after_calculate_taxes', $answer, 20, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20, 1 );
+		try {
+			$recalc = $this->recalculate_with_new_negative_fee( $fixture['order'], '-10.00' );
+		} finally {
+			remove_action( 'woocommerce_order_item_after_calculate_taxes', $answer, 20 );
+			remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20 );
+		}
+
+		// The order costs $30 and was charged 0.80 + 0.40 at 4%: -10 x 1.20 / 30 = -0.40.
+		// WooCommerce also takes -0.10 off at the merchant's 1%, which nothing paid.
+		// Cart tax 0.80 - 0.40; total 20 + 10 - 10 + 0.40 + 0.40.
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.40 ), 0.40, 0.40, 20.80 );
+		$tax_line_rate_ids = array();
+		foreach ( $recalc['order']->get_taxes() as $tax_line ) {
+			$tax_line_rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+		$this->assertNotContains( $merchant, $tax_line_rate_ids, 'no tax line for the merchant row' );
+	}
+
+	/**
+	 * @testdox On Recalculate, a discount fee on an order TaxJar taxed at nothing takes no tax off, so the order's tax does not go below $0.
+	 */
+	public function test_discount_fee_on_recalculate_of_untaxed_order_takes_no_tax_off() {
+		// The table has a 6% Standard row for the address, but TaxJar's answer taxes
+		// nothing (no nexus): here a callback that clears what WooCommerce found.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '6.0000' ) );
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array() ) ),
+			array(),
+			array()
+		);
+		$answer  = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Product || $item instanceof WC_Order_Item_Shipping ) {
+				$item->set_taxes( false );
+			}
+		};
+		add_action( 'woocommerce_order_item_after_calculate_taxes', $answer, 20, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20, 1 );
+		try {
+			$recalc = $this->recalculate_with_new_negative_fee( $fixture['order'], '-10.00' );
+		} finally {
+			remove_action( 'woocommerce_order_item_after_calculate_taxes', $answer, 20 );
+			remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $answer, 20 );
+		}
+
+		// Nothing was charged, so nothing is taken off. WooCommerce takes the 6% off the
+		// whole fee (-0.60), which leaves the order's tax at -$0.60.
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array(), 0.0, 0.0, 20.0 );
+	}
+
+	/**
+	 * @testdox On Recalculate, a discount fee placed before a fee that adds to the order takes off that fee's tax too, also on an order with no shipping.
+	 */
+	public function test_discount_fee_on_recalculate_counts_fee_taxed_after_it() {
+		// Standard 4% and Reduced 2%. A $20 Standard line, no shipping, a -$10 discount and
+		// then a $10 Reduced rate handling fee, which WooCommerce taxes after the discount.
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+		$reduced = $this->insert_reduced_rate_row( '2.0000' );
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+		$order   = wc_get_order( $fixture['order']->get_id() );
+		$order->remove_item( $fixture['shipping'] );
+		$order->set_shipping_total( 0 );
+		$order->save();
+
+		$this->start_new_request();
+		$order    = wc_get_order( $order->get_id() );
+		$handling = new WC_Order_Item_Fee();
+		$handling->set_name( 'Handling' );
+		$handling->set_total( '10' );
+		$handling->set_tax_status( 'taxable' );
+		$handling->set_tax_class( 'reduced-rate' );
+		$recalc = $this->recalculate_with_new_negative_fee( $order, '-10.00', array( $handling ) );
+
+		// The order costs $30 and is charged 0.80 at 4% (the line) and 0.20 at 2% (the
+		// handling fee): -10 x 0.80 / 30 = -0.266667 and -10 x 0.20 / 30 = -0.066667.
+		// Cart tax 0.80 + 0.20 - 0.27 - 0.07 = 0.66; total 20 - 10 + 10 + 0.66.
+		$this->assert_discount_fee_result(
+			'Recalculate',
+			$recalc,
+			array(
+				$this->rate_id => -0.266667,
+				$reduced       => -0.066667,
+			),
+			0.66,
+			0.0,
+			20.66
+		);
+	}
+
+	/**
+	 * A Standard row for all of Colorado, with Shipping unticked.
+	 *
+	 * @param string $percent  Rate.
+	 * @param int    $priority Priority: one row per priority applies.
+	 * @param bool   $compound Whether it is compound (taxes the price and the rates before it).
+	 * @return int Rate id.
+	 */
+	private function insert_colorado_row( $percent, $priority, $compound = false ) {
+		return (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => $percent,
+				'tax_rate_name'     => 'Tax ' . $priority,
+				'tax_rate_priority' => $priority,
+				'tax_rate_compound' => $compound ? 1 : 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate_order'    => $priority,
+				'tax_rate_class'    => '',
+			)
+		);
+	}
+
+	/**
+	 * @testdox A line taxed at a state, a city and a special district rate has each taken off in proportion by a discount fee, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_each_of_several_rates_off_in_proportion() {
+		// Denver as TaxJar answers it: state 2.9%, city 4.81% and special district 1.1%,
+		// each its own row. Shipping is not taxed.
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '2.9000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$city    = $this->insert_colorado_row( '4.8100', 2 );
+		$special = $this->insert_colorado_row( '1.1000', 3 );
+		$make    = function () use ( $city, $special ) {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array(
+						'100',
+						'',
+						array(
+							$this->rate_id => '2.9',
+							$city          => '4.81',
+							$special       => '1.1',
+						),
+					),
+				),
+				array(),
+				array( array( $this->rate_id, 2.9 ), array( $city, 4.81 ), array( $special, 1.1 ) )
+			);
+		};
+
+		// The order costs $110. Each rate gives up -10 / 110 of what the line paid at it:
+		// -10 x 2.90 / 110 = -0.263636, -10 x 4.81 / 110 = -0.437273, -10 x 1.10 / 110 = -0.1.
+		// WooCommerce takes all 8.81% off the whole -$10 (-0.881), the shipping's share too.
+		// Cart tax 8.81 - 0.26 - 0.44 - 0.10 = 8.01; total 100 + 10 - 10 + 8.01 = 108.01.
+		$expected = array(
+			$this->rate_id => -0.263636,
+			$city          => -0.437273,
+			$special       => -0.1,
+		);
+		$rest     = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, $expected, 8.01, 0.0, 108.01 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, $expected, 8.01, 0.0, 108.01 );
+	}
+
+	/**
+	 * @testdox A line taxed at 5% and at a compound 8% has each taken off in proportion by a discount fee, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_takes_a_compound_rate_off_in_proportion() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '5.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$compound = $this->insert_colorado_row( '8.0000', 2, true );
+		$make     = function () use ( $compound ) {
+			return $this->create_placed_order_with_shipping(
+				array(
+					array(
+						'100',
+						'',
+						array(
+							$this->rate_id => '5',
+							$compound      => '8.4',
+						),
+					),
+				),
+				array(),
+				array( array( $this->rate_id, 5.0 ), array( $compound, 8.0, true ) )
+			);
+		};
+
+		// $100 pays 5.00 at 5% and 8.40 at the compound 8% (8% of 105). The order costs
+		// $110: -10 x 5.00 / 110 = -0.454545 and -10 x 8.40 / 110 = -0.763636. WooCommerce
+		// takes 5% of the whole -$10 and 8% of -10.50 off (-0.50 and -0.84).
+		// Cart tax 5.00 - 0.45 + 8.40 - 0.76 = 12.19; total 100 + 10 - 10 + 12.19 = 112.19.
+		$expected = array(
+			$this->rate_id => -0.454545,
+			$compound      => -0.763636,
+		);
+		$rest     = $this->add_negative_fee( $make()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'REST', $rest, $expected, 12.19, 0.0, 112.19 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, $expected, 12.19, 0.0, 112.19 );
+	}
+
+	/**
+	 * A $20 line at 4% and $10 untaxed shipping, in Colorado.
+	 *
+	 * @return WC_Order
+	 */
+	private function create_placed_order_at_four_percent() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+
+		return $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		)['order'];
+	}
+
+	/**
+	 * @testdox On an order whose prices were entered including tax (as in the EU and Australia), a discount fee takes off only the tax charged, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_on_order_with_prices_entered_including_tax() {
+		// With automated taxes on, the plugin sets "Prices entered with tax" to No, so
+		// such an order was placed before they were turned on. A $20.80 price with 4% in it
+		// is kept as a $20 line paying 0.80; shipping $10, untaxed.
+		$make = function () {
+			$order = $this->create_placed_order_at_four_percent();
+			$order->set_prices_include_tax( true );
+			$order->save();
+
+			return $order;
+		};
+
+		// A fee is entered without tax, also on such an order. The order costs $30:
+		// -10 x 0.80 / 30 = -0.266667. Cart tax 0.80 - 0.27 = 0.53; total 20.53.
+		$rest = $this->add_negative_fee( $make()->get_id(), '-10.00' );
+		$this->assertTrue( $rest['order']->get_prices_include_tax(), 'REST: the order keeps prices entered with tax' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make(), '-10.00' );
+		$this->assertTrue( $recalc['order']->get_prices_include_tax(), 'Recalculate: the order keeps prices entered with tax' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+	}
+
+	/**
+	 * @testdox A discount fee bigger than the order takes off no more tax than the order was charged, on REST and on Recalculate.
+	 */
+	public function test_discount_fee_bigger_than_the_order_takes_off_no_more_than_charged() {
+		// WooCommerce lowers a -$50 fee to -$30, what the order costs (calculate_totals()),
+		// before it taxes it. The fee takes off what -$30 does: -30 x 0.80 / 30 = -0.80, all
+		// the tax charged, not -50 x 0.80 / 30 = -1.33.
+		$rest = $this->add_negative_fee( $this->create_placed_order_at_four_percent()->get_id(), '-50.00' );
+		$this->assertEqualsWithDelta( -30.0, (float) $rest['order']->get_item( $rest['fee'] )->get_total(), 0.001, 'REST: WooCommerce lowers the fee' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.8 ), 0.0, 0.0, 0.0 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_at_four_percent(), '-50.00' );
+		$this->assertEqualsWithDelta( -30.0, (float) $recalc['order']->get_item( $recalc['fee'] )->get_total(), 0.001, 'Recalculate: WooCommerce lowers the fee' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.8 ), 0.0, 0.0, 0.0 );
+	}
+
+	/**
+	 * @testdox A discount fee WooCommerce has not lowered yet takes off no more tax than the order was charged, and a second one then takes none.
+	 */
+	public function test_discount_split_takes_off_no_more_than_charged_before_the_fee_is_lowered() {
+		// WooCommerce lowers a fee bigger than the order in calculate_totals(), before it
+		// taxes it on REST, Recalculate and checkout. Code that calculates the taxes alone
+		// skips that: the split itself counts the fees at no more than the order costs.
+		$order = $this->create_placed_order_at_four_percent();
+		$fees  = array();
+		foreach ( array( '-50', '-5' ) as $total ) {
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( 'Discount' );
+			$fee->set_total( $total );
+			$fee->set_tax_status( 'taxable' );
+			$fee->set_tax_class( '' );
+			$order->add_item( $fee );
+			$fees[] = $fee;
+		}
+
+		$split = new ReflectionMethod( $this->integration, 'split_negative_fees_taxes' );
+		$split->setAccessible( true );
+		$taxes = $split->invoke( $this->integration, $order );
+
+		// The order costs $30 and was charged 0.80. The -$50 fee counts as -$30 and takes
+		// all 0.80 off (at -$50 it would take -50 x 0.80 / 30 = -1.33); the -$5 fee after it
+		// has nothing left to take off.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.8 ), $taxes[ spl_object_id( $fees[0] ) ], 0.000001, 'the first fee' );
+		$this->assertSame( array(), $taxes[ spl_object_id( $fees[1] ) ], 'the second fee' );
+	}
+
+	/**
+	 * @testdox Two discount fees that come to more than the order take off no more tax than the order was charged, on REST and on Recalculate.
+	 */
+	public function test_two_discount_fees_take_off_no_more_than_charged() {
+		// Two -$20 fees on a $30 order: WooCommerce lowers the second to -$10. The first
+		// takes off -20 x 0.80 / 30 = -0.533333, the second -10 x 0.80 / 30 = -0.266667:
+		// 0.80 in all, the tax charged. Cart tax 0.80 - 0.53 - 0.27 = 0; total 0.
+		$expected = array(
+			array( $this->rate_id => -0.533333 ),
+			array( $this->rate_id => -0.266667 ),
+		);
+		$fee_line = array(
+			'name'       => 'Discount',
+			'total'      => '-20.00',
+			'tax_status' => 'taxable',
+			'tax_class'  => '',
+		);
+
+		$rest = $this->rest_update_beside_core_fee_warning( $this->create_placed_order_at_four_percent()->get_id(), array( 'fee_lines' => array( $fee_line, $fee_line ) ) );
+		$fees = array_values( $rest->get_fees() );
+		$this->assertCount( 2, $fees );
+		foreach ( $fees as $index => $fee ) {
+			$this->assertEqualsWithDelta( $expected[ $index ], $this->item_taxes_by_rate( $rest, $fee->get_id() ), 0.000001, "REST: fee {$index} taxes" );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $rest->get_cart_tax(), 0.001, 'REST: cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $rest->get_total(), 0.001, 'REST: total' );
+
+		$this->start_new_request();
+		$second = new WC_Order_Item_Fee();
+		$second->set_name( 'Discount' );
+		$second->set_total( '-20' );
+		$second->set_tax_status( 'taxable' );
+		$second->set_tax_class( '' );
+		$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_at_four_percent(), '-20.00', array( $second ) )['order'];
+		$fees   = array_values( $recalc->get_fees() );
+		$this->assertCount( 2, $fees );
+		foreach ( $fees as $index => $fee ) {
+			$this->assertEqualsWithDelta( $expected[ $index ], $this->item_taxes_by_rate( $recalc, $fee->get_id() ), 0.000001, "Recalculate: fee {$index} taxes" );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc->get_cart_tax(), 0.001, 'Recalculate: cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc->get_total(), 0.001, 'Recalculate: total' );
+	}
+
+	/**
+	 * @testdox On Recalculate, a discount fee on a paid order is left as WooCommerce splits it, and the order keeps the tax it was charged.
+	 */
+	public function test_discount_fee_on_recalculate_of_paid_order_is_left_alone() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+		$order   = $this->pay_order( $fixture['order'] );
+
+		$watch  = $this->watch_discount_fee_split();
+		$recalc = $this->recalculate_with_new_negative_fee( $order, '-10.00' );
+		$this->stop_watching_discount_fee_split( $watch );
+
+		// WooCommerce's split, -10 x 4% = -0.40, is not split again.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.40 ), $watch['core'], 0.000001, 'WooCommerce split the fee' );
+		$this->assertEqualsWithDelta( $watch['core'], $watch['final'], 0.000001, 'the fee is not split again' );
+		$this->assertEqualsWithDelta( 0.80, (float) $recalc['order']->get_cart_tax(), 0.001, 'the paid order keeps the tax it was charged' );
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc['order']->get_shipping_tax(), 0.001, 'shipping tax' );
+	}
+
+	/**
+	 * @testdox At checkout, and on a new order with no id (block checkout), a discount fee takes off only the tax that was charged: -10 x 0.80 / 30 = -0.266667.
+	 */
+	public function test_discount_fee_at_checkout_takes_off_only_charged_tax() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+
+		// Checkout: the cart's answer is set while the order is totalled.
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+		$order   = wc_get_order( $fixture['order']->get_id() );
+		$order->set_status( 'checkout-draft' );
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_name( 'Discount' );
+		$fee->set_total( '-10' );
+		$fee->set_tax_status( 'taxable' );
+		$fee->set_tax_class( '' );
+		$order->add_item( $fee );
+		$order->save();
+
+		$answers = new ReflectionProperty( $this->integration, 'response_rate_ids' );
+		$answers->setAccessible( true );
+		$answers->setValue( $this->integration, array( 'a-cart-item' => array( $this->rate_id ) ) );
+		$watch = $this->watch_discount_fee_split();
+		try {
+			$order->calculate_totals( true );
+		} finally {
+			$answers->setValue( $this->integration, null );
+			$this->stop_watching_discount_fee_split( $watch );
+		}
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.40 ), $watch['core'], 0.000001, 'checkout: WooCommerce split the fee' );
+		// The order costs $30 and was charged $0.80, all on the line; the shipping paid nothing.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.266667 ), $watch['final'], 0.000001, 'checkout: the fee takes off only the charged tax' );
+
+		// A new order with no id, as block checkout totals it before saving.
+		$new = new WC_Order();
+		$new->set_shipping_country( 'US' );
+		$new->set_shipping_state( 'CO' );
+		$new->set_shipping_postcode( '80202' );
+		$new->set_shipping_city( 'Denver' );
+		$new->add_product( $this->create_product( '20' ), 1 );
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '10' );
+		$new->add_item( $shipping );
+		$new_fee = new WC_Order_Item_Fee();
+		$new_fee->set_name( 'Discount' );
+		$new_fee->set_total( '-10' );
+		$new_fee->set_tax_status( 'taxable' );
+		$new_fee->set_tax_class( '' );
+		$new->add_item( $new_fee );
+
+		$this->assertSame( 0, $new->get_id(), 'the order has no id while it is taxed' );
+		$watch = $this->watch_discount_fee_split();
+		try {
+			$new->calculate_totals( true );
+		} finally {
+			$this->stop_watching_discount_fee_split( $watch );
+		}
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.40 ), $watch['core'], 0.000001, 'new order: WooCommerce split the fee' );
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.266667 ), $watch['final'], 0.000001, 'new order: the fee takes off only the charged tax' );
+	}
+
+	/**
+	 * @testdox A store without automated taxes keeps WooCommerce's split of a discount fee on Recalculate.
+	 */
+	public function test_discount_fee_split_is_core_without_automated_taxes() {
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'no' );
+		$manual = new WC_Connect_TaxJar_Integration(
+			$this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock(),
+			$this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock(),
+			'https://example.com',
+			$this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock(),
+			new Automattic\WCServices\StoreNotices\StoreNoticesNotifier( false )
+		);
+		$manual->init();
+
+		foreach ( $this->discount_fee_split_hooks() as $hook ) {
+			$this->assertFalse( has_action( $hook[0], array( $manual, $hook[1] ) ), "{$hook[1]} is not hooked to {$hook[0]}" );
+		}
+
+		// Recalculate with none of this plugin's order hooks, as such a store has: WooCommerce
+		// takes the untaxed shipping's share off at the Standard 4% too, -10 x 4% = -0.40.
+		$this->unhook_integration( $this->integration );
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$fixture = $this->create_placed_order_with_shipping(
+			array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+			array(),
+			array( array( $this->rate_id, 4.0 ) )
+		);
+		$recalc  = $this->recalculate_with_new_negative_fee( $fixture['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.40 ), 0.40, 0.0, 20.40 );
+	}
+
+	/**
+	 * @testdox Splitting a discount fee by the charged tax asks TaxJar nothing more on Recalculate.
+	 */
+	public function test_discount_fee_split_adds_no_taxjar_request_on_recalculate() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$make = function () {
+			return $this->create_placed_order_with_shipping(
+				array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+				array(),
+				array( array( $this->rate_id, 4.0 ) )
+			);
+		};
+
+		$before = $this->tax_service_requests;
+		$split  = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$with   = $this->tax_service_requests - $before;
+		$this->assert_discount_fee_result( 'Recalculate', $split, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		// The same Recalculate without the split: WooCommerce's -0.40.
+		foreach ( $this->discount_fee_split_hooks() as $hook ) {
+			remove_action( $hook[0], array( $this->integration, $hook[1] ), $hook[2] );
+		}
+		$this->start_new_request();
+		$before = $this->tax_service_requests;
+		$core   = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00' );
+		$this->assert_discount_fee_result( 'Recalculate without the split', $core, array( $this->rate_id => -0.40 ), 0.40, 0.0, 20.40 );
+
+		$this->assertSame( $this->tax_service_requests - $before, $with, 'the split adds no TaxJar request' );
+	}
+
+	/**
+	 * The hooks that split a discount fee by the charged tax on Recalculate, as init() adds them.
+	 *
+	 * @return array[] [ hook, method, priority ]
+	 */
+	private function discount_fee_split_hooks() {
+		return array(
+			array( 'woocommerce_order_before_calculate_taxes', 'remember_order_calculating_taxes', 5 ),
+			array( 'woocommerce_order_item_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20 ),
+			array( 'woocommerce_order_item_fee_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20 ),
+			array( 'woocommerce_order_item_shipping_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 30 ),
+			array( 'woocommerce_order_after_calculate_totals', 'forget_order_calculating_taxes', PHP_INT_MIN ),
+		);
+	}
+
+	/**
+	 * Remove every hook an integration added, as on a store without automated taxes.
+	 *
+	 * @param WC_Connect_TaxJar_Integration $integration Integration.
+	 */
+	private function unhook_integration( $integration ) {
+		global $wp_filter;
+
+		foreach ( $wp_filter as $hook => $callbacks ) {
+			foreach ( $callbacks->callbacks as $priority => $by_id ) {
+				foreach ( $by_id as $callback ) {
+					if ( is_array( $callback['function'] ) && $integration === $callback['function'][0] ) {
+						remove_action( $hook, $callback['function'], $priority );
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Watch the taxes of the discount fee an order calculation splits: WooCommerce's
+	 * split ('core'), and the fee's taxes once the calculation's shipping is taxed, or
+	 * once the totals are calculated when there is none ('final').
+	 *
+	 * @return ArrayObject With 'core', 'final' and the callbacks to remove.
+	 */
+	private function watch_discount_fee_split() {
+		$watch = new ArrayObject(
+			array(
+				'fee'   => null,
+				'core'  => null,
+				'final' => null,
+			)
+		);
+
+		$watch['on_fee']   = static function ( $fee ) use ( $watch ) {
+			if ( (float) $fee->get_total() < 0 ) {
+				$watch['fee']   = $fee;
+				$watch['core']  = array_map( 'floatval', array_filter( $fee->get_taxes()['total'] ) );
+				$watch['final'] = $watch['core'];
+			}
+		};
+		$watch['on_later'] = static function () use ( $watch ) {
+			if ( $watch['fee'] ) {
+				$watch['final'] = array_map( 'floatval', array_filter( $watch['fee']->get_taxes()['total'] ) );
+			}
+		};
+		// Just before this plugin's split runs (20), and after all of it (30 on shipping).
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', $watch['on_fee'], 19, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $watch['on_later'], 31, 0 );
+
+		return $watch;
+	}
+
+	/**
+	 * Stop watching, see watch_discount_fee_split().
+	 *
+	 * @param ArrayObject $watch What watch_discount_fee_split() gave.
+	 */
+	private function stop_watching_discount_fee_split( $watch ) {
+		remove_action( 'woocommerce_order_item_fee_after_calculate_taxes', $watch['on_fee'], 19 );
+		remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $watch['on_later'], 31 );
 	}
 }

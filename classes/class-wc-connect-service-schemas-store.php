@@ -36,25 +36,66 @@ if ( ! class_exists( 'WC_Connect_Service_Schemas_Store' ) ) {
 				$this->logger->log( $response_body, __FUNCTION__ );
 				return false;
 			}
+			// Read the stored schemas before the fetch time is saved: a read that finds no
+			// schemas while the fetch time is set clears it (see get_service_schemas()).
+			$old_schemas = $this->get_service_schemas();
+
 			$this->update_last_fetch_result_code( '200' );
 
 			$this->logger->log( 'Successfully loaded service schemas from server response.', __FUNCTION__ );
-			$this->update_last_fetch_timestamp();
 			$this->maybe_update_heartbeat();
 			$this->maybe_mark_as_legacy_site( $response_body );
 
-			$old_schemas = $this->get_service_schemas();
 			if ( $old_schemas == $response_body ) {
 				// schemas weren't changed, but were fetched without problems
+				$this->update_last_fetch_timestamp();
 				return true;
 			}
 
 			// If we made it this far, it is safe to store the object
-			return $this->update_service_schemas( $response_body );
+			$result = $this->update_service_schemas( $response_body );
+
+			// Saved after the schemas, so a request that reads them in between still finds the
+			// row and does not clear the fetch time (see get_service_schemas()).
+			$this->update_last_fetch_timestamp();
+
+			return $result;
 		}
 
 		public function get_service_schemas() {
-			return WC_Connect_Options::get_option( 'services', null );
+			$service_schemas = WC_Connect_Options::get_option( 'services', null );
+
+			if ( ! $service_schemas && null !== $this->get_last_fetch_timestamp() ) {
+				// The fetch time says schemas are stored, but the row is gone (removed by a
+				// cleanup tool, or its write failed) or holds no schemas (a value broken by a
+				// search-replace, or empty). Clear the fetch time so the next request fetches
+				// the schemas again instead of waiting for the daily fetch.
+				WC_Connect_Options::delete_option( 'services_last_update' );
+			}
+
+			return $service_schemas;
+		}
+
+		/**
+		 * Whether service schemas are stored, without loading them when it can be avoided.
+		 *
+		 * Every successful fetch saves the fetch time, a small autoloaded option, after it
+		 * saves the schemas, which are not autoloaded. A fetch whose answer did not change
+		 * saves no schemas. So the fetch time answers this on a normal request, and without
+		 * it the schemas themselves are read. If the schemas row is missing or holds no
+		 * schemas while the fetch time is set, the first read of the schemas clears the
+		 * fetch time, and the next request fetches them again.
+		 *
+		 * @since 3.7.8
+		 *
+		 * @return bool
+		 */
+		public function has_service_schemas() {
+			if ( null !== $this->get_last_fetch_timestamp() ) {
+				return true;
+			}
+
+			return (bool) $this->get_service_schemas();
 		}
 
 		protected function update_service_schemas( $service_schemas ) {
