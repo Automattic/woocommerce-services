@@ -4968,12 +4968,18 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$copy = $this->rest_create_exempt_without_shipping();
 		$copy['order']->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', $mark );
 		$copy['order']->save();
+		// The edit is a later request: it does not remember this request's answer for the copy.
+		$this->forget_created_in_request();
+		$property = new ReflectionProperty( $this->integration, 'orders_answered_in_request' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
 
 		// An edit that changes nothing the tax is based on.
 		$order = $this->rest_update( $copy['order']->get_id(), array( 'billing' => array( 'first_name' => 'Ann' ) ) );
 
 		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
 		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
+		$this->assertSame( $mark, $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The copied mark is not acted on: no lookup was made for it' );
 	}
 
 	/**

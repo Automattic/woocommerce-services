@@ -2200,6 +2200,248 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The order's notes as plain text, newest first.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function plain_notes( WC_Order $order ) {
+		return array_map(
+			static function ( $note ) {
+				return html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES, 'UTF-8' );
+			},
+			$this->notes( $order )
+		);
+	}
+
+	/**
+	 * The notes that say the order's tax was recalculated, as plain text.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function recalculated_notes( WC_Order $order ) {
+		return array_values(
+			array_filter(
+				$this->plain_notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax recalculated from ' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * The notes that say a payment went ahead while the tax service did not answer.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function paid_without_answer_notes( WC_Order $order ) {
+		return array_values(
+			array_filter(
+				$this->notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax not calculated: the sales tax service did not answer when the customer paid through the order\'s payment link' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * @testdox A payment whose lookup gets no answer but whose total the saved rates change does not go ahead: the customer is asked to check the new total and pay again, and then pays it with the note (Abdalsalaam, Boulder $100 charged $106).
+	 */
+	public function test_payment_whose_failed_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+		$lookups = $this->lookups;
+
+		$this->assertFalse( $this->submit_payment( $order ), 'The payment does not go ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$this->assertSame( array( 'The tax on this order was updated. Check the new total, then pay again.' ), wp_list_pluck( wc_get_notices( 'error' ), 'notice' ) );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked: the tax service did not answer' );
+		$this->assertSame( array(), $this->paid_without_answer_notes( $order ), 'No note that the payment went ahead' );
+
+		wc_clear_notices();
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $this->submit_payment( $order ), 'The next payment goes ahead' );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'At the total the customer was shown' );
+		$this->assertCount( 1, $this->paid_without_answer_notes( $order ), 'The note says the payment went ahead without an answer' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route whose lookup gets no answer but whose total the saved rates change is stopped once, then goes through (Abdalsalaam, $400 charged $424).
+	 */
+	public function test_store_api_payment_whose_failed_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+
+		$this->start_new_request();
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox A payment whose lookup the tax service refuses for the address, but whose total the saved rates change, is stopped once with the note, and the next payment goes ahead without another request.
+	 */
+	public function test_payment_whose_refused_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->taxjar = 'zip_not_in_state';
+		$lookups      = $this->lookups;
+
+		$this->assertFalse( $this->submit_payment( $order ), 'The payment does not go ahead' );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertStringContainsString( 'because the sales tax service did not accept the order\'s address', $this->notes( $order )[0] );
+
+		wc_clear_notices();
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The next payment goes ahead' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+	}
+
+	/**
+	 * @testdox An order at $0 tax whose lookup got no answer gets a "Tax recalculated" note when a lookup gives it tax: on its payment page, at payment, and on an edit (Abdalsalaam).
+	 *
+	 * @dataProvider provide_how_a_marked_order_is_looked_up
+	 *
+	 * @param string $how How the order is looked up again.
+	 */
+	public function test_marked_order_at_no_tax_that_gets_tax_is_noted( $how ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+
+		if ( 'pay page' === $how ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $how ) {
+			$this->submit_payment( $order );
+		} else {
+			$this->rest_rename_customer( $order );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * Ways an order whose lookup got no answer is looked up again.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_marked_order_is_looked_up() {
+		return array(
+			'pay page'  => array( 'pay page' ),
+			'payment'   => array( 'payment' ),
+			'REST edit' => array( 'REST edit' ),
+		);
+	}
+
+	/**
+	 * @testdox An order's first tax from a lookup gets no "Tax recalculated" note: it had no tax to recalculate.
+	 */
+	public function test_first_tax_of_a_new_order_is_not_noted_as_recalculated() {
+		$order = $this->rest_create();
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ) );
+	}
+
+	/**
+	 * Refund $1 of the tax of the order's first line, as a REST refund can on an unpaid order.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function refund_some_tax( WC_Order $order ) {
+		$items = $order->get_items();
+		$taxes = $order->get_taxes();
+		$this->assertNotEmpty( $taxes, 'The order has tax to refund' );
+
+		$refund = wc_create_refund(
+			array(
+				'order_id'   => $order->get_id(),
+				'amount'     => 1.00,
+				'line_items' => array(
+					key( $items ) => array(
+						'qty'          => 0,
+						'refund_total' => 0,
+						'refund_tax'   => array( reset( $taxes )->get_rate_id() => 1.00 ),
+					),
+				),
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+	}
+
+	/**
+	 * @testdox The payment page and Pay of an order whose lookup got no answer and which has refunded tax ask nothing and do not recalculate or save it: its tax is kept for the refunds, so no lookup can run for it (Abdalsalaam).
+	 */
+	public function test_order_with_refunded_tax_is_not_recalculated_before_payment() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+
+		$this->start_new_request();
+		$order   = wc_get_order( $order->get_id() );
+		$tax     = (float) $order->get_total_tax();
+		$notes   = $this->notes( $order );
+		$lookups = $this->lookups;
+		$saves   = $this->count_order_saves();
+
+		$this->show_pay_page( $order );
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
+		$this->assertCount( 0, $saves, 'The order is not saved, so no order.updated webhook' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( $notes, $this->notes( $order ), 'No note' );
+	}
+
+	/**
+	 * @testdox A recalculation that skips the lookup of an order whose lookup got no answer, because it has refunded tax, leaves the mark: nothing was asked.
+	 */
+	public function test_recalculation_that_skips_the_lookup_for_refunded_tax_keeps_the_mark() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+	}
+
+	/**
 	 * @testdox An order shipped before payment (on account, cash on delivery) is locked: it keeps its tax, is not looked up on its payment page, at payment or on an edit, and shows no mark (George's ask 2).
 	 */
 	public function test_order_shipped_before_payment_is_locked_and_not_looked_up() {
