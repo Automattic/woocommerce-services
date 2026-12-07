@@ -22,6 +22,7 @@
 * Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
+* Tweak - WooCommerce 11.4 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.

@@ -5,8 +5,8 @@ Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
 Tested up to: 7.2
-WC requires at least: 11.1
-WC tested up to: 11.3
+WC requires at least: 11.2
+WC tested up to: 11.4
 Stable tag: 3.7.7
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -92,6 +92,7 @@ This plugin relies on the following external services:
 * Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
+* Tweak - WooCommerce 11.4 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
