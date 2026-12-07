@@ -5,8 +5,8 @@ Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
 Tested up to: 7.2
-WC requires at least: 11.1
-WC tested up to: 11.3
+WC requires at least: 11.2
+WC tested up to: 11.4
 Stable tag: 3.7.7
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -82,9 +82,17 @@ This plugin relies on the following external services:
 * Fix   - Stop adding $0 tax lines to orders and subscriptions for taxes that did not apply, such as "City Tax 0%" on a Michigan order or "State Tax 4%" with $0 on clothing under $110 in New York. Tax records showed a rate that was not charged. The tax charged at checkout does not change. On an unpaid order, a line that was $0 and gets an amount, or an item added to an order that was charged no tax, is now looked up with the tax service. A line discounted to $0 no longer records the tax it had before the discount, so the order's discount tax for that line is $0. Orders placed before this update keep their tax lines.
 * Fix   - Take only the tax the order was charged off a taxable discount added as a negative fee: in the cart, at classic and block checkout, with Recalculate on the order screen, and when an unpaid order is created or edited through the REST API or the WooCommerce app, also when its address changes and the tax service is asked again. Before, its share of untaxed shipping, of an exempt product, or of a rate the order was not charged at also took tax off, which left the order with too little tax. The cart, checkout and a later Recalculate now give the same total, and an order charged no tax no longer goes below $0. A discount bigger than the order takes off no more tax than the order was charged. Paid orders keep the tax they were charged. No extra tax service request is made.
 * Fix   - Keep each saved tax rate under the name of its own tax when the tax service lists the taxes in another order. A city tax could show on orders and in Analytics as "Special Tax", and a cart with two items could save one tax in two rates, so an order taxed from the saved rates, such as a REST API order or one placed while the tax service was down, was charged that tax twice.
+* Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
+* Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Load less data on every request: the saved service data (about 70 KB) is no longer autoloaded.
+* Fix   - Saving only some shipping label settings, as the WooCommerce mobile apps do, no longer resets the others to their defaults.
+* Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
+* Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
+* Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
+* Tweak - WooCommerce 11.4 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.

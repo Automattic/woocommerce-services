@@ -1,5 +1,5 @@
 # Copied from woocommerce/escargot-dev-environment tools/changelog-sweep/changelog-placement.yml
-# and .github/actions/changelog-check/action.yml at 7473416bca7870fa7dc9fbadeaa369546c9641b3.
+# and .github/actions/changelog-check/action.yml at fb7916f80fdf4426c70126282d4c9f61e9390e54.
 # This repo is public, and GitHub shares actions from a private repo with private
 # repos only. So the scripts are vendored in .github/changelog-placement/ and the
 # action's run step is inlined below. To update the check, copy the three scripts
@@ -19,21 +19,33 @@ on:
   # and the job never checks out PR code - it reads the changelog through the API.
   pull_request_target:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+  # A pull request that a workflow opens or updates with GITHUB_TOKEN (the
+  # version-requirements bot, for example) starts no workflow, so it gets no PR
+  # event. This daily sweep gives it a status within a day.
+  schedule:
+    - cron: '23 5 * * *'
   # Rollout: give every open PR a status.
   workflow_dispatch:
 
+# Comments and labels go through the Issues API (a pull request is an issue
+# there), statuses through the commit statuses API. On a pull request GitHub
+# refuses those comments and labels unless the token also has
+# pull-requests: write, so the check needs it although it never edits a PR.
 permissions:
   contents: read
   pull-requests: write
   issues: write
   statuses: write
 
-# A PR run and a push sweep can still check the same PR at once. The script
-# removes the second report if both post one; see tools/changelog-sweep/README.md
-# in escargot-dev-environment.
+# One group per PR for PR events, one per branch for the sweeps. A newer event
+# for the same PR replaces the older run. A sweep is never cancelled halfway
+# through its writes: the next one waits, and a newer one replaces a waiting one.
+# The check itself rechecks the PR head and the base tip before it writes, and
+# deletes the second report when a PR run and a sweep both post one; see
+# tools/changelog-sweep/README.md in escargot-dev-environment.
 concurrency:
   group: changelog-placement-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
   check:
@@ -48,16 +60,30 @@ jobs:
           sparse-checkout: .github/changelog-placement
           sparse-checkout-cone-mode: false
 
+      # The action's run step, without its `base` input (this repo never sets it).
       - name: Check changelog placement
         env:
           GH_TOKEN: ${{ github.token }}
           # Inputs go through the environment, never into the script text.
           CHECK_PR: ${{ github.event.pull_request.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           args=( --write --repo "$GITHUB_REPOSITORY" )
           if [ -n "$CHECK_PR" ]; then
             args+=( --pr "$CHECK_PR" )
           else
-            args+=( --base "$GITHUB_REF_NAME" )
+            # Not the branch the run started from: a manual run from a feature
+            # branch would check the PRs that target that branch, find none, and
+            # pass.
+            base="$DEFAULT_BRANCH"
+            if [ -z "$base" ]; then
+              echo "::error::No base branch: run on an event that names the repository's default branch."
+              exit 1
+            fi
+            if [ "$GITHUB_REF_NAME" != "$base" ]; then
+              echo "::notice::This run started from $GITHUB_REF_NAME. It checks the open pull requests that target $base."
+            fi
+            echo "Checking the open pull requests that target $base."
+            args+=( --base "$base" )
           fi
           node .github/changelog-placement/sweep.mjs "${args[@]}"
