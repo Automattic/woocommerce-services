@@ -337,7 +337,7 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 	 * Run get_taxable_address() on the integration under test.
 	 *
 	 * @param string $location_type Location type.
-	 * @return array
+	 * @return mixed The filtered taxable address.
 	 */
 	private function get_taxable_address( $location_type ) {
 		$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'get_taxable_address' );
@@ -381,7 +381,7 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 	}
 
 	/**
-	 * @testdox Should answer the estimate and local pickup with one TaxJar lookup, as they ask about the same address.
+	 * @testdox Should answer the estimate and local pickup with one TaxJar lookup when shipping is free, as they then send the same request.
 	 */
 	public function test_guest_estimate_and_local_pickup_share_one_lookup() {
 		$this->enable_core_estimate();
@@ -410,12 +410,12 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 	}
 
 	/**
-	 * @testdox Should match the store when WooCommerce formats the store postcode and the city casing differs.
+	 * @testdox Should match the store when WooCommerce formats the store postcode.
 	 *
 	 * WooCommerce formats the postcode it fills in (wc_format_postcode()), while the store
 	 * settings keep it as the merchant typed it.
 	 */
-	public function test_estimate_matches_the_store_across_postcode_format_and_city_case() {
+	public function test_estimate_matches_the_store_across_postcode_format() {
 		update_option( 'woocommerce_default_country', 'GB' );
 		update_option( 'woocommerce_store_postcode', 'sw1a1aa' );
 		update_option( 'woocommerce_store_city', 'london' );
@@ -424,6 +424,21 @@ class WP_Test_WC_Connect_TaxJar_Base_Location_Estimate extends WC_Unit_Test_Case
 		$this->enable_core_estimate();
 
 		$this->assertSame( array( 'GB', '', 'SW1A 1AA', 'london', '10 Downing St' ), $this->get_taxable_address( 'shipping' ) );
+	}
+
+	/**
+	 * @testdox Should return a non-array taxable address from another filter unchanged.
+	 */
+	public function test_estimate_leaves_a_non_array_address_unchanged() {
+		$this->enable_core_estimate();
+		$not_an_array = static function () {
+			return 'not-an-address';
+		};
+		add_filter( 'woocommerce_customer_taxable_address', $not_an_array, 20 );
+
+		$this->assertSame( 'not-an-address', $this->get_taxable_address( 'shipping' ) );
+
+		remove_filter( 'woocommerce_customer_taxable_address', $not_an_array, 20 );
 	}
 
 	/**

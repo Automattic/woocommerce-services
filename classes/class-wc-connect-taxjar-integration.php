@@ -1821,12 +1821,12 @@ class WC_Connect_TaxJar_Integration {
 	 * default customer location "Shop base address", is taxed at the store: a callback on
 	 * `woocommerce_customer_taxable_address` fills in the store postcode and city. It leaves
 	 * the street empty, so TaxJar would be asked about the store's postcode and city
-	 * rather than the store itself, in a request local pickup does not share.
+	 * rather than the store itself.
 	 *
 	 * When the filtered address is the store's country, state, postcode and city, with
 	 * no street, and the shopper entered none of the postcode, city and street, this adds
-	 * the store street. The lookup is then the one local pickup sends: the store's exact
-	 * rate, and one cache entry for both. Any other address is returned as it is.
+	 * the store street. TaxJar then gets the address local pickup sends, so it answers
+	 * the store's exact rate. Any other address is returned as it is.
 	 *
 	 * @param Address $shopper         The shopper's address, before the filter.
 	 * @param mixed   $taxable_address The filtered taxable address.
