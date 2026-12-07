@@ -28,7 +28,81 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 		}
 
 		/**
+		 * Longest message kept in a log entry, in bytes of the original text.
+		 */
+		private const MESSAGE_LIMIT = 65536;
+
+		/**
+		 * Longest context kept in a log entry, in bytes of the original text.
+		 */
+		private const CONTEXT_LIMIT = 8192;
+
+		/**
+		 * Keep logged text on one line and within a length limit.
+		 *
+		 * Messages can carry text from a server, such as an error page, which may hold line
+		 * breaks or be very long. Control characters and the Unicode line breaks (U+0085, U+2028,
+		 * U+2029) are written the way wp_json_encode() writes them (a line break becomes \n), so
+		 * one entry stays one line. Backslashes already in the text are left as they are, so the
+		 * result is for reading, not for decoding back. Text over the limit is cut on a character
+		 * boundary and marked with its length. Text that needs neither is returned as it is.
+		 *
+		 * @param mixed $text  Text to log. Anything that is not a string is returned as it is.
+		 * @param int   $limit Most bytes of the original text to keep.
+		 * @return mixed
+		 */
+		private function clean_for_log( $text, $limit ) {
+			if ( ! is_string( $text ) ) {
+				return $text;
+			}
+
+			$length  = strlen( $text );
+			$is_long = $length > $limit;
+
+			if ( $is_long ) {
+				$text = function_exists( 'mb_strcut' )
+					? mb_strcut( $text, 0, $limit, 'UTF-8' )
+					: substr( $text, 0, $limit );
+			}
+
+			// A map built once keeps this to one pass, however many characters need escaping.
+			$text = strtr( $text, self::get_escape_map() );
+
+			if ( $is_long ) {
+				$text .= sprintf( ' ... [cut, %d bytes]', $length );
+			}
+
+			return $text;
+		}
+
+		/**
+		 * The characters clean_for_log() escapes, each mapped to the text wp_json_encode() writes for it.
+		 *
+		 * Built once from wp_json_encode() itself, so the escaped text cannot differ from it.
+		 *
+		 * @return array
+		 */
+		private static function get_escape_map() {
+			static $map = null;
+
+			if ( null === $map ) {
+				$map        = array();
+				$characters = array_map( 'chr', range( 0, 31 ) );
+				// NEL (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029) in UTF-8.
+				array_push( $characters, "\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9" );
+
+				foreach ( $characters as $character ) {
+					$map[ $character ] = substr( wp_json_encode( $character ), 1, -1 );
+				}
+			}
+
+			return $map;
+		}
+
+		/**
 		 * Format a message with optional context for logging.
+		 *
+		 * Each part is kept on one line and cut when it is too long, see clean_for_log().
 		 *
 		 * @param string|WP_Error $message Either a string message, or WP_Error object.
 		 * @param string          $context Optional. Context for the logged message.
@@ -42,8 +116,10 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 				$formatted_message = $message->get_error_code() . ' ' . $message->get_error_message();
 			}
 
+			$formatted_message = $this->clean_for_log( $formatted_message, self::MESSAGE_LIMIT );
+
 			if ( ! empty( $context ) ) {
-				$formatted_message .= ' (' . $context . ')';
+				$formatted_message .= ' (' . $this->clean_for_log( (string) $context, self::CONTEXT_LIMIT ) . ')';
 			}
 
 			return $formatted_message;

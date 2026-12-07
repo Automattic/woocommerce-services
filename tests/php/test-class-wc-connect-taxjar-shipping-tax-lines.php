@@ -71,13 +71,57 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 				'special_tax_rate'     => 0.0,
 				'state_sales_tax_rate' => 0.06,
 			),
+			// Above 0%: a 0% rate is not stored, so it can't be what a row holds.
 			'shipping_components' => array(
 				'city_tax_rate'        => 0.0,
 				'county_tax_rate'      => 0.0,
 				'special_tax_rate'     => 0.0,
-				'state_sales_tax_rate' => 0.0,
+				'state_sales_tax_rate' => 0.02,
 			),
 			'freight_taxable'     => true,
+		),
+		// Colorado, shipping not taxed. CO answers 2% (the issue's Reduced line), C4 4%.
+		'CO' => array(
+			'store'           => array( 'CO', '80202', 'Denver', '1 Main St' ),
+			'to'              => array( 'CO', '80203', 'Denver' ),
+			'county'          => 'DENVER',
+			'components'      => array(
+				'state_sales_tax_rate' => 0.02,
+			),
+			'freight_taxable' => false,
+		),
+		'C4' => array(
+			'store'           => array( 'CO', '80202', 'Denver', '1 Main St' ),
+			'to'              => array( 'CO', '80203', 'Denver' ),
+			'county'          => 'DENVER',
+			'components'      => array(
+				'state_sales_tax_rate' => 0.04,
+			),
+			'freight_taxable' => false,
+		),
+		// Denver with its several rates: state 2.9%, city 4.81%, special district 1.1%.
+		// Shipping not taxed.
+		'DN' => array(
+			'store'           => array( 'CO', '80202', 'Denver', '1 Main St' ),
+			'to'              => array( 'CO', '80203', 'Denver' ),
+			'county'          => 'DENVER',
+			'components'      => array(
+				'city_tax_rate'        => 0.0481,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.011,
+				'state_sales_tax_rate' => 0.029,
+			),
+			'freight_taxable' => false,
+		),
+		// Not a real place's answer: 4%, and shipping taxed at 4% too.
+		'S4' => array(
+			'store'           => array( 'CO', '80202', 'Denver', '1 Main St' ),
+			'to'              => array( 'CO', '80203', 'Denver' ),
+			'county'          => 'DENVER',
+			'components'      => array(
+				'state_sales_tax_rate' => 0.04,
+			),
+			'freight_taxable' => true,
 		),
 		'NY' => array(
 			'store'           => array( 'NY', '10001', 'New York', '350 5th Ave' ),
@@ -106,6 +150,13 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	 * @var WC_Product[]
 	 */
 	private $products = array();
+
+	/**
+	 * TaxJar requests the mocked integrations got.
+	 *
+	 * @var int
+	 */
+	private $taxjar_requests = 0;
 
 	/**
 	 * Load the classes under test.
@@ -204,6 +255,7 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 
 		$integration->method( 'smartcalcs_cache_request' )->willReturnCallback(
 			function ( $json ) use ( $place, $answers, $item_components ) {
+				++$this->taxjar_requests;
 				if ( ! $answers ) {
 					return false;
 				}
@@ -273,6 +325,13 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 			array( 'woocommerce_order_item_after_calculate_taxes', 'drop_untaxed_order_fee_taxes', 10, 1 ),
 			array( 'woocommerce_order_item_fee_after_calculate_taxes', 'drop_untaxed_order_fee_taxes', 10, 1 ),
 			array( 'woocommerce_order_after_calculate_totals', 'record_no_tax_charged', 20, 2 ),
+			array( 'woocommerce_order_before_calculate_taxes', 'remember_order_calculating_taxes', 5, 2 ),
+			array( 'woocommerce_order_item_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20, 1 ),
+			array( 'woocommerce_order_item_fee_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 20, 1 ),
+			array( 'woocommerce_order_item_shipping_after_calculate_taxes', 'split_negative_fees_by_charged_taxes', 30, 1 ),
+			array( 'woocommerce_order_after_calculate_totals', 'forget_order_calculating_taxes', PHP_INT_MIN, 2 ),
+			array( 'woocommerce_cart_calculate_fees', 'remember_cart_calculating_fees', PHP_INT_MIN, 1 ),
+			array( 'woocommerce_cart_totals_get_fees_from_cart_taxes', 'split_cart_negative_fee_by_charged_taxes', 20, 2 ),
 			array( 'woocommerce_checkout_create_order', 'record_no_tax_charged_at_checkout', 10, 1 ),
 			// Registered by some versions of the fix only.
 			array( 'woocommerce_order_item_shipping_after_calculate_taxes', 'override_order_shipping_taxes', 10, 2 ),
@@ -535,11 +594,11 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	/**
 	 * Shipping taxable at a lower rate than a line in the same lookup. They share the
 	 * Standard rows, and WooCommerce charges shipping what the row holds, so the rows keep
-	 * shipping's 0%. $100 at 6% and $10 at 0% come to $6.00 tax at the cart, at checkout
+	 * shipping's 2%. $100 at 6% and $10 at 2% come to $6.20 tax at the cart, at checkout
 	 * and on Recalculate, which all look the tax up.
 	 *
-	 * A later calculation with no lookup has only the rows, so it taxes the line at 0%
-	 * too: $110 with no tax. That is the trade-off of rows holding shipping's answer.
+	 * A later calculation with no lookup has only the rows, so it taxes the line at 2%
+	 * too: $110 with $2.20 tax. That is the trade-off of rows holding shipping's answer.
 	 */
 	public function test_shipping_taxed_lower_than_a_line_pays_its_own_answer() {
 		// What stores run; configure_tax_settings() writes it on every load.
@@ -550,21 +609,21 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 
 		$this->calculate_cart( array( $this->product() ) );
 		$this->assertEqualsWithDelta( 6.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
-		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+		$this->assertEqualsWithDelta( 0.2, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
 
 		$order = $this->classic_checkout_order();
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Classic checkout shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Classic checkout total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Classic checkout shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Classic checkout total' );
 
 		// Block checkout re-taxes the order it builds from the cart.
 		$order->calculate_totals();
 		$order = wc_get_order( $order->get_id() );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Block checkout shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Block checkout total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Block checkout shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Block checkout total' );
 
 		$order = $this->admin_recalculate( $order, 'XX' );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Recalculate shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Recalculate total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Recalculate shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Recalculate total' );
 
 		// A later request with no lookup, as a REST or app edit can be: only the rows are left.
 		foreach ( $this->hooked as $integration ) {
@@ -573,15 +632,15 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 		$this->hooked = array();
 		$order->calculate_totals();
 		$order = wc_get_order( $order->get_id() );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Shipping tax with no lookup' );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'Line tax with no lookup' );
-		$this->assertEqualsWithDelta( 110.0, (float) $order->get_total(), 0.001, 'Total with no lookup' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Shipping tax with no lookup' );
+		$this->assertEqualsWithDelta( 2.0, (float) $order->get_cart_tax(), 0.001, 'Line tax with no lookup' );
+		$this->assertEqualsWithDelta( 112.2, (float) $order->get_total(), 0.001, 'Total with no lookup' );
 	}
 
 	/**
 	 * A Michigan order has a tax item for the state only. TaxJar answers City, County and
 	 * Special District at 0%, so nothing is taxed under them and the order has no tax
-	 * line saying they applied. A rate row is still written for each.
+	 * line saying they applied. A 0% rate is not stored, so they get no rate row either.
 	 */
 	public function test_michigan_orders_have_no_tax_item_for_taxjar_zero_rate_components() {
 		$this->ship_to( self::$places['MI']['to'] );
@@ -943,9 +1002,9 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * A merchant row at priority 1 is outranked by the City component, so nothing
-	 * is added beside it and the order is taxed as before. Its one tax item is the
-	 * state's: TaxJar answers the other three components at 0%.
+	 * A merchant row at priority 1, where TaxJar answers City at 0%. The 0% City rate is
+	 * not stored, so a 0% row is added beside the merchant's for the town instead, and
+	 * the order is taxed at TaxJar's State rate alone.
 	 */
 	public function test_merchant_rate_at_priority_one_is_unchanged() {
 		$merchant = $this->merchant_state_rate( 'MI', 6, 1 );
@@ -954,12 +1013,14 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 
 		$this->calculate_cart( array( $this->product() ) );
 
-		$this->assertSame( array(), $this->nullified_rate_ids() );
+		$nullified = $this->nullified_rate_ids();
+		$this->assertCount( 1, $nullified );
 		$this->assertEqualsWithDelta( 6.0, (float) WC()->cart->get_cart_contents_tax(), 0.001 );
 		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001 );
 
 		$order = $this->classic_checkout_order();
 		$this->assertNotContains( $merchant, $this->tax_item_rate_ids( $order ) );
+		$this->assertNotContains( $nullified[0], $this->tax_item_rate_ids( $order ) );
 		$this->assertCount( 1, $order->get_taxes() );
 	}
 
@@ -1369,8 +1430,8 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	/**
 	 * Shipping taxable at a lower rate than a line in the same lookup. They share the
 	 * Standard rows, so what a row holds may be the line's rate. Shipping pays TaxJar's
-	 * answer for shipping whichever it holds: $100 at 6% and $10 at 0% are $6.00 tax and
-	 * $116.00 in all.
+	 * answer for shipping whichever it holds: $100 at 6% and $10 at 2% are $6.20 tax and
+	 * $116.20 in all.
 	 *
 	 * @dataProvider data_row_holding_the_line_rate
 	 *
@@ -1402,21 +1463,21 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 		$this->assertEqualsWithDelta( $expected_row_rate, max( array_map( 'floatval', $row_rates ) ), 0.001, 'What the Standard row holds' );
 
 		$this->assertEqualsWithDelta( 6.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
-		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+		$this->assertEqualsWithDelta( 0.2, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
 
 		$order = $this->classic_checkout_order();
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Classic checkout shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Classic checkout total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Classic checkout shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Classic checkout total' );
 
 		// Block checkout re-taxes the order it builds from the cart.
 		$order->calculate_totals();
 		$order = wc_get_order( $order->get_id() );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Block checkout shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Block checkout total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Block checkout shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Block checkout total' );
 
 		$order = $this->admin_recalculate( $order, 'XX' );
-		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Recalculate shipping tax' );
-		$this->assertEqualsWithDelta( 116.0, (float) $order->get_total(), 0.001, 'Recalculate total' );
+		$this->assertEqualsWithDelta( 0.2, (float) $order->get_shipping_tax(), 0.001, 'Recalculate shipping tax' );
+		$this->assertEqualsWithDelta( 116.2, (float) $order->get_total(), 0.001, 'Recalculate total' );
 	}
 
 	/**
@@ -1426,7 +1487,7 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	 */
 	public function data_row_holding_the_line_rate() {
 		return array(
-			'the row holds the answer for shipping' => array( false, 0.0 ),
+			'the row holds the answer for shipping' => array( false, 2.0 ),
 			'the row holds the rate of the line'    => array( true, 6.0 ),
 		);
 	}
@@ -1711,6 +1772,29 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The cart's discount fee is split by the charged tax: the cart is remembered before
+	 * any other fee callback runs, and the split gets the fee as its second argument.
+	 */
+	public function test_init_registers_the_cart_discount_fee_split_hooks() {
+		update_option( 'wc_connect_taxes_enabled', 'yes' );
+
+		$integration = new WC_Connect_TaxJar_Integration(
+			$this->createMock( WC_Connect_API_Client::class ),
+			$this->createMock( WC_Connect_Logger::class ),
+			'https://example.com',
+			$this->createMock( WC_Connect_Tracks::class )
+		);
+		$integration->init();
+
+		$this->assertSame( PHP_INT_MIN, has_action( 'woocommerce_cart_calculate_fees', array( $integration, 'remember_cart_calculating_fees' ) ) );
+		$this->assertSame( 20, has_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', array( $integration, 'split_cart_negative_fee_by_charged_taxes' ) ) );
+
+		global $wp_filter;
+		$callback = $wp_filter['woocommerce_cart_totals_get_fees_from_cart_taxes']->callbacks[20][ _wp_filter_build_unique_id( '', array( $integration, 'split_cart_negative_fee_by_charged_taxes' ), 20 ) ];
+		$this->assertSame( 2, $callback['accepted_args'] );
+	}
+
+	/**
 	 * A lookup that says shipping is taxable without saying at what rate has nothing to
 	 * use, so the table's result stands.
 	 */
@@ -1959,7 +2043,7 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 				if ( $totalling_recurring_cart || WC()->cart !== $cart ) {
 					return $total;
 				}
-				$totalling_recurring_cart = true;
+				$totalling_recurring_cart           = true;
 				$recurring_cart                     = clone $cart;
 				$recurring_cart->recurring_cart_key = 'monthly';
 				$recurring_cart->calculate_totals();
@@ -1978,5 +2062,565 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 		$this->assertGreaterThan( 0, $lookups['failed'], 'The main cart was looked up' );
 		$this->assertEqualsWithDelta( 8.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
 		$this->assertEqualsWithDelta( 0.8, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+	}
+
+	/**
+	 * Michigan does not tax shipping. A $100 product, $10 shipping and a taxable -$10
+	 * discount fee: the cart takes off only the tax that was charged, the product's 6%
+	 * on its share, and classic and block checkout keep the cart's split. Recalculate on
+	 * the unpaid order, with TaxJar's answer, gives the same. A paid order keeps the tax
+	 * it was charged.
+	 */
+	public function test_discount_fee_takes_off_only_charged_tax_on_recalculate_with_taxjar_answer() {
+		$this->ship_to( self::$places['MI']['to'] );
+		$this->hook( $this->taxjar( 'MI' ) );
+		$add_fee = static function ( $cart ) {
+			$cart->add_fee( 'Discount', -10, true );
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fee );
+
+		try {
+			$product = $this->product();
+			$this->calculate_cart( array( $product ) );
+			$fees = array_values( WC()->cart->get_fees() );
+			$this->assertCount( 1, $fees );
+			$cart_fee_tax = (float) $fees[0]->tax;
+			$this->assertEqualsWithDelta( -0.545455, array_sum( array_map( 'floatval', $fees[0]->tax_data ) ), 0.000001, 'Cart fee tax' );
+			$this->assertEqualsWithDelta( 6.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart item tax' );
+			$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001, 'Cart shipping tax' );
+
+			// Block checkout builds a new order from the cart and totals it before it has an id.
+			$customer = WC()->customer;
+			$block    = new WC_Order();
+			$block->set_shipping_country( $customer->get_shipping_country() );
+			$block->set_shipping_state( $customer->get_shipping_state() );
+			$block->set_shipping_postcode( $customer->get_shipping_postcode() );
+			$block->set_shipping_city( $customer->get_shipping_city() );
+			WC()->checkout->create_order_line_items( $block, WC()->cart );
+			WC()->checkout->create_order_fee_lines( $block, WC()->cart );
+			WC()->checkout->create_order_shipping_lines( $block, WC()->session->get( 'chosen_shipping_methods' ), WC()->shipping()->get_packages() );
+			$block->calculate_totals();
+			$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $block->get_fees() )[0]->get_total_tax(), 0.001, 'Block checkout keeps the cart\'s split' );
+
+			$order = $this->classic_checkout_order();
+			$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $order->get_fees() )[0]->get_total_tax(), 0.001, 'Classic checkout keeps the cart\'s split' );
+
+			$this->calculate_cart( array( $product ) );
+			$paid = $this->classic_checkout_order();
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fee );
+		}
+
+		// The order costs $110 and was charged $6.00, all on the product: the fee takes
+		// off -10 x 6 / 110 = -0.545455. The shipping's share was charged nothing.
+		// Tax 6.00 - 0.55 = 5.45; total 100 + 10 - 10 + 5.45.
+		$order     = $this->admin_recalculate( $order, 'MI' );
+		$fee_taxes = array_values( $order->get_fees() )[0]->get_taxes()['total'];
+		$this->assertEqualsWithDelta( -0.545455, array_sum( array_map( 'floatval', $fee_taxes ) ), 0.000001, 'Fee tax after Recalculate' );
+		$this->assertEqualsWithDelta( 5.45, (float) $order->get_total_tax(), 0.001, 'Order tax after Recalculate' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001, 'Shipping tax after Recalculate' );
+		$this->assertEqualsWithDelta( 105.45, (float) $order->get_total(), 0.001, 'Order total after Recalculate' );
+
+		// Paid: the tax it was charged at checkout stays.
+		$paid->set_status( 'processing' );
+		$paid->save();
+		$charged = (float) $paid->get_total_tax();
+		$paid    = $this->admin_recalculate( $paid, 'MI' );
+		$this->assertEqualsWithDelta( $cart_fee_tax, (float) array_values( $paid->get_fees() )[0]->get_total_tax(), 0.001, 'Paid order: the fee keeps its tax' );
+		$this->assertEqualsWithDelta( $charged, (float) $paid->get_total_tax(), 0.001, 'Paid order: the tax stays' );
+	}
+
+	// -------------------------------------------------------------------------
+	// WOOTAX-471: a discount fee at checkout takes off only the tax the cart's items
+	// were charged, as Recalculate and the REST edit do.
+	// The cart, the classic and block checkout orders and Recalculate give the same.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * A product at a price, in a tax class.
+	 *
+	 * @param string $price     Price.
+	 * @param string $tax_class Tax class slug.
+	 * @return WC_Product
+	 */
+	private function priced_product( $price, $tax_class = '' ) {
+		$product = WC_Helper_Product::create_simple_product();
+		$product->set_regular_price( $price );
+		$product->set_tax_class( $tax_class );
+		$product->save();
+		$this->products[] = $product;
+
+		return $product;
+	}
+
+	/**
+	 * Taxes by rate id, rounded to 6 places, without $0 entries.
+	 *
+	 * @param array $taxes Taxes by rate id.
+	 * @return array
+	 */
+	private static function rounded_taxes( $taxes ) {
+		$out = array();
+		foreach ( (array) $taxes as $rate_id => $tax ) {
+			if ( 0.0 !== round( (float) $tax, 6 ) ) {
+				$out[ (int) $rate_id ] = round( (float) $tax, 6 );
+			}
+		}
+		ksort( $out );
+
+		return $out;
+	}
+
+	/**
+	 * The first negative fee's taxes, and the tax and total, of an order.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array{fee: array, tax: float, total: float}
+	 */
+	private static function order_discount_result( $order ) {
+		foreach ( $order->get_fees() as $fee ) {
+			if ( (float) $fee->get_total() < 0 ) {
+				return array(
+					'fee'   => self::rounded_taxes( $fee->get_taxes()['total'] ?? array() ),
+					'tax'   => round( (float) $order->get_total_tax(), 2 ),
+					'total' => round( (float) $order->get_total(), 2 ),
+				);
+			}
+		}
+
+		return array();
+	}
+
+	/**
+	 * Run a cart with fees through the cart, classic checkout, block checkout and
+	 * Recalculate (TaxJar answering again), and give each one's discount fee taxes, tax
+	 * and total, and the TaxJar requests each step made.
+	 *
+	 * @param string       $state    Key of self::$places.
+	 * @param WC_Product[] $products Products.
+	 * @param array        $fees     [ name, amount, taxable ] in the order they are added.
+	 * @param string[]     $coupons  Optional: coupon codes to apply to the cart too.
+	 * @return array
+	 */
+	private function discount_fee_on_every_path( $state, array $products, array $fees, array $coupons = array() ) {
+		$this->ship_to( self::$places[ $state ]['to'] );
+		$this->hook( $this->taxjar( $state ) );
+		$add_fees = static function ( $cart ) use ( $fees ) {
+			foreach ( $fees as list( $name, $amount, $taxable ) ) {
+				$cart->add_fee( $name, $amount, $taxable );
+			}
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+
+		$results  = array();
+		$requests = array();
+
+		// WooCommerce's order split warns when no line is in the shipping's class
+		// (woocommerce/woocommerce#71373); it still taxes the order.
+		$previous = set_error_handler( // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Test only.
+			static function ( $errno, $errstr, $errfile, $errline ) use ( &$previous ) {
+				if ( E_WARNING === $errno && 'Undefined array key ""' === $errstr && 'class-wc-order-item-fee.php' === basename( $errfile ) ) {
+					return true;
+				}
+
+				return $previous ? $previous( $errno, $errstr, $errfile, $errline ) : false;
+			}
+		);
+		try {
+			$this->taxjar_requests = 0;
+			$this->calculate_cart( $products );
+			if ( $coupons ) {
+				foreach ( $coupons as $code ) {
+					$this->assertTrue( WC()->cart->apply_coupon( $code ), "the coupon {$code} applies" );
+				}
+				WC()->cart->calculate_totals();
+			}
+			$requests['cart'] = $this->taxjar_requests;
+			foreach ( WC()->cart->get_fees() as $fee ) {
+				if ( (float) $fee->total < 0 ) {
+					$results['cart'] = array(
+						'fee'   => self::rounded_taxes( $fee->tax_data ),
+						'tax'   => round( (float) WC()->cart->get_total_tax(), 2 ),
+						'total' => round( (float) WC()->cart->get_total( 'edit' ), 2 ),
+					);
+				}
+			}
+
+			// Block checkout makes the order from the cart and totals it before it has an id.
+			$this->taxjar_requests = 0;
+			$customer              = WC()->customer;
+			$block                 = new WC_Order();
+			$block->set_shipping_country( $customer->get_shipping_country() );
+			$block->set_shipping_state( $customer->get_shipping_state() );
+			$block->set_shipping_postcode( $customer->get_shipping_postcode() );
+			$block->set_shipping_city( $customer->get_shipping_city() );
+			$block->set_billing_country( $customer->get_billing_country() );
+			$block->set_billing_state( $customer->get_billing_state() );
+			$block->set_billing_postcode( $customer->get_billing_postcode() );
+			$block->set_billing_city( $customer->get_billing_city() );
+			WC()->checkout->create_order_line_items( $block, WC()->cart );
+			WC()->checkout->create_order_fee_lines( $block, WC()->cart );
+			WC()->checkout->create_order_shipping_lines( $block, WC()->session->get( 'chosen_shipping_methods' ), WC()->shipping()->get_packages() );
+			$block->calculate_totals();
+			$results['block']  = self::order_discount_result( $block );
+			$requests['block'] = $this->taxjar_requests;
+
+			$this->taxjar_requests = 0;
+			$order                 = $this->classic_checkout_order();
+			$results['classic']    = self::order_discount_result( $order );
+			$requests['classic']   = $this->taxjar_requests;
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		}
+
+		try {
+			$this->assertFalse( $order->is_paid(), 'The checkout order is unpaid' );
+			$this->taxjar_requests   = 0;
+			$results['recalculate']  = self::order_discount_result( $this->admin_recalculate( $order, $state ) );
+			$requests['recalculate'] = $this->taxjar_requests;
+		} finally {
+			restore_error_handler();
+		}
+
+		return array( $results, $requests );
+	}
+
+	/**
+	 * Assert every path gave the same discount fee taxes, tax and total.
+	 *
+	 * @param array $results  What discount_fee_on_every_path() gave.
+	 * @param array $expected [ fee taxes by rate id, tax, total ].
+	 */
+	private function assert_same_on_every_path( array $results, array $expected ) {
+		list( $fee, $tax, $total ) = $expected;
+		foreach ( array( 'cart', 'block', 'classic', 'recalculate' ) as $path ) {
+			$this->assertArrayHasKey( $path, $results, "$path: no discount fee" );
+			$this->assertEqualsWithDelta( $fee, $results[ $path ]['fee'], 0.000001, "$path: discount fee taxes" );
+			$this->assertEqualsWithDelta( $tax, $results[ $path ]['tax'], 0.001, "$path: total tax" );
+			$this->assertEqualsWithDelta( $total, $results[ $path ]['total'], 0.001, "$path: total" );
+		}
+	}
+
+	/**
+	 * The rate id the cart's lines were charged at (one rate).
+	 *
+	 * @return int
+	 */
+	private static function cart_line_rate_id() {
+		$ids = array_keys( WC()->cart->get_cart_contents_taxes() );
+		return (int) reset( $ids );
+	}
+
+	/**
+	 * @testdox WOOTAX-471 at checkout: a $20 Reduced line at 2%, $10 untaxed shipping, a Standard 6% row and a -$10 fee: the fee takes off only -0.133333 at 2%, $20.27, on the cart, both checkouts and Recalculate.
+	 *
+	 * @testWith [""]
+	 *           ["inherit"]
+	 *
+	 * @param string $shipping_tax_class The woocommerce_shipping_tax_class option.
+	 */
+	public function test_checkout_discount_fee_takes_off_only_charged_tax_without_line_in_shipping_class( $shipping_tax_class ) {
+		update_option( 'woocommerce_shipping_tax_class', $shipping_tax_class );
+		$standard = $this->merchant_state_rate( 'CO', 6, 1 );
+		WC_Tax::_update_tax_rate( $standard, array( 'tax_rate_shipping' => 0 ) );
+
+		list( $results, $requests ) = $this->discount_fee_on_every_path( 'CO', array( $this->priced_product( '20', 'reduced-rate' ) ), array( array( 'Discount', -10, true ) ) );
+		$reduced                    = self::cart_line_rate_id();
+		$this->assertNotSame( $standard, $reduced );
+
+		// The order costs $30; the line's -$6.666667 share at the 2% it paid: -0.133333.
+		// The untaxed shipping's share takes nothing off. Tax 0.40 - 0.13; 20 + 0.27.
+		$this->assert_same_on_every_path( $results, array( array( $reduced => -0.133333 ), 0.27, 20.27 ) );
+		$this->assertSame( 0, $requests['block'] + $requests['classic'], 'checkout asks TaxJar nothing more' );
+	}
+
+	/**
+	 * @testdox WOOTAX-453 at checkout: a $20 Standard line at 4% and $10 untaxed shipping: a -$10 fee takes off -0.266667, $20.53, on the cart, both checkouts and Recalculate.
+	 */
+	public function test_checkout_discount_fee_takes_off_only_charged_tax_beside_untaxed_shipping() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+
+		list( $results, $requests ) = $this->discount_fee_on_every_path( 'C4', array( $this->priced_product( '20' ) ), array( array( 'Discount', -10, true ) ) );
+		$rate                       = self::cart_line_rate_id();
+
+		$this->assert_same_on_every_path( $results, array( array( $rate => -0.266667 ), 0.53, 20.53 ) );
+		$this->assertSame( 0, $requests['block'] + $requests['classic'], 'checkout asks TaxJar nothing more' );
+	}
+
+	/**
+	 * @testdox A discount fee added before a taxable $5 fee counts that fee's tax at checkout, as Recalculate does: -10 x (0.80 + 0.20) / 35 = -0.285714, $25.71.
+	 */
+	public function test_checkout_discount_fee_counts_a_positive_fee_added_after_it() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+
+		list( $results ) = $this->discount_fee_on_every_path(
+			'C4',
+			array( $this->priced_product( '20' ) ),
+			array(
+				array( 'Discount', -10, true ),
+				array( 'Handling', 5, true ),
+			)
+		);
+		$rate            = self::cart_line_rate_id();
+
+		$this->assert_same_on_every_path( $results, array( array( $rate => -0.285714 ), 0.71, 25.71 ) );
+	}
+
+	/**
+	 * The rate ids the cart's lines were charged at, by the row's percent ('2.9000').
+	 *
+	 * @return int[]
+	 */
+	private static function cart_line_rate_ids_by_percent() {
+		$ids = array();
+		foreach ( array_keys( WC()->cart->get_cart_contents_taxes() ) as $rate_id ) {
+			$row                              = WC_Tax::_get_tax_rate( $rate_id );
+			$ids[ (string) $row['tax_rate'] ] = (int) $rate_id;
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * @testdox A $40 line taxed at Denver's state 2.9%, city 4.81% and special district 1.1%, $10 untaxed shipping and a -$10 fee: each rate is taken off in proportion, $42.82, on the cart, both checkouts and Recalculate.
+	 */
+	public function test_checkout_discount_fee_takes_each_of_several_rates_off_in_proportion() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+
+		list( $results ) = $this->discount_fee_on_every_path( 'DN', array( $this->priced_product( '40' ) ), array( array( 'Discount', -10, true ) ) );
+		$ids             = self::cart_line_rate_ids_by_percent();
+		$this->assertSame( array( '1.1000', '2.9000', '4.8100' ), self::sorted_keys( $ids ), 'the line pays three rates' );
+
+		// The line pays 1.16, 1.924 and 0.44; the order costs $50. Each rate gives up
+		// -10 / 50 of it: -0.232, -0.3848, -0.088. The untaxed shipping's share takes
+		// nothing off. Tax 1.16 + 1.92 + 0.44 - 0.23 - 0.38 - 0.09 = 2.82; 40 + 2.82.
+		$this->assert_same_on_every_path(
+			$results,
+			array(
+				array(
+					$ids['2.9000'] => -0.232,
+					$ids['4.8100'] => -0.3848,
+					$ids['1.1000'] => -0.088,
+				),
+				2.82,
+				42.82,
+			)
+		);
+	}
+
+	/**
+	 * Array keys, sorted.
+	 *
+	 * @param array $values Array.
+	 * @return array
+	 */
+	private static function sorted_keys( array $values ) {
+		$keys = array_map( 'strval', array_keys( $values ) );
+		sort( $keys );
+
+		return $keys;
+	}
+
+	/**
+	 * @testdox When a plugin has the cart tax a discount before a fee that adds, and leaves that fee untaxed, the discount counts the fee as untaxed, not at the rate table's rate.
+	 */
+	public function test_cart_discount_fee_counts_the_tax_a_later_fee_is_charged_not_the_rate_table() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees = static function ( $cart ) {
+			$cart->add_fee( 'Discount', -10, true );
+			$cart->add_fee( 'Handling', 5, true );
+		};
+		// WooCommerce sorts the fees that add first; here a plugin keeps the order they came in.
+		$discount_first = static function ( $order, $a ) {
+			return 'Discount' === $a->name ? -1 : 1;
+		};
+		$untax_handling = static function ( $taxes, $fee ) {
+			return 'Handling' === ( $fee->object->name ?? '' ) ? array() : $taxes;
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		add_filter( 'woocommerce_sort_fees_callback', $discount_first, 10, 2 );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $untax_handling, 15, 2 );
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+			$this->assertSame( array( 'Discount', 'Handling' ), array_values( wp_list_pluck( WC()->cart->get_fees(), 'name' ) ), 'the discount is taxed first' );
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+			remove_filter( 'woocommerce_sort_fees_callback', $discount_first, 10 );
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $untax_handling, 15 );
+		}
+
+		$rate     = self::cart_line_rate_id();
+		$discount = null;
+		foreach ( WC()->cart->get_fees() as $fee ) {
+			if ( 'Discount' === $fee->name ) {
+				$discount = $fee;
+			}
+		}
+		$this->assertNotNull( $discount );
+
+		// Charged: 0.80 on the $20 line; the $10 shipping and the $5 handling fee nothing.
+		// -10 x 0.80 / 35 = -0.228571. The table's 4% for the handling fee would make it
+		// -10 x 1.00 / 35 = -0.285714. Tax 0.80 - 0.23 = 0.57; total 20 + 10 - 10 + 5 + 0.57.
+		$this->assertEqualsWithDelta( array( $rate => -0.228571 ), self::rounded_taxes( $discount->tax_data ), 0.000001, 'the discount fee taxes' );
+		$this->assertEqualsWithDelta( -0.23, (float) $discount->tax, 0.001, 'the discount fee tax' );
+		$this->assertEqualsWithDelta( 0.57, (float) WC()->cart->get_total_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 25.57, (float) WC()->cart->get_total( 'edit' ), 0.001, 'cart total' );
+	}
+
+	/**
+	 * Run a cart with a fixed cart coupon through the cart, classic checkout and
+	 * Recalculate, and give each one's tax and total.
+	 *
+	 * @param string       $state    Key of self::$places.
+	 * @param WC_Product[] $products Products.
+	 * @param string       $amount   Coupon amount.
+	 * @param array        $meta     Optional: more coupon settings.
+	 * @return array
+	 */
+	private function coupon_on_every_path( $state, array $products, $amount, array $meta = array() ) {
+		$this->ship_to( self::$places[ $state ]['to'] );
+		$this->hook( $this->taxjar( $state ) );
+		$coupon = WC_Helper_Coupon::create_coupon(
+			'take' . $amount,
+			array_merge(
+				array(
+					'discount_type' => 'fixed_cart',
+					'coupon_amount' => $amount,
+				),
+				$meta
+			)
+		);
+
+		$results = array();
+		try {
+			$this->calculate_cart( $products );
+			$this->assertTrue( WC()->cart->apply_coupon( $coupon->get_code() ), 'the coupon applies' );
+			WC()->cart->calculate_totals();
+			$results['cart'] = array(
+				'tax'   => round( (float) WC()->cart->get_total_tax(), 2 ),
+				'total' => round( (float) WC()->cart->get_total( 'edit' ), 2 ),
+			);
+
+			$order              = $this->classic_checkout_order();
+			$results['classic'] = array(
+				'tax'   => round( (float) $order->get_total_tax(), 2 ),
+				'total' => round( (float) $order->get_total(), 2 ),
+			);
+
+			$order                  = $this->admin_recalculate( $order, $state );
+			$results['recalculate'] = array(
+				'tax'   => round( (float) $order->get_total_tax(), 2 ),
+				'total' => round( (float) $order->get_total(), 2 ),
+			);
+		} finally {
+			WC()->cart->remove_coupons();
+			$coupon->delete( true );
+			foreach ( $this->hooked as $hooked ) {
+				$this->unhook( $hooked );
+			}
+			$this->hooked = array();
+		}
+
+		return $results;
+	}
+
+	/**
+	 * @testdox A $10 coupon and a -$10 fee give the same tax when the shipping is taxed at the line's rate: $20 line and $10 shipping at 4%, $20.80 on the cart, classic checkout and Recalculate.
+	 */
+	public function test_coupon_and_discount_fee_give_the_same_tax_when_shipping_is_taxed_alike() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$product = $this->priced_product( '20' );
+
+		// Coupon: the line costs $10 and pays 0.40, the shipping 0.40. Tax 0.80; 20.80.
+		$coupon = $this->coupon_on_every_path( 'S4', array( $product ), '10' );
+		// Fee: charged 0.80 + 0.40 on $30: -10 x 1.20 / 30 = -0.40. Tax 0.80; 20.80.
+		list( $fee ) = $this->discount_fee_on_every_path( 'S4', array( $product ), array( array( 'Discount', -10, true ) ) );
+
+		foreach ( array( 'cart', 'classic', 'recalculate' ) as $path ) {
+			$this->assertEqualsWithDelta( 0.80, $coupon[ $path ]['tax'], 0.001, "$path: coupon tax" );
+			$this->assertEqualsWithDelta( 20.80, $coupon[ $path ]['total'], 0.001, "$path: coupon total" );
+			$this->assertEqualsWithDelta( $coupon[ $path ]['tax'], $fee[ $path ]['tax'], 0.001, "$path: the fee's tax is the coupon's" );
+			$this->assertEqualsWithDelta( $coupon[ $path ]['total'], $fee[ $path ]['total'], 0.001, "$path: the fee's total is the coupon's" );
+		}
+	}
+
+	/**
+	 * @testdox A $10 coupon takes money off only the $20 line, a -$10 fee off the line and the $10 untaxed shipping: tax 0.40 and $20.40 with the coupon, 0.53 and $20.53 with the fee, on the cart, classic checkout and Recalculate.
+	 */
+	public function test_coupon_discounts_only_the_line_so_its_tax_differs_from_a_fee_beside_untaxed_shipping() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$product = $this->priced_product( '20' );
+
+		// Coupon: the line costs $10 and pays 4%, 0.40; the shipping pays none. 20.40.
+		$coupon = $this->coupon_on_every_path( 'C4', array( $product ), '10' );
+		// Fee: shared by value, -6.67 off the line and -3.33 off the shipping:
+		// -10 x 0.80 / 30 = -0.266667. Tax 0.53; 20.53 (WOOTAX-453's case).
+		list( $fee ) = $this->discount_fee_on_every_path( 'C4', array( $product ), array( array( 'Discount', -10, true ) ) );
+
+		foreach ( array( 'cart', 'classic', 'recalculate' ) as $path ) {
+			$this->assertEqualsWithDelta( 0.40, $coupon[ $path ]['tax'], 0.001, "$path: coupon tax" );
+			$this->assertEqualsWithDelta( 20.40, $coupon[ $path ]['total'], 0.001, "$path: coupon total" );
+			$this->assertEqualsWithDelta( 0.53, $fee[ $path ]['tax'], 0.001, "$path: fee tax" );
+			$this->assertEqualsWithDelta( 20.53, $fee[ $path ]['total'], 0.001, "$path: fee total" );
+		}
+	}
+
+	/**
+	 * @testdox A $10 coupon that allows free shipping and a -$10 fee with free shipping give the same tax: a $20 line at 4% and $0 shipping, $10.40 on the cart, classic checkout and Recalculate.
+	 */
+	public function test_free_shipping_coupon_and_discount_fee_give_the_same_tax() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		// Free shipping that a coupon unlocks. "Allow free shipping" on a coupon only makes
+		// this method available: the shipping costs $0, it is not discounted.
+		update_option(
+			'woocommerce_free_shipping_settings',
+			array(
+				'enabled'      => 'yes',
+				'title'        => 'Free shipping',
+				'availability' => 'all',
+				'countries'    => '',
+				'requires'     => 'coupon',
+				'min_amount'   => '',
+			)
+		);
+		WC()->shipping()->load_shipping_methods();
+		// Choose it whenever it is offered, as a customer with the coupon does.
+		$choose_free = static function () {
+			WC()->session->set( 'chosen_shipping_methods', array( 'legacy_free_shipping' ) );
+		};
+		add_action( 'woocommerce_before_calculate_totals', $choose_free );
+		$product = $this->priced_product( '20' );
+
+		try {
+			// Coupon: the line costs $10 and pays 0.40; the shipping is $0. 10.40.
+			$coupon = $this->coupon_on_every_path( 'C4', array( $product ), '10', array( 'free_shipping' => 'yes' ) );
+
+			// Fee: a $0 coupon unlocks the free shipping. Charged 0.80 on $20:
+			// -10 x 0.80 / 20 = -0.40. Tax 0.40; 20 - 10 + 0.40 = 10.40.
+			$unlock      = WC_Helper_Coupon::create_coupon(
+				'freeship',
+				array(
+					'coupon_amount' => '0',
+					'free_shipping' => 'yes',
+				)
+			);
+			list( $fee ) = $this->discount_fee_on_every_path( 'C4', array( $product ), array( array( 'Discount', -10, true ) ), array( $unlock->get_code() ) );
+			$shipping    = (float) WC()->cart->get_shipping_total();
+		} finally {
+			remove_action( 'woocommerce_before_calculate_totals', $choose_free );
+			WC()->cart->remove_coupons();
+			delete_option( 'woocommerce_free_shipping_settings' );
+			WC()->shipping()->load_shipping_methods();
+		}
+
+		$this->assertEqualsWithDelta( 0.0, $shipping, 0.001, 'the shipping is free' );
+		foreach ( array( 'cart', 'classic', 'recalculate' ) as $path ) {
+			$this->assertEqualsWithDelta( 0.40, $coupon[ $path ]['tax'], 0.001, "$path: coupon tax" );
+			$this->assertEqualsWithDelta( 10.40, $coupon[ $path ]['total'], 0.001, "$path: coupon total" );
+			$this->assertEqualsWithDelta( $coupon[ $path ]['tax'], $fee[ $path ]['tax'], 0.001, "$path: the fee's tax is the coupon's" );
+			$this->assertEqualsWithDelta( $coupon[ $path ]['total'], $fee[ $path ]['total'], 0.001, "$path: the fee's total is the coupon's" );
+		}
 	}
 }

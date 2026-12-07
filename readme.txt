@@ -5,8 +5,8 @@ Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
 Tested up to: 7.2
-WC requires at least: 11.1
-WC tested up to: 11.3
+WC requires at least: 11.2
+WC tested up to: 11.4
 Stable tag: 3.7.7
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -80,13 +80,21 @@ This plugin relies on the following external services:
 * Fix   - Send TaxJar product tax codes that contain a letter, such as 81162000A0000 for software as a service (SaaS), when a tax class name ends with one. They were not sent, so these products were taxed at the general rate. The code is sent in upper case, as TaxJar lists it. Codes of 5 or 8 digits, such as 31000, work as before. Any other number at the end of a tax class name, such as the 2 in "Rate 2", is no longer sent to TaxJar, which did not use it.
 * Fix   - Tax the products of a local pickup order at the store address when Recalculate is pressed on the order screen, as WooCommerce taxes the rest of the order. They were taxed at the customer's address, so an order with a discount fee could mix two rates and end up with the wrong tax. The same applies when taxes are based on the store address. A Block checkout pickup order is taxed at its pickup location.
 * Fix   - Stop adding $0 tax lines to orders and subscriptions for taxes that did not apply, such as "City Tax 0%" on a Michigan order or "State Tax 4%" with $0 on clothing under $110 in New York. Tax records showed a rate that was not charged. The tax charged at checkout does not change. On an unpaid order, a line that was $0 and gets an amount, or an item added to an order that was charged no tax, is now looked up with the tax service. A line discounted to $0 no longer records the tax it had before the discount, so the order's discount tax for that line is $0. Orders placed before this update keep their tax lines.
-* Fix   - Tax a discount added as a negative fee the way WooCommerce does when an unpaid order is edited through the REST API or the WooCommerce app. A new or changed discount fee, or one made taxable, now takes tax off each tax class by its share of the order, instead of taking the full rate off the whole discount, which left the order with too little tax.
+* Fix   - Take only the tax the order was charged off a taxable discount added as a negative fee: in the cart, at classic and block checkout, with Recalculate on the order screen, and when an unpaid order is created or edited through the REST API or the WooCommerce app, also when its address changes and the tax service is asked again. Before, its share of untaxed shipping, of an exempt product, or of a rate the order was not charged at also took tax off, which left the order with too little tax. The cart, checkout and a later Recalculate now give the same total, and an order charged no tax no longer goes below $0. A discount bigger than the order takes off no more tax than the order was charged. Paid orders keep the tax they were charged. No extra tax service request is made.
 * Fix   - Ask the tax service again for an order whose last tax lookup got no answer, whether at checkout, on Recalculate or when the order was edited through the REST API or the WooCommerce app, as long as the order has no payment date and no shipment marked fulfilled. Until then the order screen shows "Tax not calculated" in the order totals, and the order's next recalculation, and the customer's payment through the order's payment link, get its tax from the tax service, instead of keeping the $0 tax or the saved rates the failed lookup left. If the tax service still does not answer when the customer pays, the payment goes ahead with the order's current tax and the order gets a note. While the tax service does not answer, the payment page waits for it at most as long as a cart step (10 seconds, which the wc_services_cart_tax_lookup_timeout filter changes) and asks again at most once a minute per order, and the payment waits as long as placing an order does. A subscription whose renewal price got no answer at checkout no longer records that no tax was charged, and is looked up again when it renews. An order with a payment date or a fulfilled shipment keeps the tax it was charged.
 * Fix   - Ask the tax service for the tax of an order edited through the REST API, the WooCommerce app or code when the edit changes what the tax is based on: a line's amount or quantity, an item, fee or shipping added or removed, or a tax class, as long as the order has no payment date and no shipment marked fulfilled. The rates saved on the order were reused before, which gave the wrong tax where the rate depends on the amount, such as clothing over $110 in New York, and no tax for an item in another tax class or for added shipping. A save that changes none of these keeps the tax as it is, and an order with a payment date or a fulfilled shipment keeps the tax it was charged.
 * Fix   - Keep each saved tax rate under the name of its own tax when the tax service lists the taxes in another order. A city tax could show on orders and in Analytics as "Special Tax", and a cart with two items could save one tax in two rates, so an order taxed from the saved rates, such as a REST API order or one placed while the tax service was down, was charged that tax twice.
+* Fix   - Stop an exempt order from lowering the tax rates saved for its address. A rate the tax service answers at 0% is no longer saved, so an order taxed from the saved rates later, for example while the tax service is down, pays the last rate above 0% saved for the address instead of no tax.
+* Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Load less data on every request: the saved service data (about 70 KB) is no longer autoloaded.
+* Fix   - Saving only some shipping label settings, as the WooCommerce mobile apps do, no longer resets the others to their defaults.
+* Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
+* Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
+* Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
+* Tweak - WooCommerce 11.4 Compatibility.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
