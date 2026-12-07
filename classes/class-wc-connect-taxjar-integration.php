@@ -6339,6 +6339,13 @@ class WC_Connect_TaxJar_Integration {
 	 * this plugin's own callbacks must not change a discount fee's taxes between these
 	 * hooks. The next calculation splits every fee afresh.
 	 *
+	 * Any change counts, rounding too. WooCommerce taxes the fees before the shipping, so
+	 * the split made when a discount fee is taxed still uses the shipping's old taxes. A
+	 * later callback that only rounds that fee's taxes keeps this early split, and the
+	 * shipping's hook then leaves the fee alone: on a Recalculate that first taxes the
+	 * shipping, the fee takes off less than the last split would. That is intended: a
+	 * later callback has the final say.
+	 *
 	 * Not on an order this plugin re-taxes once the totals are calculated (a REST or
 	 * programmatic edit, see preserve_order_taxes_on_recalculation()): that splits the
 	 * fee the same way, from the order's recorded rates.
@@ -6396,6 +6403,10 @@ class WC_Connect_TaxJar_Integration {
 	 * alone once (false) stays alone for the rest of the calculation, even when its taxes
 	 * later match again. A fee the split has not given taxes yet in this calculation can
 	 * be split. Only checks: the caller marks a changed fee false.
+	 *
+	 * Any difference is a change, also one that only rounds the taxes: such a fee keeps
+	 * the split it was rounded from, even one made before the shipping or a later fee was
+	 * taxed. That is intended: a later callback has the final say.
 	 *
 	 * @param array      $written The taxes the split last gave each fee, false for a fee
 	 *                            left alone, by key.
@@ -6469,6 +6480,11 @@ class WC_Connect_TaxJar_Integration {
 	 * next fee is taxed, or any other code (see keeps_last_split()). So this plugin's own
 	 * callbacks must not change a discount fee's taxes between these filters. The next
 	 * cart total splits every fee afresh.
+	 *
+	 * Any change counts, rounding too: a later callback that only rounds a discount's
+	 * taxes keeps the split made when that discount was taxed, before the fees taxed after
+	 * it, and the filter leaves it alone when they are. That is intended: a later callback
+	 * has the final say.
 	 *
 	 * @internal Hooked to woocommerce_cart_totals_get_fees_from_cart_taxes.
 	 *

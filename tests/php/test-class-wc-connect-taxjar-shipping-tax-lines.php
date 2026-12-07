@@ -2751,6 +2751,97 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Kept on purpose (review of #3119, decision D-1 a): any change a later callback makes
+	 * to a discount fee's taxes stands, rounding too, even when it keeps a split made
+	 * before the shipping was taxed. A later callback has the final say.
+	 *
+	 * @testdox WOOTAX-489: on Recalculate of a new order, a plugin that only rounds the discount fees' taxes (priority 25 on the fee hook) keeps the second at the split made before the shipping was taxed: -0.13, not -0.20; tax 0.95, $22.95.
+	 */
+	public function test_recalculate_keeps_a_discount_fee_a_later_callback_only_rounded_at_the_split_before_the_shipping() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		list( $state, $postcode, $city ) = self::$places['S4']['to'];
+
+		$order = new WC_Order();
+		$order->set_status( 'pending' );
+		$order->add_product( $this->priced_product( '20' ), 1 );
+		foreach ( array( 'billing', 'shipping' ) as $type ) {
+			$order->{"set_{$type}_country"}( 'US' );
+			$order->{"set_{$type}_state"}( $state );
+			$order->{"set_{$type}_postcode"}( $postcode );
+			$order->{"set_{$type}_city"}( $city );
+			$order->{"set_{$type}_address_1"}( '1 Test St' );
+		}
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '10' );
+		$order->add_item( $shipping );
+		$discounts = array(
+			'First'  => '-3',
+			'Second' => '-5',
+		);
+		foreach ( $discounts as $name => $amount ) {
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( $name );
+			$fee->set_amount( $amount );
+			$fee->set_total( $amount );
+			$fee->set_tax_status( 'taxable' );
+			$order->add_item( $fee );
+		}
+		$order->save();
+		$this->assertFalse( $order->is_paid(), 'The new order is unpaid' );
+		foreach ( $order->get_shipping_methods() as $line ) {
+			$this->assertSame( array(), self::rounded_taxes( $line->get_taxes()['total'] ?? array() ), 'the shipping has no tax before the Recalculate' );
+		}
+
+		$shipping_taxed = 0;
+		$count_shipping = static function () use ( &$shipping_taxed ) {
+			++$shipping_taxed;
+		};
+		$round_cents    = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && (float) $item->get_total() < 0 ) {
+				$taxes = $item->get_taxes( 'edit' )['total'] ?? array();
+				$item->set_taxes(
+					array(
+						'total' => array_map(
+							static function ( $tax ) {
+								return round( (float) $tax, 2 );
+							},
+							$taxes
+						),
+					)
+				);
+			}
+		};
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', $round_cents, 25, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $count_shipping, 99 );
+		try {
+			$order = $this->admin_recalculate( $order, 'S4' );
+		} finally {
+			remove_action( 'woocommerce_order_item_fee_after_calculate_taxes', $round_cents, 25 );
+			remove_action( 'woocommerce_order_item_shipping_after_calculate_taxes', $count_shipping, 99 );
+		}
+		$this->assertSame( 1, $shipping_taxed, 'Recalculate taxed the shipping after the fees' );
+
+		// Charged: 0.80 on the $20 line, 0.40 on the $10 shipping, which WooCommerce taxes
+		// after the fees. When Second is taxed the shipping has no tax yet: -5 x 0.80 / 30 =
+		// -0.133333, rounded by the plugin to -0.13, a change, so the shipping's hook leaves
+		// it alone (split again it would be -5 x 1.20 / 30 = -0.20, tax 0.88). First's split,
+		// -3 x 0.80 / 30 = -0.08, is the same once rounded, so it is split again:
+		// -3 x 1.20 / 30 = -0.12. Tax 0.80 + 0.40 - 0.12 - 0.13 = 0.95;
+		// total 20 + 10 - 3 - 5 + 0.95.
+		$fees = self::order_fee_taxes( $order );
+		$this->assertSame( array( 'First', 'Second' ), array_keys( $fees ), 'the order taxes the first discount first' );
+		$this->assertEqualsWithDelta( array( -0.12 ), array_values( $fees['First'] ), 0.000001, 'the first discount is split again once the shipping is taxed' );
+		$this->assertEqualsWithDelta( array( -0.13 ), array_values( $fees['Second'] ), 0.000001, 'the second discount keeps the rounded split from before the shipping was taxed' );
+		foreach ( $order->get_shipping_methods() as $line ) {
+			$this->assertEqualsWithDelta( array( 0.40 ), array_values( self::rounded_taxes( $line->get_taxes()['total'] ?? array() ) ), 0.000001, 'the shipping tax' );
+		}
+		$this->assertEqualsWithDelta( 0.95, round( (float) $order->get_total_tax(), 2 ), 0.001, 'order tax' );
+		$this->assertEqualsWithDelta( 22.95, round( (float) $order->get_total(), 2 ), 0.001, 'order total' );
+	}
+
+	/**
 	 * Run a cart with a fixed cart coupon through the cart, classic checkout and
 	 * Recalculate, and give each one's tax and total.
 	 *
