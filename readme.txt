@@ -96,6 +96,7 @@ This plugin relies on the following external services:
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time the Connect button is clicked, instead of repeating the error from an earlier failed attempt.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
+* Fix   - Use the store's full address, street included, for the tax WooCommerce 11.4 shows a shopper who has not entered an address yet, so the estimate uses the store's exact rate.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
