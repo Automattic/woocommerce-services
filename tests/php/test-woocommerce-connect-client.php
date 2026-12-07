@@ -636,9 +636,11 @@ class WP_Test_WC_Connect_Loader extends WC_Unit_Test_Case {
 	 * When the container throws while resolving ExtendSchema, instance() must catch it
 	 * and return null instead of fataling. A TypeError is used deliberately: it is a
 	 * Throwable but not an Exception, so pre-fix code (catch Exception) would let it
-	 * propagate. The failure must also be logged once (WOOTAX-303).
+	 * propagate. The failure must also be logged once (WOOTAX-303), with the error as
+	 * text: WooCommerce's log handlers JSON-encode the context, and a Throwable object
+	 * encodes as {} (WOOTAX-381).
 	 *
-	 * @testdox instance() returns null and logs when the container throws a non-Exception Throwable.
+	 * @testdox instance() returns null and logs the error as text when the container throws a non-Exception Throwable.
 	 * @covers Automattic\WCServices\StoreApi\StoreApiExtendSchema::instance
 	 */
 	public function test_instance_returns_null_when_container_throws() {
@@ -651,10 +653,19 @@ class WP_Test_WC_Connect_Loader extends WC_Unit_Test_Case {
 		$orig_attempted = $attempted->getValue();
 		$orig_instance  = $instance->getValue();
 
-		$logger = $this->getMockBuilder( 'WC_Logger_Interface' )->getMock();
+		$logged_context = null;
+		$logger         = $this->getMockBuilder( 'WC_Logger_Interface' )->getMock();
 		$logger->expects( $this->once() )
 			->method( 'debug' )
-			->with( 'Failed to get ExtendSchema instance.', $this->anything() );
+			->with(
+				'Failed to get ExtendSchema instance.',
+				$this->callback(
+					function ( $context ) use ( &$logged_context ) {
+						$logged_context = $context;
+						return true;
+					}
+				)
+			);
 
 		$inject_logger = function () use ( $logger ) {
 			return $logger;
@@ -668,6 +679,20 @@ class WP_Test_WC_Connect_Loader extends WC_Unit_Test_Case {
 			$result = WCServices_Throwing_Store_Api_Extend_Schema::instance();
 
 			$this->assertNull( $result, 'instance() must return null - not fatal - when the container throws a non-Exception Throwable.' );
+
+			$this->assertIsArray( $logged_context );
+			$this->assertSame(
+				array( 'source', 'error', 'error_class', 'error_location' ),
+				array_keys( $logged_context )
+			);
+			$this->assertSame( 'woocommerce-services', $logged_context['source'] );
+			$this->assertSame( 'Simulated container resolution failure.', $logged_context['error'] );
+			$this->assertSame( 'TypeError', $logged_context['error_class'] );
+			$this->assertMatchesRegularExpression( '/class-wcservices-throwing-store-api-extend-schema\.php:\d+$/', $logged_context['error_location'] );
+			foreach ( $logged_context as $key => $value ) {
+				$this->assertIsString( $value, "Context value '$key' must be a string so the log handlers can write it." );
+			}
+			$this->assertStringContainsString( 'Simulated container resolution failure.', wp_json_encode( $logged_context ) );
 		} finally {
 			remove_filter( 'woocommerce_logging_class', $inject_logger );
 			$attempted->setValue( $orig_attempted );
