@@ -2362,6 +2362,89 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An order at $0 tax whose lookup got no answer gets the "Tax recalculated" note from $0 when a saved rate taxed it before the lookup gave it tax: on the Store API's route, and after a payment page view or a payment during the outage (Abdalsalaam, Boulder $400 charged $424).
+	 *
+	 * @dataProvider provide_how_a_saved_rate_taxes_a_marked_order_first
+	 *
+	 * @param string $first How a saved rate taxes the order before the answer.
+	 * @param string $then  How the order is then looked up with an answer.
+	 */
+	public function test_marked_order_at_no_tax_taxed_from_a_saved_rate_first_is_noted_from_no_tax( $first, $then ) {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+
+		if ( 'pay page' === $first ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $first ) {
+			$this->assertFalse( $this->submit_payment( $order ), 'The new total stops the payment' );
+			wc_clear_notices();
+		} elseif ( 'Store API' === $first ) {
+			$this->assertSame( 409, $this->pay_through_store_api( $order )->get_status(), 'The new total stops the payment' );
+		}
+		if ( 'none' !== $first ) {
+			$this->assertEqualsWithDelta( 6.0, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001, 'Taxed from the saved rate' );
+			$this->assertSame( (string) $order->get_id(), wc_get_order( $order->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+			$this->assertSame( array(), $this->recalculated_notes( wc_get_order( $order->get_id() ) ), 'No note yet' );
+			delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+			$this->start_new_request();
+		}
+
+		$this->taxjar = 'answer';
+		$order        = wc_get_order( $order->get_id() );
+		if ( 'pay page' === $then ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $then ) {
+			$this->submit_payment( $order );
+		} else {
+			$this->pay_through_store_api( $order );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rates goes with the mark' );
+		// The Store API's route sends the street too.
+		$address = 'Store API' === $then ? '1 Test St, Denver, CO, 80202, US' : 'Denver, CO, 80202, US';
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for ' . $address . '.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * How a saved rate taxes an order whose lookup got no answer before a lookup is
+	 * answered, and how that lookup is made.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_saved_rate_taxes_a_marked_order_first() {
+		return array(
+			'Store API route, the same request'           => array( 'none', 'Store API' ),
+			'pay page during the outage, then pay page'   => array( 'pay page', 'pay page' ),
+			'pay page during the outage, then payment'    => array( 'pay page', 'payment' ),
+			'pay page during the outage, then Store API'  => array( 'pay page', 'Store API' ),
+			'payment during the outage, then payment'     => array( 'payment', 'payment' ),
+			'Store API during the outage, then Store API' => array( 'Store API', 'Store API' ),
+		);
+	}
+
+	/**
+	 * @testdox An order a saved rate taxed at checkout during the outage gets no "Tax recalculated" note when the answer gives it the same tax.
+	 */
+	public function test_marked_order_taxed_from_a_saved_rate_at_checkout_and_answered_the_same_is_not_noted() {
+		$order        = $this->order_placed_during_an_outage( true );
+		$this->taxjar = 'answer';
+
+		$this->show_pay_page( $order );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ) );
+	}
+
+	/**
 	 * @testdox An order's first tax from a lookup gets no "Tax recalculated" note: it had no tax to recalculate.
 	 */
 	public function test_first_tax_of_a_new_order_is_not_noted_as_recalculated() {
@@ -2450,8 +2533,28 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
 		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
 		$this->assertStringContainsString( 'Tax not calculated:', $tip );
-		$this->assertStringContainsString( 'The tax is not looked up again, because this order has refunded tax', $tip );
-		$this->assertStringNotContainsString( 'before the customer pays', $tip );
+		$this->assertStringContainsString( 'Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays', $tip );
+	}
+
+	/**
+	 * @testdox Recalculate on an order whose lookup got no answer and which has refunded tax still asks TaxJar, as it does for every order that is not locked, and the order screen's tip says so (Abdalsalaam).
+	 */
+	public function test_recalculate_of_an_order_with_refunded_tax_asks_and_the_tip_says_so() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+
+		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
+		$this->assertStringContainsString( 'Recalculate still looks it up', $tip );
+
+		$lookups = $this->lookups;
+		$order   = $this->press_recalculate( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Recalculate asks TaxJar' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: no tip' );
 	}
 
 	/**
