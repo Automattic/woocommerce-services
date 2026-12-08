@@ -510,29 +510,26 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * A lookup leaves a merchant's own state-wide row as it is, also when it adds rows to
-	 * keep that rate off the looked-up addresses.
+	 * A lookup leaves a merchant's own state-wide rows as they are: one at the priority of
+	 * an answered tax (State, 4) and one above the answered taxes (5), which the lookup
+	 * keeps off the looked-up addresses with rows of its own.
 	 *
 	 * This must stay true after WOOTAX-314.
 	 */
 	public function test_a_lookup_leaves_a_merchants_state_wide_row_as_it_is() {
-		$merchant_id = $this->insert_state_wide_row( 5 );
-		$before      = WC_Tax::_get_tax_rate( $merchant_id );
+		$merchant_ids = array( $this->insert_state_wide_row( 4 ), $this->insert_state_wide_row( 5 ) );
+		$before       = array_map( array( WC_Tax::class, '_get_tax_rate' ), $merchant_ids );
 
 		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
 		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
 
-		$this->assertSame( $before, WC_Tax::_get_tax_rate( $merchant_id ), 'The merchant\'s row changed.' );
+		$this->assertSame( $before, array_map( array( WC_Tax::class, '_get_tax_rate' ), $merchant_ids ), 'A merchant\'s row changed.' );
 
-		$merchant = array_values(
-			array_filter(
-				$this->rows(),
-				static function ( $row ) use ( $merchant_id ) {
-					return $merchant_id === $row['id'];
-				}
-			)
-		);
-		$this->assertSame( array( array(), array() ), array( $merchant[0]['postcodes'], $merchant[0]['cities'] ), 'The merchant\'s row got a location.' );
+		foreach ( $this->rows() as $row ) {
+			if ( in_array( $row['id'], $merchant_ids, true ) ) {
+				$this->assertSame( array( array(), array() ), array( $row['postcodes'], $row['cities'] ), 'A merchant\'s row got a location.' );
+			}
+		}
 	}
 
 	/**
