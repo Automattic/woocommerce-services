@@ -141,6 +141,52 @@ class WC_Connect_TaxJar_Integration {
 	private $pre_recalculation_tax_snapshots = array();
 
 	/**
+	 * Orders WooCommerce is calculating the taxes of in calculate_taxes(), by order id
+	 * (0 for a new order not saved yet), for split_negative_fees_by_charged_taxes(). The
+	 * order object itself: its items hold the taxes just calculated, which the saved
+	 * order does not have yet.
+	 *
+	 * @var array<int, WC_Order>
+	 */
+	private $orders_calculating_taxes = array();
+
+	/**
+	 * The cart whose fees WooCommerce is totalling, for
+	 * split_cart_negative_fee_by_charged_taxes(). Its items and shipping are taxed by then.
+	 *
+	 * @var WC_Cart|null
+	 */
+	private $cart_calculating_fees = null;
+
+	/**
+	 * The fees WooCommerce has taxed so far in the cart total, as WC_Cart_Totals holds
+	 * them, by spl_object_id(), for split_cart_negative_fee_by_charged_taxes().
+	 *
+	 * @var object[]
+	 */
+	private $cart_fees_taxed = array();
+
+	/**
+	 * The taxes split_cart_negative_fee_by_charged_taxes() last gave each discount fee in
+	 * the cart total, in cents, by the key of $cart_fees_taxed. False for a discount whose
+	 * taxes changed after a split: it is left alone for the rest of that total.
+	 *
+	 * @var array<int, array|false>
+	 */
+	private $cart_fees_split = array();
+
+	/**
+	 * The taxes split_negative_fees_by_charged_taxes() last gave each discount fee of an
+	 * order WooCommerce is calculating the taxes of, as the fee's get_taxes( 'edit' ) returns
+	 * them, by spl_object_id() of the fee, by order id (as $orders_calculating_taxes). False
+	 * for a discount whose taxes changed after a split: it is left alone for the rest of that
+	 * calculation.
+	 *
+	 * @var array<int, array<int, array|false>>
+	 */
+	private $order_fees_split = array();
+
+	/**
 	 * Taxes of orders whose tax is locked as they were before the admin saved their
 	 * items, keyed by order id. Taken on every such save (Recalculate, Update and any
 	 * other request that saves the items), because the save rebuilds the tax lines from
@@ -698,7 +744,8 @@ class WC_Connect_TaxJar_Integration {
 		$store_settings = $this->get_store_settings();
 		$store_country  = $store_settings['country'];
 
-		// TaxJar supports USA, Canada, Australia, and the European Union
+		// Automated taxes can be turned on in the countries get_supported_countries() lists.
+		// WooCommerce Tax is designed for US stores: stores elsewhere see a note under the setting.
 		if ( ! $this->is_supported_country( $store_country ) ) {
 			return;
 		}
@@ -822,6 +869,20 @@ class WC_Connect_TaxJar_Integration {
 		// A fee that adds to the order fires the hook every item fires; one that takes off, its own.
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'drop_untaxed_order_fee_taxes' ), 10, 1 );
 		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'drop_untaxed_order_fee_taxes' ), 10, 1 );
+
+		// A discount fee takes off only the tax the order's items were charged, also when
+		// WooCommerce splits it itself (Recalculate on the order screen).
+		// WooCommerce taxes the lines, then the fees, then the shipping: the discounts are
+		// split again each time a fee or the shipping has its tax, unless something changed
+		// them since the last split.
+		add_action( 'woocommerce_order_before_calculate_taxes', array( $this, 'remember_order_calculating_taxes' ), 5, 2 );
+		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'split_negative_fees_by_charged_taxes' ), 20, 1 );
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'split_negative_fees_by_charged_taxes' ), 20, 1 );
+		add_action( 'woocommerce_order_item_shipping_after_calculate_taxes', array( $this, 'split_negative_fees_by_charged_taxes' ), 30, 1 );
+		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'forget_order_calculating_taxes' ), PHP_INT_MIN, 2 );
+		// And in the cart, so checkout charges what Recalculate and the REST edit give.
+		add_action( 'woocommerce_cart_calculate_fees', array( $this, 'remember_cart_calculating_fees' ), PHP_INT_MIN, 1 );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', array( $this, 'split_cart_negative_fee_by_charged_taxes' ), 20, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'record_no_tax_charged' ), 20, 2 );
 		add_action( 'woocommerce_checkout_create_order', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
 		add_action( 'woocommerce_checkout_create_subscription', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
@@ -873,7 +934,11 @@ class WC_Connect_TaxJar_Integration {
 
 		$tax_nexus_notice = '<p>' . $this->get_tax_tooltip() . '</p>';
 
-		$automated_taxes_description = join(
+		$store_settings    = $this->get_store_settings();
+		$outside_us_note   = $this->get_outside_us_note( $store_settings['country'] );
+		$outside_us_notice = '' !== $outside_us_note ? '<p>' . esc_html( $outside_us_note ) . '</p>' : '';
+
+		$automated_taxes_description = $outside_us_notice . join(
 			'',
 			$enabled ? array(
 				$powered_by_wct_notice,
@@ -909,6 +974,25 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $tax_settings;
+	}
+
+	/**
+	 * The note for a store based outside the United States.
+	 *
+	 * WooCommerce Tax is designed for US stores. The tax service still answers for the
+	 * other countries get_supported_countries() lists, but no longer officially supports
+	 * them, so their rates can be wrong. Automated taxes keep working there.
+	 *
+	 * @param string $country Two character country code of the store.
+	 *
+	 * @return string The note, or an empty string for a US store.
+	 */
+	public function get_outside_us_note( $country ) {
+		if ( 'US' === $country ) {
+			return '';
+		}
+
+		return __( 'WooCommerce Tax is designed for stores based in the United States. Outside the US, some tax rates can be wrong, and the tax service may not fix them. Check your rates at checkout.', 'woocommerce-services' );
 	}
 
 	/**
@@ -1012,10 +1096,14 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * TaxJar supports USA, Canada, Australia, and the European Union + Great Britain
-	 * See: https://developers.taxjar.com/api/reference/#countries
+	 * Countries where a store can turn on automated taxes: the USA, Canada, Australia,
+	 * the European Union and Great Britain. See: https://developers.taxjar.com/api/reference/#countries
 	 *
-	 * @return array Countries supported by TaxJar.
+	 * WooCommerce Tax is designed for US stores. TaxJar no longer officially supports the
+	 * other countries, so get_outside_us_note() warns those stores. The list stays, so
+	 * stores that use automated taxes today keep them.
+	 *
+	 * @return array Countries where automated taxes can be turned on.
 	 */
 	public function get_supported_countries() {
 		// Hard code list instead of using `WC()->countries->get_european_union_countries()` just in case anyone else decides to leave the EU.
@@ -1788,6 +1876,10 @@ class WC_Connect_TaxJar_Integration {
 	 * rather than re-derived by each consumer. The return value stays WooCommerce's
 	 * positional 5-tuple — `Address` is internal and never crosses the filter.
 	 *
+	 * When the filter turns a shopper with no address into WooCommerce's estimate at the
+	 * store, the store street is added after it runs. See
+	 * add_store_street_to_base_location_estimate().
+	 *
 	 * @param string|null $location_type Location type: 'base', 'shipping', or 'billing'.
 	 *                                   If null, uses woocommerce_tax_based_on option with
 	 *                                   local pickup override. Null is kept for backward
@@ -1831,7 +1923,64 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * @since 3.0.0
 		 */
-		return apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
+		$taxable_address = apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
+
+		if ( 'base' === $tax_based_on ) {
+			return $taxable_address;
+		}
+
+		return $this->add_store_street_to_base_location_estimate( $address, $taxable_address );
+	}
+
+	/**
+	 * Add the store street to WooCommerce's tax estimate at the store.
+	 *
+	 * Since WooCommerce 11.4, a shopper who has not entered a postcode or city yet, at the
+	 * default customer location "Shop base address", is taxed at the store: a callback on
+	 * `woocommerce_customer_taxable_address` fills in the store postcode and city. It leaves
+	 * the street empty, so TaxJar would be asked about the store's postcode and city
+	 * rather than the store itself.
+	 *
+	 * When the filtered address is the store's country, state, postcode and city, with
+	 * no street, and the shopper entered none of the postcode, city and street, this adds
+	 * the store street. TaxJar then gets the address local pickup sends, so it answers
+	 * the store's exact rate. Any other address is returned as it is.
+	 *
+	 * @param Address $shopper         The shopper's address, before the filter.
+	 * @param mixed   $taxable_address The filtered taxable address.
+	 * @return mixed The filtered address, with the store street at index 4 in that case.
+	 */
+	private function add_store_street_to_base_location_estimate( Address $shopper, $taxable_address ) {
+		if ( ! is_array( $taxable_address ) || count( $taxable_address ) < 4 ) {
+			return $taxable_address;
+		}
+
+		if ( '' !== $shopper->postcode() || '' !== $shopper->city() || '' !== $shopper->street() ) {
+			return $taxable_address;
+		}
+
+		$tuple    = array_values( $taxable_address );
+		$filtered = Address::from_taxable_tuple( $tuple );
+		$store    = Address::from_store_settings( $this->get_store_settings() );
+
+		$postcode = wc_normalize_postcode( $filtered->postcode() );
+		$city     = wc_strtoupper( $filtered->city() );
+
+		if (
+			'' === $store->street()
+			|| '' !== $filtered->street()
+			|| ( '' === $postcode && '' === $city )
+			|| $filtered->country() !== $store->country()
+			|| $filtered->state() !== $store->state()
+			|| wc_normalize_postcode( $store->postcode() ) !== $postcode
+			|| wc_strtoupper( $store->city() ) !== $city
+		) {
+			return $taxable_address;
+		}
+
+		$tuple[4] = $store->street();
+
+		return $tuple;
 	}
 
 	/**
@@ -5749,9 +5898,8 @@ class WC_Connect_TaxJar_Integration {
 	 * address the lookup returns nothing and update_taxes() wipes every tax line to
 	 * zero. So the rate table is not consulted here: snapshot the existing taxes
 	 * (before WC recalculates) and, once the totals have been recalculated, either
-	 * restore them or re-apply the order's own rates. The one exception is shipping's
-	 * share of a negative fee when the order has no item in the shipping's tax class
-	 * (see get_negative_fee_shipping_share_rates()).
+	 * restore them or re-apply the order's own rates. A negative fee takes off the tax
+	 * the other items get (see split_discounts_by_charged_taxes()).
 	 *
 	 * The rate is fixed when the order is placed; the amount follows the order. If no
 	 * item, fee or shipping amount changed, the recorded tax is restored exactly (so a
@@ -6811,135 +6959,401 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * The taxes of a negative fee, split across the order's tax classes as WooCommerce
-	 * splits them.
+	 * The taxes of an order's taxable negative fees: they take off only the tax the order's
+	 * items are charged.
 	 *
-	 * Each tax class gets a share of the fee by what the order's items in that class
-	 * cost, and the share is taxed at that class's rates, as WC_Order_Item_Fee::
-	 * calculate_taxes() does. Items that are not taxable take their share untaxed, and
-	 * items that take money off are left out. The rates are the ones the order charged
-	 * the class's items at, not the rate table's. Shipping's share is taxed as
-	 * get_negative_fee_shipping_share_rates() says.
+	 * Uses only the taxes on the order's items (or the ones given), never the rate table,
+	 * so no TaxJar request is made (see split_discounts_by_charged_taxes()).
 	 *
-	 * @param WC_Order          $order             The order.
-	 * @param WC_Order_Item_Fee $fee               The fee, below $0.
-	 * @param array             $rates             The order's recorded rates by rate id, as WC_Tax::calc_tax() takes them.
-	 * @param array             $rate_ids_by_class Rate ids the order charged its items at, per tax class.
-	 * @param array             $shipping_rate_ids Rate ids the order charged its shipping at.
-	 * @return array Tax by rate id. Empty when no class with a share has a rate.
+	 * @param WC_Order $order         The order.
+	 * @param array    $taxes_by_item Optional: the taxes ('total', by rate id) each item gets,
+	 *                                by spl_object_id() of the item, where they are not yet set
+	 *                                on it. Default: the item's own.
+	 * @return array Tax by rate id, by spl_object_id() of each taxable negative fee. Empty
+	 *               for a fee that takes no tax off.
 	 */
-	private function split_negative_fee_taxes( $order, $fee, array $rates, array $rate_ids_by_class, array $shipping_rate_ids ) {
-		$classes        = $order->get_items_tax_classes();
-		$inherit_class  = $classes ? (string) reset( $classes ) : '';
-		$costs          = array_fill_keys( $classes, 0.0 );
-		$shipping_costs = array();
-		$untaxed_cost   = 0.0;
-
+	private function split_negative_fees_taxes( $order, array $taxes_by_item = array() ) {
+		$lines = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item ) {
 			$cost = (float) $item->get_total();
 			if ( $cost < 0 ) {
 				continue;
 			}
 
-			if ( 'taxable' !== $item->get_tax_status() ) {
-				$untaxed_cost += $cost;
-				continue;
+			$item_taxes = array();
+			if ( 'taxable' === $item->get_tax_status() ) {
+				$key        = spl_object_id( $item );
+				$item_taxes = array_key_exists( $key, $taxes_by_item ) ? $taxes_by_item[ $key ] : $item->get_taxes()['total'] ?? array();
 			}
+			$lines[] = array( $cost, (array) $item_taxes );
+		}
 
-			$tax_class = 'inherit' === $item->get_tax_class() ? $inherit_class : (string) $item->get_tax_class();
-			if ( 'shipping' === $item->get_type() ) {
-				$shipping_costs[ $tax_class ] = ( $shipping_costs[ $tax_class ] ?? 0.0 ) + $cost;
-			} else {
-				$costs[ $tax_class ] = ( $costs[ $tax_class ] ?? 0.0 ) + $cost;
+		$discounts = array();
+		foreach ( $order->get_fees() as $fee ) {
+			if ( $this->is_negative_fee( $fee ) && 'taxable' === $fee->get_tax_status() ) {
+				$discounts[ spl_object_id( $fee ) ] = (float) $fee->get_total();
 			}
 		}
 
-		$total_cost = array_sum( $costs ) + array_sum( $shipping_costs ) + $untaxed_cost;
-		$taxes      = array();
-		if ( $total_cost <= 0 ) {
-			return $taxes;
-		}
-
-		$shares = array();
-		foreach ( $costs as $tax_class => $cost ) {
-			$shares[] = array( $cost, array_intersect_key( $rates, array_flip( array_map( 'intval', $rate_ids_by_class[ $tax_class ] ?? array() ) ) ) );
-		}
-		foreach ( $shipping_costs as $tax_class => $cost ) {
-			$shares[] = array( $cost, $cost ? $this->get_negative_fee_shipping_share_rates( $order, $fee, (string) $tax_class, array_key_exists( $tax_class, $costs ), $rates, $rate_ids_by_class, $shipping_rate_ids ) : array() );
-		}
-
-		foreach ( $shares as list( $cost, $share_rates ) ) {
-			if ( ! $cost || ! $share_rates ) {
-				continue;
-			}
-
-			$taxes = wc_array_merge_recursive_numeric( $taxes, WC_Tax::calc_tax( (float) $fee->get_total() * $cost / $total_cost, $share_rates, false ) );
-		}
-
-		return $taxes;
+		return $this->split_discounts_by_charged_taxes( $lines, $discounts );
 	}
 
 	/**
-	 * The rates shipping's share of a negative fee is taxed at.
+	 * Split discounts across items by what the items cost, each share taking off the tax
+	 * its item is charged.
 	 *
-	 * WooCommerce puts the shipping in its tax class with that class's items and taxes the
-	 * share at the class's rates, also the ones the shipping was not charged at (a row
-	 * with Shipping unticked). Here they are: if the order has items in that class, the
-	 * rates those items were charged at (none at all: an exempt product and untaxed
-	 * shipping take no tax off), plus the rates the shipping was charged at whose row is
-	 * in that class, each rate once; if it has none, only the rates WooCommerce finds for
-	 * the class at the order's tax location, as WC_Order_Item_Fee::calculate_taxes() does.
-	 * A rate the shipping was charged at in another class, or whose row is gone, is left
-	 * out: WooCommerce does not find it for the class. A rate the order
-	 * records keeps its recorded percent. An order charged no tax at all takes none off.
+	 * A discount is shared across the items by what they cost, as WooCommerce shares a
+	 * negative fee (WC_Order_Item_Fee::get_tax_class_costs(), WC_Cart_Totals::
+	 * get_fees_from_cart()): line items, shipping and fees that add to the order, taxed or
+	 * not. Each item's share then takes off the tax that item is charged, in proportion:
+	 * share / cost x the item's tax, per rate. For the whole discount, per rate:
 	 *
-	 * @param WC_Order          $order             The order.
-	 * @param WC_Order_Item_Fee $fee               The fee, below $0.
-	 * @param string            $tax_class         The shipping tax class.
-	 * @param bool              $class_has_items   Whether the order has items in that class.
-	 * @param array             $rates             The order's recorded rates by rate id, as WC_Tax::calc_tax() takes them.
-	 * @param array             $rate_ids_by_class Rate ids the order charged its items at, per tax class.
-	 * @param array             $shipping_rate_ids Rate ids the order charged its shipping at.
-	 * @return array Rates by rate id, as WC_Tax::calc_tax() takes them.
+	 *     discount x (the items' tax at that rate) / (the items' cost)
+	 *
+	 * So a share takes off no tax at a rate its item was not charged at (untaxed shipping,
+	 * an exempt line, a row added to the table after the sale, a row with Shipping
+	 * unticked), a line with several rates (state, county, city) has each taken off in
+	 * proportion, and an order charged no tax takes none off. The discounts together are
+	 * counted at no more than the items cost, so no item gives up more tax than it was
+	 * charged. WooCommerce lowers such a discount itself before it taxes it on the order
+	 * screen, the REST API and at checkout (calculate_totals(), get_fees_from_cart()); this
+	 * also holds where taxes are calculated without that.
+	 *
+	 * WooCommerce instead takes each tax class's share off at every rate the rate table
+	 * has for the class now, and puts the shipping in its tax class (WOOTAX-471).
+	 *
+	 * @param array $lines     The items that add to the order: [ cost, tax by rate id ].
+	 * @param array $discounts Discount amounts, below 0, by a key, in the order they apply.
+	 * @return array Tax by rate id, by the discount's key. Empty for one that takes no tax off.
 	 */
-	private function get_negative_fee_shipping_share_rates( $order, $fee, $tax_class, $class_has_items, array $rates, array $rate_ids_by_class, array $shipping_rate_ids ) {
-		$paid_shipping_rates = array_intersect_key( $rates, array_flip( array_map( 'intval', $shipping_rate_ids ) ) );
-
-		// Only the shipping's rates whose row is in this class. A row that is gone has no
-		// class to go by, and WooCommerce cannot find it either.
-		$shipping_rates = array_filter(
-			$paid_shipping_rates,
-			static function ( $rate_id ) use ( $tax_class ) {
-				$row = WC_Tax::_get_tax_rate( $rate_id );
-
-				return is_array( $row ) && (string) $row['tax_rate_class'] === $tax_class;
-			},
-			ARRAY_FILTER_USE_KEY
-		);
-
-		if ( $class_has_items ) {
-			$item_rates = array_intersect_key( $rates, array_flip( array_map( 'intval', $rate_ids_by_class[ $tax_class ] ?? array() ) ) );
-
-			// A rate both lists hold is taken off once, in the order's order.
-			return array_intersect_key( $rates, $item_rates + $shipping_rates );
+	private function split_discounts_by_charged_taxes( array $lines, array $discounts ) {
+		$total_cost = 0.0;
+		$charged    = array();
+		foreach ( $lines as list( $cost, $item_taxes ) ) {
+			$total_cost += (float) $cost;
+			foreach ( $item_taxes as $rate_id => $tax ) {
+				$charged[ (int) $rate_id ] = ( $charged[ (int) $rate_id ] ?? 0.0 ) + (float) $tax;
+			}
 		}
 
-		if ( ! $paid_shipping_rates && ! array_filter( $rate_ids_by_class ) ) {
-			return array();
+		$split = array_fill_keys( array_keys( $discounts ), array() );
+		if ( $total_cost <= 0 ) {
+			return $split;
 		}
 
-		// The location WooCommerce taxed the fee for in this recalculation.
-		$location = $this->order_item_tax_locations[ spl_object_id( $fee ) ] ?? ( is_callable( array( $order, 'get_taxable_location' ) ) ? $order->get_taxable_location() : null );
-		if ( ! is_array( $location ) || ! isset( $location['country'], $location['state'], $location['postcode'], $location['city'] ) ) {
-			return $shipping_rates;
+		$left = $total_cost;
+		foreach ( $discounts as $key => $amount ) {
+			$amount = max( (float) $amount, -$left );
+			if ( $amount >= 0 ) {
+				continue;
+			}
+			$left += $amount;
+
+			foreach ( $charged as $rate_id => $tax ) {
+				if ( 0.0 === (float) $tax ) {
+					continue;
+				}
+
+				$split[ $key ][ $rate_id ] = round( $amount * $tax / $total_cost, wc_get_rounding_precision() );
+			}
 		}
 
-		$found = array();
-		foreach ( WC_Tax::find_rates( array_merge( $location, array( 'tax_class' => $tax_class ) ) ) as $rate_id => $rate ) {
-			$found[ (int) $rate_id ] = $rates[ (int) $rate_id ] ?? $rate;
+		return $split;
+	}
+
+	/**
+	 * Remember the order WooCommerce is about to calculate the taxes of, so its negative
+	 * fees can be split by the tax its items are charged (see
+	 * split_negative_fees_by_charged_taxes()).
+	 *
+	 * Not a locked order: it keeps the tax it was charged. A checkout order counts: its
+	 * items are taxed from the cart's answer before its fees, so its discount fee comes
+	 * out as the cart's did (see split_cart_negative_fee_by_charged_taxes()). The block
+	 * checkout totals a new order before it has an id; it is kept under id 0.
+	 *
+	 * @internal Hooked to woocommerce_order_before_calculate_taxes.
+	 *
+	 * @param array             $args  Args passed to calculate_taxes(). Unused.
+	 * @param WC_Abstract_Order $order The order. A refund comes here too.
+	 */
+	public function remember_order_calculating_taxes( $args, $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			return;
 		}
 
-		return $found;
+		unset( $this->orders_calculating_taxes[ (int) $order->get_id() ], $this->order_fees_split[ (int) $order->get_id() ] );
+		if ( $this->order_tax_is_locked( $order ) ) {
+			return;
+		}
+
+		$this->orders_calculating_taxes[ (int) $order->get_id() ] = $order;
+	}
+
+	/**
+	 * Forget the order once its totals are calculated: from here on its taxes are this
+	 * plugin's to set (see restore_order_taxes_after_recalculation()).
+	 *
+	 * @internal Hooked to woocommerce_order_after_calculate_totals, first.
+	 *
+	 * @param bool              $and_taxes Unused.
+	 * @param WC_Abstract_Order $order     The order.
+	 */
+	public function forget_order_calculating_taxes( $and_taxes, $order ) {
+		if ( $order instanceof WC_Abstract_Order ) {
+			unset( $this->orders_calculating_taxes[ (int) $order->get_id() ], $this->order_fees_split[ (int) $order->get_id() ] );
+		}
+	}
+
+	/**
+	 * Split the negative fees of the order WooCommerce is taxing by the tax its items are
+	 * charged, once a fee or the shipping has its tax.
+	 *
+	 * WooCommerce takes each tax class's share of a negative fee off at the rate table's
+	 * rates for the class, also rates the class's items or the shipping were never charged
+	 * at (see split_discounts_by_charged_taxes()). It taxes the line items first, then the
+	 * fees, then the shipping, so the fees are split again after each fee and each shipping
+	 * line: the last split has every item's tax from this calculation.
+	 *
+	 * The fee just taxed is always split. Another discount fee is split again only while
+	 * it still has the taxes this split last gave it in this calculation. Any change to
+	 * them after that split stands, and the fee is not split again for the rest of the
+	 * calculation: a callback after this one on the same hook, one before this one on the
+	 * next fee's or the shipping's hook, or any other code (see keeps_last_split()). So
+	 * this plugin's own callbacks must not change a discount fee's taxes between these
+	 * hooks. The next calculation splits every fee afresh.
+	 *
+	 * Any change counts, rounding too. WooCommerce taxes the fees before the shipping, so
+	 * the split made when a discount fee is taxed still uses the shipping's old taxes. A
+	 * later callback that only rounds that fee's taxes keeps this early split, and the
+	 * shipping's hook then leaves the fee alone: on a Recalculate that changes the
+	 * shipping's tax, for example one that first taxes it, the fee keeps the split from
+	 * the shipping's old tax. That is intended: a later callback has the final say.
+	 *
+	 * Not on an order this plugin re-taxes once the totals are calculated (a REST or
+	 * programmatic edit, see preserve_order_taxes_on_recalculation()): that splits the
+	 * fee the same way, from the order's recorded rates.
+	 *
+	 * @internal Hooked to woocommerce_order_item_after_calculate_taxes (a fee that adds
+	 *           to the order), woocommerce_order_item_fee_after_calculate_taxes (one that
+	 *           takes off) and woocommerce_order_item_shipping_after_calculate_taxes (after
+	 *           this plugin set the shipping's taxes).
+	 *
+	 * @param WC_Order_Item $item The fee or shipping line just taxed. Other items are ignored.
+	 */
+	public function split_negative_fees_by_charged_taxes( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Fee && ! $item instanceof WC_Order_Item_Shipping ) {
+			return;
+		}
+
+		$order = $this->get_order_calculating_taxes( (int) $item->get_order_id() );
+		if ( null === $order ) {
+			return;
+		}
+
+		$fees = $order->get_fees();
+		// Only an item of this calculation: one taxed on its own later has another order object.
+		if ( ! in_array( $item, $item instanceof WC_Order_Item_Fee ? $fees : $order->get_shipping_methods(), true ) ) {
+			return;
+		}
+
+		$order_id = (int) $order->get_id();
+		$written  = $this->order_fees_split[ $order_id ] ?? array();
+		$split    = $this->split_negative_fees_taxes( $order );
+		foreach ( $fees as $fee ) {
+			$key = spl_object_id( $fee );
+			if ( ! array_key_exists( $key, $split ) ) {
+				continue;
+			}
+
+			// Changed since the last split in this calculation: the change stands.
+			if ( $fee !== $item && ! self::keeps_last_split( $written, $key, $fee->get_taxes( 'edit' ) ) ) {
+				$written[ $key ] = false;
+				continue;
+			}
+
+			$taxes = $split[ $key ];
+			$fee->set_taxes( $taxes ? array( 'total' => $taxes ) : false );
+			$written[ $key ] = $fee->get_taxes( 'edit' );
+		}
+		$this->order_fees_split[ $order_id ] = $written;
+	}
+
+	/**
+	 * Whether a discount fee taxed earlier in this calculation still has the taxes the
+	 * split last gave it, so it can be split again.
+	 *
+	 * Anything may have changed them after the split: then the change stands. A fee left
+	 * alone once (false) stays alone for the rest of the calculation, even when its taxes
+	 * later match again. A fee the split has not given taxes yet in this calculation can
+	 * be split. Only checks: the caller marks a changed fee false.
+	 *
+	 * Any difference is a change, also one that only rounds the taxes: such a fee keeps
+	 * the split it was rounded from, even one made before the shipping or a later fee was
+	 * taxed. That is intended: a later callback has the final say.
+	 *
+	 * @param array      $written The taxes the split last gave each fee, false for a fee
+	 *                            left alone, by key.
+	 * @param int|string $key     The fee's key.
+	 * @param mixed      $taxes   The fee's taxes now, in the form they were written.
+	 * @return bool
+	 */
+	private static function keeps_last_split( array $written, $key, $taxes ) {
+		if ( ! array_key_exists( $key, $written ) ) {
+			return true;
+		}
+
+		return false !== $written[ $key ] && $written[ $key ] === $taxes;
+	}
+
+	/**
+	 * The order WooCommerce is calculating the taxes of, when its negative fees are split here.
+	 *
+	 * The caller checks the item is one of that order's own: several new orders share id 0.
+	 *
+	 * @param int $order_id Order id, 0 for an order not saved yet.
+	 * @return WC_Order|null
+	 */
+	private function get_order_calculating_taxes( $order_id ) {
+		if ( ! isset( $this->orders_calculating_taxes[ $order_id ] ) || ( $order_id && isset( $this->pre_recalculation_tax_snapshots[ $order_id ] ) ) ) {
+			return null;
+		}
+
+		return $this->orders_calculating_taxes[ $order_id ];
+	}
+
+	/**
+	 * Remember the cart whose fees WooCommerce is about to total.
+	 *
+	 * @internal Hooked to woocommerce_cart_calculate_fees, first. WC_Cart_Totals fires it
+	 *           after taxing the cart's items and shipping, right before it taxes the fees.
+	 *
+	 * @param WC_Cart $cart The cart.
+	 */
+	public function remember_cart_calculating_fees( $cart ) {
+		$this->cart_calculating_fees = $cart instanceof WC_Cart ? $cart : null;
+		$this->cart_fees_taxed       = array();
+		$this->cart_fees_split       = array();
+	}
+
+	/**
+	 * A cart's discount fee takes off only the tax the cart's items are charged.
+	 *
+	 * WooCommerce splits a negative fee across tax classes and takes each class's share
+	 * off at every rate the table has for the class, and puts shipping in the class the
+	 * woocommerce_shipping_tax_class option names (WC_Cart_Totals::get_fees_from_cart()).
+	 * So it takes tax off untaxed shipping's share, and at rates nothing in the cart paid.
+	 * Here the fee is split as an order's is (see split_discounts_by_charged_taxes()): fee
+	 * tax per rate = fee x (the items' tax at that rate) / (the items' cost), counting
+	 * lines, shipping and fees that add to the cart. The classic checkout copies these
+	 * taxes to the order; the block checkout and Recalculate split the order's fee the
+	 * same way.
+	 *
+	 * Uses only the taxes WooCommerce gave the lines, shipping and fees in this total, never
+	 * the rate table, so no TaxJar request is made. WooCommerce taxes the fees one by one,
+	 * the ones that add first (WC_Cart_Fees::get_fees(); the woocommerce_sort_fees_callback
+	 * filter can change that). A fee taxed after a discount is not taxed yet when the
+	 * discount is: each time a fee is taxed, the discounts before it are split again, so
+	 * the last split counts every fee, as the order's split does. A fee that is not
+	 * taxable, and a VAT-exempt customer, keep WooCommerce's result, as on the order.
+	 *
+	 * The fee being taxed is always split. A discount before it is split again only while
+	 * it still has the taxes this split last gave it in this total. Any change to them
+	 * after that split stands, and the discount is not split again for the rest of the
+	 * total: a callback after this one on the same filter, one before this one when the
+	 * next fee is taxed, or any other code (see keeps_last_split()). So this plugin's own
+	 * callbacks must not change a discount fee's taxes between these filters. The next
+	 * cart total splits every fee afresh.
+	 *
+	 * Any change counts, rounding too: a later callback that only rounds a discount's
+	 * taxes keeps the split made when that discount was taxed, before the fees taxed after
+	 * it, and the filter leaves it alone when they are. That is intended: a later callback
+	 * has the final say. The order can then differ from the cart by a few cents: the block
+	 * checkout and Recalculate split the order's discount fees when the fees after them
+	 * already have their taxes, so a callback that rounds on the order's fee hook too keeps
+	 * a later split there than in the cart. The classic checkout copies the cart's taxes.
+	 *
+	 * @internal Hooked to woocommerce_cart_totals_get_fees_from_cart_taxes.
+	 *
+	 * @param mixed  $taxes The fee's taxes by rate id, in cents (WooCommerce's split, for a discount).
+	 * @param object $fee   The fee as WC_Cart_Totals holds it: total and taxes in cents, object.
+	 * @return mixed
+	 */
+	public function split_cart_negative_fee_by_charged_taxes( $taxes, $fee = null ) {
+		$cart = $this->cart_calculating_fees;
+		if ( ! is_array( $taxes ) || ! is_object( $fee ) || ! isset( $fee->total, $fee->object ) || ! is_object( $fee->object ) || ! $cart instanceof WC_Cart || ! wc_tax_enabled() ) {
+			return $taxes;
+		}
+
+		$customer = $cart->get_customer();
+		if ( ! in_array( $fee->object, $cart->get_fees(), true ) || ( $customer && $customer->get_is_vat_exempt() ) ) {
+			return $taxes;
+		}
+
+		// The fees WooCommerce has taxed in this total, in order, this one last.
+		$this->cart_fees_taxed[ spl_object_id( $fee ) ] = $fee;
+
+		$lines = array();
+		foreach ( $cart->get_cart() as $cart_item ) {
+			$lines[] = array( (float) ( $cart_item['line_total'] ?? 0 ), (array) ( $cart_item['line_tax_data']['total'] ?? array() ) );
+		}
+		foreach ( (array) $cart->get_shipping_methods() as $rate ) {
+			if ( $rate instanceof WC_Shipping_Rate ) {
+				$lines[] = array( (float) $rate->get_cost(), (array) $rate->get_taxes() );
+			}
+		}
+
+		$discounts = array();
+		foreach ( $this->cart_fees_taxed as $key => $row ) {
+			$row_total = wc_remove_number_precision( (float) $row->total );
+			if ( $row_total < 0 ) {
+				if ( ! empty( $row->object->taxable ) ) {
+					$discounts[ $key ] = $row_total;
+				}
+				continue;
+			}
+
+			$row_taxes = $row === $fee ? $taxes : ( is_array( $row->taxes ?? null ) ? $row->taxes : array() );
+			$lines[]   = array( $row_total, wc_remove_number_precision_deep( $row_taxes ) );
+		}
+
+		if ( ! $discounts ) {
+			return $taxes;
+		}
+
+		$round_at_subtotal = 'yes' === get_option( 'woocommerce_tax_round_at_subtotal' );
+		foreach ( $this->split_discounts_by_charged_taxes( $lines, $discounts ) as $key => $split ) {
+			$split = array_map( 'wc_add_number_precision', $split );
+			$row   = $this->cart_fees_taxed[ $key ];
+			if ( $row === $fee ) {
+				$taxes                         = $split;
+				$this->cart_fees_split[ $key ] = $split;
+				continue;
+			}
+
+			// Changed since the last split in this total: the change stands.
+			if ( ! self::keeps_last_split( $this->cart_fees_split, $key, $row->taxes ?? null ) ) {
+				$this->cart_fees_split[ $key ] = false;
+				continue;
+			}
+
+			// A discount taxed before this fee: WooCommerce keeps the object and sums its taxes
+			// once every fee is taxed, as it set them (WC_Cart_Totals::get_fees_from_cart()).
+			$row->taxes            = $split;
+			$row->total_tax        = array_sum(
+				array_map(
+					static function ( $tax ) use ( $round_at_subtotal ) {
+						return $round_at_subtotal ? $tax : wc_round_tax_total( $tax, 0 );
+					},
+					$split
+				)
+			);
+			$row->object->tax_data = wc_remove_number_precision_deep( $split );
+			$row->object->tax      = wc_remove_number_precision_deep( $row->total_tax );
+
+			$this->cart_fees_split[ $key ] = $split;
+		}
+
+		return $taxes;
 	}
 
 	/**
@@ -7172,8 +7586,9 @@ class WC_Connect_TaxJar_Integration {
 	 * rates it was charged at (a rate it paid nothing under stays at $0); a new item or
 	 * fee, or one whose tax class or status changed, at the rates of an existing item in
 	 * the same tax class; a new shipping line at the rates of the existing shipping.
-	 * A negative fee that is new or changed is split across the order's tax classes,
-	 * as WooCommerce splits it (see split_negative_fee_taxes()).
+	 * A taxable negative fee takes off only the tax the other items get (see
+	 * split_discounts_by_charged_taxes()), also when the edit left it as it was: its share
+	 * of each item follows what the items cost and are charged now, as on Recalculate.
 	 * If the edit removed the last item of that class (or all the shipping), the rates
 	 * the removed items were taxed at are used. With no such rate on the order, such an
 	 * item is left untaxed and the note says so, unless it is shipping on an order
@@ -7231,23 +7646,18 @@ class WC_Connect_TaxJar_Integration {
 	 * the order. So is one that was negative before this edit: its recorded taxes are
 	 * still split.
 	 *
-	 * With $paid_only, a line gives only the rates it paid tax under (see
-	 * get_rate_ids_order_item_paid_under()), not a rate it paid nothing under (an
-	 * exempt product).
-	 *
-	 * @param WC_Order $order     The order.
-	 * @param array    $snapshot  Snapshot with item_taxes and base_changes.
-	 * @param bool     $paid_only Whether to leave out the rates a line paid nothing under.
+	 * @param WC_Order $order    The order.
+	 * @param array    $snapshot Snapshot with item_taxes and base_changes.
 	 * @return array Rate ids, keyed by tax class.
 	 */
-	private function get_order_rate_ids_by_class( $order, array $snapshot, $paid_only = false ) {
+	private function get_order_rate_ids_by_class( $order, array $snapshot ) {
 		$rate_ids_by_class = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item_id => $item ) {
 			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) || empty( $snapshot['item_taxes'][ $item_id ]['total'] ) || $this->is_negative_fee( $item ) || $this->fee_was_negative( $item ) ) {
 				continue;
 			}
 
-			$item_rate_ids = $paid_only ? $this->get_rate_ids_order_item_paid_under( $item, $snapshot['item_taxes'][ $item_id ] ) : array_keys( $snapshot['item_taxes'][ $item_id ]['total'] );
+			$item_rate_ids = array_keys( $snapshot['item_taxes'][ $item_id ]['total'] );
 
 			// An item moved to another class was taxed in, and leaves its rates to, the old one.
 			$tax_class                       = $snapshot['base_changes']['reclassed'][ (int) $item_id ] ?? $item->get_tax_class();
@@ -7266,18 +7676,14 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order $order    The order.
 	 * @param array    $snapshot Snapshot with item_taxes and base_changes.
 	 * @return array {
-	 *   @type array $rate_ids      Rate ids.
-	 *   @type array $paid_rate_ids The rate ids among them the shipping paid tax under (see
-	 *                              get_rate_ids_order_item_paid_under()); for removed
-	 *                              shipping, all its rate ids.
-	 *   @type bool  $untaxed       Whether saved or removed shipping with an amount carried no tax,
-	 *                              which shows the order's shipping is not taxed.
+	 *   @type array $rate_ids Rate ids.
+	 *   @type bool  $untaxed  Whether saved or removed shipping with an amount carried no tax,
+	 *                         which shows the order's shipping is not taxed.
 	 * }
 	 */
 	private function get_order_shipping_rate_ids( $order, array $snapshot ) {
-		$rate_ids      = array();
-		$paid_rate_ids = array();
-		$untaxed       = $snapshot['base_changes']['removed_rate_ids']['untaxed_shipping'];
+		$rate_ids = array();
+		$untaxed  = $snapshot['base_changes']['removed_rate_ids']['untaxed_shipping'];
 		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
 			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) ) {
 				continue;
@@ -7290,14 +7696,12 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
-			$rate_ids      = array_unique( array_merge( $rate_ids, array_keys( $snapshot['item_taxes'][ 'shipping_' . $item_id ]['total'] ) ) );
-			$paid_rate_ids = array_unique( array_merge( $paid_rate_ids, $this->get_rate_ids_order_item_paid_under( $item, $snapshot['item_taxes'][ 'shipping_' . $item_id ] ) ) );
+			$rate_ids = array_unique( array_merge( $rate_ids, array_keys( $snapshot['item_taxes'][ 'shipping_' . $item_id ]['total'] ) ) );
 		}
 
 		return array(
-			'rate_ids'      => $rate_ids ? $rate_ids : $snapshot['base_changes']['removed_rate_ids']['shipping'],
-			'paid_rate_ids' => $rate_ids ? $paid_rate_ids : $snapshot['base_changes']['removed_rate_ids']['shipping'],
-			'untaxed'       => $untaxed,
+			'rate_ids' => $rate_ids ? $rate_ids : $snapshot['base_changes']['removed_rate_ids']['shipping'],
+			'untaxed'  => $untaxed,
 		);
 	}
 
@@ -7396,18 +7800,15 @@ class WC_Connect_TaxJar_Integration {
 		$changed_ids = $snapshot['base_changes']['changed_ids'];
 		$reclassed   = $snapshot['base_changes']['reclassed'];
 
-		// Rates already on the order, per tax class and for shipping, for new items. A
-		// negative fee's share of a class takes tax off only at the rates the class was
-		// charged at, not at a rate its items paid nothing under (an exempt product).
-		$rate_ids_by_class      = $this->get_order_rate_ids_by_class( $order, $snapshot );
-		$paid_rate_ids_by_class = $this->get_order_rate_ids_by_class( $order, $snapshot, true );
-		$shipping               = $this->get_order_shipping_rate_ids( $order, $snapshot );
-		$shipping_rate_ids      = $shipping['rate_ids'];
-		$paid_shipping_rate_ids = $shipping['paid_rate_ids'];
-		$untaxed_shipping       = $shipping['untaxed'];
+		// Rates already on the order, per tax class and for shipping, for new items.
+		$rate_ids_by_class = $this->get_order_rate_ids_by_class( $order, $snapshot );
+		$shipping          = $this->get_order_shipping_rate_ids( $order, $snapshot );
+		$shipping_rate_ids = $shipping['rate_ids'];
+		$untaxed_shipping  = $shipping['untaxed'];
 
-		$untaxed = array();
-		$planned = array();
+		$untaxed       = array();
+		$planned       = array();
+		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
 			$is_shipping = 'shipping' === $item->get_type();
 			$key         = $is_shipping ? 'shipping_' . $item_id : $item_id;
@@ -7422,7 +7823,11 @@ class WC_Connect_TaxJar_Integration {
 				$is_rated = 0.0 !== (float) $this->get_order_item_saved_base( $item )['total'] || 0.0 === (float) $item->get_total();
 			}
 
-			if ( $is_known && ! in_array( (int) $item_id, $changed_ids, true ) ) {
+			$is_discount_fee = $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status();
+
+			// An item the edit left as it was keeps its tax. Not a discount fee: its tax
+			// follows the other items', split below.
+			if ( $is_known && ! in_array( (int) $item_id, $changed_ids, true ) && ! $is_discount_fee ) {
 				if ( isset( $snapshot['item_taxes'][ $key ] ) ) {
 					$planned[] = array(
 						'item'     => $item,
@@ -7442,13 +7847,14 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
-			// A negative fee is split across the order's tax classes, as WooCommerce splits
-			// it, whether it is new, changed, or moved to another class or made taxable.
-			if ( $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status() ) {
-				$fee_taxes = $this->split_negative_fee_taxes( $order, $item, $rates, $paid_rate_ids_by_class, $paid_shipping_rate_ids );
-				$planned[] = array(
+			// A negative fee takes off the tax the other items get, whether it is new,
+			// changed, moved to another class or made taxable, or left as it was while
+			// the items it is shared over changed: split once they are planned.
+			if ( $is_discount_fee ) {
+				$negative_fees[ count( $planned ) ] = $item;
+				$planned[]                          = array(
 					'item'     => $item,
-					'taxes'    => $fee_taxes ? array( 'total' => $fee_taxes ) : false,
+					'taxes'    => false,
 					'run_hook' => true,
 				);
 				continue;
@@ -7509,6 +7915,18 @@ class WC_Connect_TaxJar_Integration {
 				'taxes'    => $taxes,
 				'run_hook' => true,
 			);
+		}
+
+		if ( $negative_fees ) {
+			$taxes_by_item = array();
+			foreach ( $planned as $entry ) {
+				$taxes_by_item[ spl_object_id( $entry['item'] ) ] = is_array( $entry['taxes'] ) ? ( $entry['taxes']['total'] ?? array() ) : array();
+			}
+			$split = $this->split_negative_fees_taxes( $order, $taxes_by_item );
+			foreach ( $negative_fees as $index => $fee ) {
+				$fee_taxes                  = $split[ spl_object_id( $fee ) ] ?? array();
+				$planned[ $index ]['taxes'] = $fee_taxes ? array( 'total' => $fee_taxes ) : false;
+			}
 		}
 
 		return array(
@@ -8967,8 +9385,10 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Every line is re-taxed: the old rates belonged to the old address, or there were
 	 * none. A fee is taxed at the rates of a product in its tax class, or keeps the tax
-	 * WC gave it when no product in that class has rates from the lookup. The address
-	 * and the change are recorded in a note when the address changed or the tax moved.
+	 * WC gave it when no product in that class has rates from the lookup. A taxable
+	 * negative fee (a discount) takes off only the tax the other items now get (see
+	 * split_negative_fees_taxes()), whatever its tax class. The address and the change
+	 * are recorded in a note when the address changed or the tax moved.
 	 *
 	 * An answer without rates means the store has no nexus at the address. The tax WC
 	 * calculated from the rate table is kept then, as checkout and the admin Recalculate
@@ -9026,12 +9446,19 @@ class WC_Connect_TaxJar_Integration {
 		}
 		$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
 
-		$percents = array();
-		$untaxed  = array();
+		$percents      = array();
+		$untaxed       = array();
+		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_key => $item ) {
 			if ( 'taxable' !== $item->get_tax_status() ) {
 				$item->set_taxes( false );
 				$this->run_order_item_tax_hook( $item );
+				continue;
+			}
+
+			// A negative fee takes off the tax the other items get: split once they are taxed.
+			if ( $this->is_negative_fee( $item ) ) {
+				$negative_fees[] = $item;
 				continue;
 			}
 
@@ -9069,6 +9496,15 @@ class WC_Connect_TaxJar_Integration {
 
 			foreach ( $rates as $rate_id => $rate ) {
 				$percents[ $rate_id ] = array( 'rate_percent' => $rate['rate'] );
+			}
+		}
+
+		if ( $negative_fees ) {
+			$split = $this->split_negative_fees_taxes( $order );
+			foreach ( $negative_fees as $fee ) {
+				$fee_taxes = $split[ spl_object_id( $fee ) ] ?? array();
+				$fee->set_taxes( $fee_taxes ? array( 'total' => $fee_taxes ) : false );
+				$this->run_order_item_tax_hook( $fee );
 			}
 		}
 

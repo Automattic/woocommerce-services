@@ -745,6 +745,80 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Banners that name the features the store gets, with the description a US store reads
+	 * and the one a store outside the US reads.
+	 *
+	 * @return array[]
+	 */
+	public function provide_feature_banners() {
+		return array(
+			'before connection'    => array(
+				'show_banner_before_connection',
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
+			),
+			'site-only connection' => array(
+				'show_banner_site_only_connection',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated sales tax calculation for US stores.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+			),
+			'after connection'     => array(
+				'show_banner_after_connection',
+				'You can now enjoy automated sales tax calculation for US stores.',
+				'You can now enjoy automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+			),
+			'terms of service'     => array(
+				'show_tos_banner',
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
+			),
+		);
+	}
+
+	/**
+	 * A US store's banner reads "automated sales tax calculation for US stores", with no "designed for stores based in the United States" note.
+	 *
+	 * @dataProvider provide_feature_banners
+	 *
+	 * @param string $method  Banner handler.
+	 * @param string $us_text Description a US store reads.
+	 */
+	public function test_feature_banner_wording_for_us_store( $method, $us_text ) {
+		$nux = $this->arm_banner();
+		update_option( 'woocommerce_default_country', 'US:CA' );
+
+		$result = $this->run_banner( $nux, $method );
+
+		$this->assertNull( $result['redirect'] );
+		$this->assertStringContainsString( esc_html( $us_text ), $result['output'] );
+		$this->assertStringNotContainsString( 'designed for stores based in the United States', $result['output'] );
+	}
+
+	/**
+	 * Outside the US, the banner reads "automated tax calculation" and says that WooCommerce Tax
+	 * is designed for stores based in the United States.
+	 *
+	 * @dataProvider provide_feature_banners
+	 *
+	 * @param string $method      Banner handler.
+	 * @param string $us_text     Description a US store reads (not used here).
+	 * @param string $non_us_text Description a store outside the US reads.
+	 */
+	public function test_feature_banner_wording_for_store_outside_us( $method, $us_text, $non_us_text ) {
+		$nux = $this->arm_banner();
+
+		foreach ( array( 'CA:ON', 'AU:NSW', 'DE' ) as $default_country ) {
+			update_option( 'woocommerce_default_country', $default_country );
+
+			$result = $this->run_banner( $nux, $method );
+
+			$this->assertNull( $result['redirect'], $default_country );
+			$this->assertStringContainsString( esc_html( $non_us_text ), $result['output'], $default_country );
+			$this->assertStringNotContainsString( 'sales tax', $result['output'], $default_country );
+		}
+	}
+
+	/**
 	 * The banner gate does not touch instance state, so build the object without
 	 * running the constructor to avoid pulling in the tracks and shipping label deps.
 	 */

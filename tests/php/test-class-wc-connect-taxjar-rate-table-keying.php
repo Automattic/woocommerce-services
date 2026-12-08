@@ -156,6 +156,27 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A rural address in 81323 (29211 Highway 184, 81323-9308): 3.3%, answered with the
+	 * county alone and no city.
+	 *
+	 * @return array{jurisdictions: array, rates: array}
+	 */
+	private static function dolores_rural_county_only() {
+		return array(
+			'jurisdictions' => array(
+				'county' => 'MONTEZUMA',
+			),
+			'rates'         => array(
+				'combined_tax_rate'    => 0.033,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.004,
+				'state_sales_tax_rate' => 0.029,
+			),
+		);
+	}
+
+	/**
 	 * The misspelled town "Delores" in 81323: answered as another tax area, 8.97%.
 	 *
 	 * @return array{jurisdictions: array, rates: array}
@@ -202,7 +223,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 *
 	 * A new integration remembers nothing from an earlier one, as a new request.
 	 *
-	 * @param array $answer Jurisdictions and rates, as the fixtures above.
+	 * @param array $answer Jurisdictions and rates, as the fixtures above, and optionally
+	 *                      `freight_taxable` (false when left out). Empty jurisdictions
+	 *                      are left out of the answer.
 	 * @param array $store  Store address.
 	 * @return WC_Connect_TaxJar_Integration
 	 */
@@ -240,19 +263,17 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 					);
 				}
 
-				return array(
-					'body' => wp_json_encode(
-						array(
-							'tax' => array(
-								'rate'            => $answer['rates']['combined_tax_rate'],
-								'freight_taxable' => false,
-								'has_nexus'       => true,
-								'jurisdictions'   => $answer['jurisdictions'],
-								'breakdown'       => array( 'line_items' => $lines ),
-							),
-						)
-					),
+				$tax = array(
+					'rate'            => $answer['rates']['combined_tax_rate'],
+					'freight_taxable' => $answer['freight_taxable'] ?? false,
+					'has_nexus'       => true,
+					'breakdown'       => array( 'line_items' => $lines ),
 				);
+				if ( ! empty( $answer['jurisdictions'] ) ) {
+					$tax['jurisdictions'] = $answer['jurisdictions'];
+				}
+
+				return array( 'body' => wp_json_encode( array( 'tax' => $tax ) ) );
 			}
 		);
 
@@ -262,10 +283,10 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	/**
 	 * Look up the tax on the product at an address, as checkout does.
 	 *
-	 * @param array  $answer Jurisdictions and rates TaxJar answers with.
-	 * @param string $zip    Postcode as typed.
-	 * @param string $city   City as typed.
-	 * @param string $state  State.
+	 * @param array  $answer  Jurisdictions and rates TaxJar answers with.
+	 * @param string $zip     Postcode as typed.
+	 * @param string $city    City as typed.
+	 * @param string $state   State.
 	 * @param array  $store   Store address.
 	 * @param string $country Country.
 	 * @return array calculate_tax() result.
@@ -360,6 +381,25 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Ids of the rows located at exactly one postcode and city, by priority.
+	 *
+	 * @param string $postcode Postcode as stored.
+	 * @param string $city     City as stored.
+	 * @return int[]
+	 */
+	private function ids_located_at( $postcode, $city ) {
+		$ids = array();
+		foreach ( $this->rows() as $row ) {
+			if ( array( $postcode ) === $row['postcodes'] && array( $city ) === $row['cities'] ) {
+				$ids[ $row['priority'] ] = $row['id'];
+			}
+		}
+		ksort( $ids );
+
+		return array_values( $ids );
+	}
+
+	/**
 	 * What an order taxed from the table (a lookup TaxJar does not answer, a REST or POS order) is charged at an address.
 	 *
 	 * @param string $postcode Postcode as typed.
@@ -368,7 +408,32 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * @return float Sum of the matched rates, as a percentage.
 	 */
 	private function table_rate( $postcode, $city, $state = 'CO' ) {
-		$rates = WC_Tax::find_rates(
+		return round( (float) array_sum( wp_list_pluck( $this->table_rates( $postcode, $city, $state ), 'rate' ) ), 4 );
+	}
+
+	/**
+	 * The rate ids such an order is charged under at an address, by priority. WooCommerce
+	 * Analytics groups the order's taxes by these ids (WOOTAX-255).
+	 *
+	 * @param string $postcode Postcode as typed.
+	 * @param string $city     City as typed.
+	 * @param string $state    State.
+	 * @return int[]
+	 */
+	private function table_rate_ids( $postcode, $city, $state = 'CO' ) {
+		return array_map( 'intval', array_keys( $this->table_rates( $postcode, $city, $state ) ) );
+	}
+
+	/**
+	 * The rows WooCommerce matches at an address, by rate id.
+	 *
+	 * @param string $postcode Postcode as typed.
+	 * @param string $city     City as typed.
+	 * @param string $state    State.
+	 * @return array[]
+	 */
+	private function table_rates( $postcode, $city, $state = 'CO' ) {
+		return WC_Tax::find_rates(
 			\Automattic\WCServices\Tax\Address::from_options(
 				array(
 					'to_country' => 'US',
@@ -378,8 +443,6 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 				)
 			)->to_find_rates_args( '' )
 		);
-
-		return round( (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 4 );
 	}
 
 	/**
@@ -417,31 +480,91 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Today a lookup saves each tax TaxJar answered above 0% in a row located at the
-	 * postcode and city the customer typed (one location row each), named after the tax
-	 * area in the answer. A tax answered at 0% (County here) gets no row (WOOTAX-416).
+	 * Today a lookup saves each tax in a row located at the postcode and city the customer
+	 * typed (one location row each).
 	 *
-	 * WOOTAX-314 is expected to change where the rows are located.
+	 * WOOTAX-314 is expected to change where the rows are located. Which taxes get a row,
+	 * and at what rate, is pinned by
+	 * test_a_tax_answered_at_zero_gets_no_row_and_rows_follow_the_answer_on_shipping().
 	 */
 	public function test_today_rows_are_located_at_the_typed_postcode_and_city() {
 		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
 
 		$rows = $this->rows();
-		$this->assertCount( 3, $rows );
+		$this->assertNotEmpty( $rows );
+
+		foreach ( $rows as $row ) {
+			$this->assertSame( array( 'CO', array( '81323' ), array( 'DOLORES' ) ), array( $row['state'], $row['postcodes'], $row['cities'] ), $row['name'] );
+		}
+	}
+
+	/**
+	 * A lookup saves each tax TaxJar answered above 0% in a row of its own, at the priority
+	 * of its place among the US taxes (City 1, County 2, Special 3, State 4). A tax answered
+	 * at 0% (County here) gets no row (WOOTAX-416). Each row is taxed on shipping when the
+	 * answer says shipping is taxable, and not when it says it is not.
+	 *
+	 * This must stay true after WOOTAX-314, wherever the rows are located.
+	 *
+	 * @dataProvider provide_freight_taxable
+	 *
+	 * @param bool $freight_taxable Whether the answer taxes shipping.
+	 * @param int  $shipping        The rows' Shipping setting.
+	 */
+	public function test_a_tax_answered_at_zero_gets_no_row_and_rows_follow_the_answer_on_shipping( $freight_taxable, $shipping ) {
+		$answer                    = self::dolores_in_town();
+		$answer['freight_taxable'] = $freight_taxable;
+
+		$this->look_up( $answer, '81323', 'Dolores' );
 
 		$this->assertSame(
 			array(
-				array( 'MONTEZUMA DOLORES : City Tax', 'CO', 1, 4.0, 0, array( '81323' ), array( 'DOLORES' ) ),
-				array( 'MONTEZUMA DOLORES : Special Tax', 'CO', 3, 0.4, 0, array( '81323' ), array( 'DOLORES' ) ),
-				array( 'MONTEZUMA DOLORES : State Sales Tax', 'CO', 4, 2.9, 0, array( '81323' ), array( 'DOLORES' ) ),
+				array( 1, 'MONTEZUMA DOLORES : City Tax', 4.0, $shipping ),
+				array( 3, 'MONTEZUMA DOLORES : Special Tax', 0.4, $shipping ),
+				array( 4, 'MONTEZUMA DOLORES : State Sales Tax', 2.9, $shipping ),
 			),
 			array_map(
 				static function ( $row ) {
-					return array( $row['name'], $row['state'], $row['priority'], $row['rate'], $row['shipping'], $row['postcodes'], $row['cities'] );
+					return array( $row['priority'], $row['name'], $row['rate'], $row['shipping'] );
 				},
-				$rows
+				$this->rows()
 			)
 		);
+	}
+
+	/**
+	 * Answers that tax shipping and answers that do not.
+	 *
+	 * @return array
+	 */
+	public function provide_freight_taxable() {
+		return array(
+			'shipping not taxed' => array( false, 0 ),
+			'shipping taxed'     => array( true, 1 ),
+		);
+	}
+
+	/**
+	 * A lookup leaves a merchant's own state-wide rows as they are: one at the priority of
+	 * an answered tax (State, 4) and one above the answered taxes (5), which the lookup
+	 * keeps off the looked-up addresses with rows of its own.
+	 *
+	 * This must stay true after WOOTAX-314.
+	 */
+	public function test_a_lookup_leaves_a_merchants_state_wide_row_as_it_is() {
+		$merchant_ids = array( $this->insert_state_wide_row( 4 ), $this->insert_state_wide_row( 5 ) );
+		$before       = array_map( array( WC_Tax::class, '_get_tax_rate' ), $merchant_ids );
+
+		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+
+		$this->assertSame( $before, array_map( array( WC_Tax::class, '_get_tax_rate' ), $merchant_ids ), 'A merchant\'s row changed.' );
+
+		foreach ( $this->rows() as $row ) {
+			if ( in_array( $row['id'], $merchant_ids, true ) ) {
+				$this->assertSame( array( array(), array() ), array( $row['postcodes'], $row['cities'] ), 'A merchant\'s row got a location.' );
+			}
+		}
 	}
 
 	/**
@@ -598,12 +721,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * Today the rows saved for the plain ZIP also tax its ZIP+4s, from WooCommerce 11.3.1,
 	 * which matches a ZIP+4 to rows limited to its 5-digit ZIP. Before 11.3.1 they do not.
 	 *
-	 * A ZIP+4 never looked up gets the plain ZIP's rates. A ZIP+4 that was looked up keeps
-	 * its own rows, but at a priority where it has none, the plain ZIP's row still matches:
-	 * 81323-9704 is outside town and TaxJar answers no City tax for it, so it gets no City
-	 * row, and the table charges it the in-town City tax of 81323 (7.3% instead of 3.3%).
-	 * Checkout charges the rate ids TaxJar answered, so this is what an order taxed from the
-	 * table is charged (a lookup TaxJar does not answer, a REST or POS order).
+	 * A ZIP+4 never looked up gets the plain ZIP's rates. A ZIP+4 looked up after the plain
+	 * ZIP is charged under the plain ZIP's rows, not its own: both match it equally well,
+	 * and WooCommerce takes the older row. So its orders are grouped under the plain ZIP's
+	 * rate ids in WooCommerce Analytics (WOOTAX-255). At a priority where the ZIP+4 has no
+	 * row, the plain ZIP's row matches too: 81323-9704 is outside town and TaxJar answers
+	 * no City tax for it, so it gets no City row, and the table charges it the in-town City
+	 * tax of 81323 (7.3% instead of 3.3%). Checkout charges the rate ids TaxJar answered,
+	 * so this is what an order taxed from the table is charged (a lookup TaxJar does not
+	 * answer, a REST or POS order).
 	 *
 	 * WOOTAX-314 is expected to change which addresses a saved set covers.
 	 */
@@ -611,13 +737,28 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$covered = self::zip_plus_4_matches_its_zip();
 
 		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+		$plain_zip = $this->ids_located_at( '81323', 'DOLORES' );
 
 		$this->assertSame( $covered ? 7.3 : 0.0, $this->table_rate( '81323-9704', 'Dolores' ), 'A ZIP+4 never looked up' );
+
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+
+		$this->assertSame(
+			$covered ? $plain_zip : $this->ids_located_at( '813239733', 'DOLORES' ),
+			$this->table_rate_ids( '81323-9733', 'Dolores' ),
+			'The rate ids of a ZIP+4 looked up in town'
+		);
 
 		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
 
 		$this->assertSame( $covered ? 7.3 : 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'A ZIP+4 looked up outside town' );
+		$this->assertSame(
+			$covered ? $plain_zip : $this->ids_located_at( '813239704', 'DOLORES' ),
+			$this->table_rate_ids( '81323-9704', 'Dolores' ),
+			'The rate ids of a ZIP+4 looked up outside town'
+		);
 		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), 'The plain ZIP' );
+		$this->assertSame( $plain_zip, $this->table_rate_ids( '81323', 'Dolores' ), 'The rate ids of the plain ZIP' );
 	}
 
 	/**
@@ -688,8 +829,8 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 	/**
 	 * Today a merchant's rate for all of Colorado above the answered taxes is kept off each
-	 * typed address by a 0% row of its own (WOOTAX-342 / WOOTAX-355). The merchant's row is
-	 * not changed.
+	 * typed address by a 0% row of its own (WOOTAX-342 / WOOTAX-355). That the merchant's
+	 * row is not changed is pinned by test_a_lookup_leaves_a_merchants_state_wide_row_as_it_is().
 	 *
 	 * Before WooCommerce 11.3.1, the plain ZIP and its ZIP+4 get two such rows with the same
 	 * name. From 11.3.1 the ZIP+4 matches the plain ZIP's 0% row, which outranks the
@@ -700,7 +841,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * WOOTAX-314 is expected to change how many of these rows a tax area gets.
 	 */
 	public function test_today_a_state_wide_rate_is_kept_off_each_typed_address_by_its_own_zero_rate_row() {
-		$merchant_id = $this->insert_state_wide_row( 5 );
+		$this->insert_state_wide_row( 5 );
 
 		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
 		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
@@ -719,9 +860,6 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), 'The state-wide rate added to the ZIP+4.' );
 		// From WooCommerce 11.3.1 the plain ZIP's rows cover a ZIP+4 never looked up.
 		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 1.0, $this->table_rate( '81323-9704', 'Dolores' ), 'An address never looked up.' );
-
-		$merchant = WC_Tax::_get_tax_rate( $merchant_id );
-		$this->assertSame( array( 'Colorado', '1.0000', '5' ), array( $merchant['tax_rate_name'], $merchant['tax_rate'], (string) $merchant['tax_rate_priority'] ) );
 	}
 
 	/**
@@ -770,24 +908,35 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 	/**
 	 * Names of the rows a lookup writes. A US name carries the tax area from the answer and
-	 * nothing of the typed address: the county alone when the answer has no city (Dolores
-	 * outside town, typed without a street), no prefix when it has neither. Outside the
-	 * US the name is upper-cased, and a country-level rate in a VAT country is "VAT".
+	 * nothing of the typed address: the county alone when the answer has no city (a rural
+	 * address, 81323-9308 at 29211 Highway 184, typed with the town Dolores), no prefix
+	 * when it has neither. Outside the US the name is upper-cased, and a country-level rate
+	 * in a VAT country is "VAT".
 	 *
 	 * This must stay true after WOOTAX-314 (WOOTAX-274 naming).
 	 *
 	 * @dataProvider provide_rate_names
 	 *
-	 * @param string $key           TaxJar rate key.
-	 * @param string $country       Destination country.
-	 * @param array  $jurisdictions Jurisdictions from the answer.
-	 * @param string $expected      Row name.
+	 * @param array    $answer   Jurisdictions and rates TaxJar answers with.
+	 * @param array    $address  Country, state, postcode and city as typed.
+	 * @param string[] $expected Names of the rows the line is taxed under, by priority.
 	 */
-	public function test_rate_name_carries_the_tax_area_of_the_answer( $key, $country, array $jurisdictions, $expected ) {
-		$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'generate_itemized_tax_rate_name' );
-		$method->setAccessible( true );
+	public function test_rate_name_carries_the_tax_area_of_the_answer( array $answer, array $address, array $expected ) {
+		list( $country, $state, $zip, $city ) = $address;
 
-		$this->assertSame( $expected, $method->invoke( null, $key, $country, $jurisdictions ) );
+		$taxes = $this->look_up( $answer, $zip, $city, $state, array(), $country );
+
+		$this->assertSame(
+			$expected,
+			array_map(
+				static function ( $id ) {
+					return WC_Tax::_get_tax_rate( $id )['tax_rate_name'];
+				},
+				array_values( $taxes['rate_ids'][ $this->line_id() ] )
+			),
+			'The names the line is taxed under.'
+		);
+		$this->assertSame( $expected, wp_list_pluck( $this->rows(), 'name' ), 'The names of the rows saved.' );
 	}
 
 	/**
@@ -796,28 +945,51 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * @return array
 	 */
 	public function provide_rate_names() {
+		$no_tax_area                  = self::dolores_in_town();
+		$no_tax_area['jurisdictions'] = array();
+
 		return array(
 			'county and city' => array(
-				'state_sales_tax_rate',
-				'US',
-				array(
-					'county' => 'MONTEZUMA',
-					'city'   => 'DOLORES',
-				),
-				'MONTEZUMA DOLORES : State Sales Tax',
+				self::dolores_in_town(),
+				array( 'US', 'CO', '81323', 'Dolores' ),
+				array( 'MONTEZUMA DOLORES : City Tax', 'MONTEZUMA DOLORES : Special Tax', 'MONTEZUMA DOLORES : State Sales Tax' ),
 			),
 			'county only'     => array(
-				'special_tax_rate',
-				'US',
-				array(
-					'county' => 'MONTEZUMA',
-					'city'   => '',
-				),
-				'MONTEZUMA : Special Tax',
+				self::dolores_rural_county_only(),
+				array( 'US', 'CO', '81323-9308', 'Dolores' ),
+				array( 'MONTEZUMA : Special Tax', 'MONTEZUMA : State Sales Tax' ),
 			),
-			'no tax area'     => array( 'state_sales_tax_rate', 'US', array(), 'State Sales Tax' ),
-			'outside the US'  => array( 'gst_tax_rate', 'CA', array(), 'GST TAX' ),
-			'VAT country'     => array( 'country_tax_rate', 'DE', array(), 'VAT' ),
+			'no tax area'     => array(
+				$no_tax_area,
+				array( 'US', 'CO', '81323', 'Dolores' ),
+				array( 'City Tax', 'Special Tax', 'State Sales Tax' ),
+			),
+			'outside the US'  => array(
+				array(
+					'jurisdictions' => array(
+						'country' => 'CA',
+						'state'   => 'ON',
+					),
+					'rates'         => array(
+						'combined_tax_rate' => 0.13,
+						'gst_tax_rate'      => 0.05,
+						'pst_tax_rate'      => 0.08,
+					),
+				),
+				array( 'CA', 'ON', 'K1A 0B1', 'Ottawa' ),
+				array( 'GST TAX', 'PST TAX' ),
+			),
+			'VAT country'     => array(
+				array(
+					'jurisdictions' => array( 'country' => 'DE' ),
+					'rates'         => array(
+						'combined_tax_rate' => 0.19,
+						'country_tax_rate'  => 0.19,
+					),
+				),
+				array( 'DE', '', '10115', 'Berlin' ),
+				array( 'VAT' ),
+			),
 		);
 	}
 

@@ -3,7 +3,7 @@
  * Plugin Name: WooCommerce Tax
  * Requires Plugins: woocommerce
  * Plugin URI: https://woocommerce.com/
- * Description: Automated tax calculation for WooCommerce.
+ * Description: Automated sales tax calculation for WooCommerce stores in the United States.
  * Author: WooCommerce
  * Author URI: https://woocommerce.com/
  * Text Domain: woocommerce-services
@@ -14,8 +14,8 @@
  * Requires Plugins: woocommerce
  * Requires PHP: 7.4
  * Requires at least: 7.1
- * WC requires at least: 11.1
- * WC tested up to: 11.3
+ * WC requires at least: 11.2
+ * WC tested up to: 11.4
  *
  * Copyright (c) 2017-2023 Automattic
  *
@@ -706,6 +706,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		public function on_plugins_loaded() {
+			// First, so the schemas row stops being autoloaded even where the plugin stays idle below.
+			WC_Connect_Options::maybe_disable_autoload();
 
 			/**
 			 * Allow third party logic to determine if this plugin should initiate its logic.
@@ -1169,9 +1171,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function init_live_rates() {
 			$schemas_store = $this->get_service_schemas_store();
-			$schemas       = $schemas_store->get_service_schemas();
 
-			if ( $schemas ) {
+			if ( $schemas_store->has_service_schemas() ) {
 				add_filter( 'woocommerce_shipping_methods', array( $this, 'woocommerce_shipping_methods' ) );
 				add_action( 'woocommerce_load_shipping_methods', array( $this, 'woocommerce_load_shipping_methods' ) );
 				add_filter( 'woocommerce_payment_gateways', array( $this, 'woocommerce_payment_gateways' ) );
@@ -1778,10 +1779,10 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function schedule_service_schemas_fetch() {
 			$schemas_store     = $this->get_service_schemas_store();
-			$schemas           = $schemas_store->get_service_schemas();
+			$has_schemas       = $schemas_store->has_service_schemas();
 			$last_fetch_result = $schemas_store->get_last_fetch_result_code();
 
-			if ( ! $schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
+			if ( ! $has_schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
 				$schemas_store->fetch_service_schemas_from_connect_server();
 			} elseif ( defined( 'WOOCOMMERCE_CONNECT_FREQUENT_FETCH' ) && WOOCOMMERCE_CONNECT_FREQUENT_FETCH ) {
 				$schemas_store->fetch_service_schemas_from_connect_server();
@@ -2251,7 +2252,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_legacy_sites() {
-			return __( 'Hosted services for WooCommerce: automated tax calculation, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
+			return __( 'Hosted services for WooCommerce: automated sales tax calculation for US stores, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
 		}
 
 		private function get_plugin_name_for_new_sites() {
@@ -2259,7 +2260,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_new_sites() {
-			return __( 'Automated tax calculation for WooCommerce.', 'woocommerce-services' );
+			return __( 'Automated sales tax calculation for WooCommerce stores in the United States.', 'woocommerce-services' );
 		}
 
 		/**
