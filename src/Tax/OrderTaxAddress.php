@@ -1,0 +1,92 @@
+<?php
+/**
+ * Keeps the checked tax address on the order.
+ *
+ * Checkout checks the customer's address with TaxJar (CustomerAddressValidator). The
+ * result is saved in hidden order meta with a fingerprint of the typed address, so
+ * later lookups for the order (an edit, Recalculate) send the same address without
+ * checking it again, even after the shared cache has expired or while TaxJar is down.
+ * When the order's address changes, the fingerprint no longer matches, the new
+ * address is checked and the meta is replaced.
+ *
+ * The meta holds a customer address, so it is erased with the order's other
+ * personal data.
+ *
+ * @internal Not part of the public API; may change without notice.
+ *
+ * @package Automattic/WCServices
+ */
+
+namespace Automattic\WCServices\Tax;
+
+use WC_Order;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * The checked tax address of an order.
+ */
+final class OrderTaxAddress {
+
+	/**
+	 * Order meta key. Leading underscore: hidden from the custom fields box.
+	 */
+	const META_KEY = '_wcs_tax_validated_address';
+
+	/**
+	 * Register hooks.
+	 */
+	public static function init() {
+		add_action( 'woocommerce_privacy_remove_order_personal_data', array( self::class, 'erase' ), 10, 1 );
+	}
+
+	/**
+	 * The saved result for this order, if it was made for this address.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param Address  $address Address the order is taxed at, as typed.
+	 * @return array|null A result in CustomerAddressValidator::check()'s shape, or null.
+	 */
+	public static function get( WC_Order $order, Address $address ) {
+		$result = $order->get_meta( self::META_KEY, true, 'edit' );
+
+		return CustomerAddressValidator::is_result_for( $result, CustomerAddressValidator::fingerprint( $address ) ) ? $result : null;
+	}
+
+	/**
+	 * Save a result on the order.
+	 *
+	 * Saves only the meta when the order exists, so the order's own save hooks don't
+	 * run in the middle of a tax calculation. An order not saved yet gets the meta with
+	 * its first save.
+	 *
+	 * @param WC_Order $order  Order.
+	 * @param array    $result Result from CustomerAddressValidator::check().
+	 */
+	public static function save( WC_Order $order, array $result ) {
+		$current = $order->get_meta( self::META_KEY, true, 'edit' );
+		if ( $current === $result ) {
+			return;
+		}
+
+		$order->update_meta_data( self::META_KEY, $result );
+
+		if ( $order->get_id() ) {
+			$order->save_meta_data();
+		}
+	}
+
+	/**
+	 * Remove the saved address when the order's personal data is erased.
+	 *
+	 * @param mixed $order Order passed by WooCommerce's privacy eraser.
+	 */
+	public static function erase( $order ) {
+		if ( ! $order instanceof WC_Order || '' === $order->get_meta( self::META_KEY, true, 'edit' ) ) {
+			return;
+		}
+
+		$order->delete_meta_data( self::META_KEY );
+		$order->save_meta_data();
+	}
+}

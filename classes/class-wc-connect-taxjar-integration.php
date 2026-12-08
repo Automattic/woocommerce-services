@@ -2,6 +2,8 @@
 
 use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\Address;
+use Automattic\WCServices\Tax\CustomerAddressValidator;
+use Automattic\WCServices\Tax\OrderTaxAddress;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
@@ -402,6 +404,21 @@ class WC_Connect_TaxJar_Integration {
 	private $is_cart_lookup = false;
 
 	/**
+	 * Checks the customer's address with TaxJar before a lookup. Null until first used,
+	 * false when its class is not loaded.
+	 *
+	 * @var CustomerAddressValidator|false|null
+	 */
+	private $customer_address_validator = null;
+
+	/**
+	 * The order the lookups running now are for, so the checked address it keeps is used.
+	 *
+	 * @var WC_Order|null
+	 */
+	private $tax_address_order = null;
+
+	/**
 	 * How many lookups in this request got no answer from the tax service.
 	 *
 	 * Counted by calculate_tax(): a request that failed or timed out, an answer other
@@ -726,6 +743,14 @@ class WC_Connect_TaxJar_Integration {
 			$store_address_verifier = new StoreAddressVerifier( $this->api_client, $this );
 			$store_address_verifier->init();
 			( new StoreAddressNotice( $store_address_verifier ) )->init();
+		}
+
+		// Keep the customer address checked at checkout on the order, for its later lookups.
+		// Guarded like the store address check above.
+		if ( class_exists( OrderTaxAddress::class ) && class_exists( CustomerAddressValidator::class ) ) {
+			OrderTaxAddress::init();
+			add_action( 'woocommerce_checkout_order_created', array( $this, 'remember_checked_tax_address' ), 10, 1 );
+			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'remember_checked_tax_address' ), 10, 1 );
 		}
 
 		// Tell the merchant about orders that got no tax because the tax service did not
@@ -1532,18 +1557,23 @@ class WC_Connect_TaxJar_Integration {
 		} else {
 			$shipping = $order->get_total_shipping(); // Woo 2.6
 		}
-		$unanswered_before = $this->unanswered_lookups;
-		$taxes             = $this->calculate_tax(
-			array(
-				'to_country'      => $address['to_country'],
-				'to_state'        => $address['to_state'],
-				'to_zip'          => $address['to_zip'],
-				'to_city'         => $address['to_city'],
-				'to_street'       => $address['to_street'],
-				'shipping_amount' => $shipping,
-				'line_items'      => $line_items,
-			)
-		);
+		$unanswered_before       = $this->unanswered_lookups;
+		$this->tax_address_order = $order instanceof WC_Order ? $order : null;
+		try {
+			$taxes = $this->calculate_tax(
+				array(
+					'to_country'      => $address['to_country'],
+					'to_state'        => $address['to_state'],
+					'to_zip'          => $address['to_zip'],
+					'to_city'         => $address['to_city'],
+					'to_street'       => $address['to_street'],
+					'shipping_amount' => $shipping,
+					'line_items'      => $line_items,
+				)
+			);
+		} finally {
+			$this->tax_address_order = null;
+		}
 
 		// WooCommerce then taxes the order from the rate table. If the lookup got no answer
 		// and no saved rate applies, the order gets no tax, and a note (see
@@ -3161,6 +3191,96 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * The validator of customer addresses, or null when its class is not loaded.
+	 *
+	 * @return CustomerAddressValidator|null
+	 */
+	private function get_customer_address_validator() {
+		if ( null === $this->customer_address_validator ) {
+			// Guarded like the store address check in init(): a request served mid-update can
+			// run this file against the previous version's autoloader manifest. A subclass
+			// that skips this constructor has no API client to check with.
+			$this->customer_address_validator = class_exists( CustomerAddressValidator::class ) && class_exists( OrderTaxAddress::class ) && $this->api_client instanceof WC_Connect_API_Client
+				? new CustomerAddressValidator( $this->api_client, $this )
+				: false;
+		}
+
+		return $this->customer_address_validator ? $this->customer_address_validator : null;
+	}
+
+	/**
+	 * The destination address to send TaxJar: the customer's address as TaxJar's address
+	 * validation knows it, or the typed address when there is no such answer.
+	 *
+	 * A lookup for an order uses the checked address the order keeps, while the order is
+	 * still taxed at the address it was checked for, without asking again. Otherwise the
+	 * address is checked (a cached result, or one request), and an order keeps the result.
+	 * Locked orders never get here: their tax is not looked up.
+	 *
+	 * @param Address $destination   Destination as typed.
+	 * @param Address $store_address Store address, sent as the origin.
+	 * @return Address The address to send. The same object when nothing changes.
+	 */
+	private function get_destination_for_tax( Address $destination, Address $store_address ) {
+		$validator = $this->get_customer_address_validator();
+
+		if ( null === $validator || ! $validator->should_check( $destination, $store_address ) ) {
+			return $destination;
+		}
+
+		$order  = $this->tax_address_order;
+		$result = $order instanceof WC_Order ? OrderTaxAddress::get( $order, $destination ) : null;
+
+		if ( null === $result ) {
+			$result = $validator->check( $destination );
+
+			if ( null === $result ) {
+				return $destination;
+			}
+
+			if ( $order instanceof WC_Order ) {
+				OrderTaxAddress::save( $order, $result );
+			}
+		} else {
+			$this->_log( 'Using the customer address checked for order ' . $order->get_id() . '.' );
+		}
+
+		return CustomerAddressValidator::address_for_tax( $result, $destination );
+	}
+
+	/**
+	 * Keep the customer address checked during checkout on the new order.
+	 *
+	 * Only a result already made for the order's address is kept: this never asks
+	 * TaxJar. An order with none checks its address on its first lookup.
+	 *
+	 * @param mixed $order The order checkout created.
+	 */
+	public function remember_checked_tax_address( $order ) {
+		$validator = $this->get_customer_address_validator();
+
+		if ( null === $validator || ! $order instanceof WC_Order ) {
+			return;
+		}
+
+		$type = $this->get_order_tax_location_type( $order );
+		if ( 'base' === $type ) {
+			return;
+		}
+
+		$address = $this->with_state_code( $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $type ), $order ) );
+
+		if ( ! $validator->should_check( $address, Address::from_store_settings( $this->get_store_settings() ) ) ) {
+			return;
+		}
+
+		$result = $validator->get_cached( $address );
+		if ( null !== $result ) {
+			OrderTaxAddress::save( $order, $result );
+		}
+	}
+
+	/**
 	 * Calculate sales tax using SmartCalcs
 	 *
 	 * Direct from the TaxJar plugin, without Nexus check.
@@ -3296,6 +3416,14 @@ class WC_Connect_TaxJar_Integration {
 		if ( 'US' === $address_parts['from_country'] && 'US' === $address_parts['to_country'] && $address_parts['from_state'] !== $address_parts['to_state'] ) {
 			$this->_log( 'US from_state and to_state are different. No tax applies.' );
 			return $taxes;
+		}
+
+		// Send TaxJar the customer's address as TaxJar's address validation knows it, for
+		// tax only. The checked address is in the same state, so the check above holds.
+		// The rate rows below stay keyed on the typed address, which WooCommerce looks up.
+		$destination_for_tax = $this->get_destination_for_tax( $destination, $store_address );
+		if ( $destination_for_tax !== $destination ) {
+			$body = array_merge( $body, $destination_for_tax->to_taxjar_body( 'to_' ) );
 		}
 
 		// Either `amount` or `line_items` parameters are required to perform tax calculations.
@@ -8498,15 +8626,20 @@ class WC_Connect_TaxJar_Integration {
 				return self::ORDER_TAX_LOOKUP_BAD_ADDRESS;
 			}
 
-			$taxes = $this->calculate_tax(
-				array_merge(
-					$address->to_legacy_options(),
-					array(
-						'shipping_amount' => $type === $default_type ? $shipping : 0,
-						'line_items'      => $items,
+			$this->tax_address_order = $order;
+			try {
+				$taxes = $this->calculate_tax(
+					array_merge(
+						$address->to_legacy_options(),
+						array(
+							'shipping_amount' => $type === $default_type ? $shipping : 0,
+							'line_items'      => $items,
+						)
 					)
-				)
-			);
+				);
+			} finally {
+				$this->tax_address_order = null;
+			}
 
 			// calculate_tax() answers false for a failed request and for an address it
 			// refused to send alike. Tell them apart here, after the fact, so what it
