@@ -2633,6 +2633,204 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Calculate a cart of a $20 line at 4% and $10 untaxed shipping with taxable fees that
+	 * WooCommerce taxes in the order they are added, with optional callbacks on the cart's
+	 * fee taxes filter.
+	 *
+	 * @param array      $fees      Fee amounts by name, in the order they are added.
+	 * @param callable[] $callbacks Callbacks on woocommerce_cart_totals_get_fees_from_cart_taxes, by priority.
+	 * @return array[] What cart_fee_results() gives, then the cart tax and total.
+	 */
+	private function cart_with_fees_as_added( array $fees, array $callbacks = array() ) {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$this->ship_to( self::$places['C4']['to'] );
+		$this->hook( $this->taxjar( 'C4' ) );
+		$add_fees = static function ( $cart ) use ( $fees ) {
+			foreach ( $fees as $name => $amount ) {
+				$cart->add_fee( $name, $amount, true );
+			}
+		};
+		// WooCommerce sorts the fees that add first; here a plugin keeps the order they came in.
+		$rank     = array_flip( array_keys( $fees ) );
+		$as_added = static function ( $order, $a, $b ) use ( $rank ) {
+			return $rank[ $a->name ] <=> $rank[ $b->name ];
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $add_fees );
+		add_filter( 'woocommerce_sort_fees_callback', $as_added, 10, 3 );
+		foreach ( $callbacks as $priority => $callback ) {
+			add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $callback, $priority, 2 );
+		}
+		try {
+			$this->calculate_cart( array( $this->priced_product( '20' ) ) );
+			$fees_now = self::cart_fee_results();
+			$tax      = round( (float) WC()->cart->get_total_tax(), 2 );
+			$total    = round( (float) WC()->cart->get_total( 'edit' ), 2 );
+		} finally {
+			remove_action( 'woocommerce_cart_calculate_fees', $add_fees );
+			remove_filter( 'woocommerce_sort_fees_callback', $as_added, 10 );
+			foreach ( $callbacks as $priority => $callback ) {
+				remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $callback, $priority );
+			}
+		}
+		$this->assertSame( array_keys( $fees ), array_keys( $fees_now ), 'the fees are taxed in the order they are added' );
+
+		return array( $fees_now, $tax, $total );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: with no plugin, a discount taxed before two fees that add is split again when each of them is taxed and counts both: -3 x 1.20 / 40 = -0.09, tax 1.11, $38.11.
+	 */
+	public function test_cart_discount_fee_is_split_again_for_each_fee_that_adds_after_it() {
+		list( $fees, $tax, $total ) = $this->cart_with_fees_as_added(
+			array(
+				'Discount' => -3,
+				'Handling' => 5,
+				'Packing'  => 5,
+			)
+		);
+		$rate                       = self::cart_line_rate_id();
+
+		// Charged: 0.80 on the $20 line, 0.20 on each $5 fee, nothing on the $10 shipping.
+		// After Handling: -3 x 1.00 / 35 = -0.085714. After Packing: -3 x 1.20 / 40 = -0.09.
+		// Tax 0.80 + 0.20 + 0.20 - 0.09 = 1.11; total 20 + 10 - 3 + 5 + 5 + 1.11.
+		$this->assertEqualsWithDelta( array( $rate => -0.09 ), $fees['Discount'][0], 0.000001, 'the discount counts both fees' );
+		$this->assertEqualsWithDelta( 1.11, $tax, 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 38.11, $total, 0.001, 'cart total' );
+	}
+
+	/**
+	 * @testdox WOOTAX-489: a discount a plugin zeroed after the split, and another plugin set back to that split when the next fee was taxed, is still left alone for the rest of the total: -0.08, tax 1.12, $38.12.
+	 */
+	public function test_cart_discount_fee_changed_once_stays_alone_when_set_back_to_the_split() {
+		$discount   = null;
+		$split      = null;
+		$zero_first = static function ( $taxes, $fee ) use ( &$discount, &$split ) {
+			if ( 'Discount' !== ( $fee->object->name ?? '' ) ) {
+				return $taxes;
+			}
+			$discount = $fee;
+			$split    = $taxes;
+
+			return array();
+		};
+		// Sets the discount back to the taxes the split gave it, once Handling is taxed.
+		$set_back = static function ( $taxes, $fee ) use ( &$discount, &$split ) {
+			if ( 'Handling' === ( $fee->object->name ?? '' ) && $discount ) {
+				$discount->taxes            = $split;
+				$discount->total_tax        = array_sum(
+					array_map(
+						static function ( $tax ) {
+							return wc_round_tax_total( $tax, 0 );
+						},
+						$split
+					)
+				);
+				$discount->object->tax_data = wc_remove_number_precision_deep( $split );
+				$discount->object->tax      = wc_remove_number_precision_deep( $discount->total_tax );
+			}
+
+			return $taxes;
+		};
+
+		list( $fees, $tax, $total ) = $this->cart_with_fees_as_added(
+			array(
+				'Discount' => -3,
+				'Handling' => 5,
+				'Packing'  => 5,
+			),
+			array(
+				25 => $zero_first,
+				26 => $set_back,
+			)
+		);
+		$rate                       = self::cart_line_rate_id();
+
+		// The split when the discount is taxed: -3 x 0.80 / 30 = -0.08. The first plugin
+		// zeroes it, so it is left alone when Handling is taxed; the second plugin then sets
+		// it back to -0.08, and it is still left alone when Packing is taxed: not -0.09.
+		// Tax 0.80 + 0.20 + 0.20 - 0.08 = 1.12; total 20 + 10 - 3 + 5 + 5 + 1.12.
+		$this->assertEqualsWithDelta( array( $rate => -8.0 ), $split, 0.000001, 'the split when the discount is taxed, in cents' );
+		$this->assertEqualsWithDelta( array( $rate => -0.08 ), $fees['Discount'][0], 0.000001, 'the discount keeps the split it was set back to' );
+		$this->assertEqualsWithDelta( 1.12, $tax, 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 38.12, $total, 0.001, 'cart total' );
+	}
+
+	/**
+	 * Kept on purpose, as on Recalculate: a plugin that rounds the discount fees' taxes
+	 * on the cart's filter and on the order's fee hook keeps, in the cart, the split made
+	 * before a fee that adds was taxed. The block checkout and Recalculate tax the order's
+	 * fees when that fee already has its tax, so the rounding keeps the last split there:
+	 * the order can differ from the cart by a few cents.
+	 *
+	 * @testdox WOOTAX-489: a plugin that rounds the discounts' taxes on the cart filter and the order fee hook: the cart and classic checkout give $27.78, the block checkout and Recalculate $27.77.
+	 */
+	public function test_rounding_callback_can_make_the_order_differ_from_the_cart_by_cents() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$rank       = array(
+			'First'    => 0,
+			'Second'   => 1,
+			'Handling' => 2,
+		);
+		$as_added   = static function ( $order, $a, $b ) use ( $rank ) {
+			return $rank[ $a->name ] <=> $rank[ $b->name ];
+		};
+		$round_cart = static function ( $taxes, $fee ) {
+			return is_array( $taxes ) && (float) ( $fee->total ?? 0 ) < 0 ? array_map( 'round', $taxes ) : $taxes;
+		};
+		$round_fee  = static function ( $item ) {
+			if ( $item instanceof WC_Order_Item_Fee && (float) $item->get_total() < 0 ) {
+				$taxes = $item->get_taxes( 'edit' )['total'] ?? array();
+				$item->set_taxes(
+					array(
+						'total' => array_map(
+							static function ( $tax ) {
+								return round( (float) $tax, 2 );
+							},
+							$taxes
+						),
+					)
+				);
+			}
+		};
+		add_filter( 'woocommerce_sort_fees_callback', $as_added, 10, 3 );
+		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $round_cart, 25, 2 );
+		add_action( 'woocommerce_order_item_fee_after_calculate_taxes', $round_fee, 25, 1 );
+		try {
+			list( $results ) = $this->discount_fee_on_every_path(
+				'C4',
+				array( $this->priced_product( '20' ) ),
+				array(
+					array( 'First', -3, true ),
+					array( 'Second', -5, true ),
+					array( 'Handling', 5, true ),
+				)
+			);
+		} finally {
+			remove_filter( 'woocommerce_sort_fees_callback', $as_added, 10 );
+			remove_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', $round_cart, 25 );
+			remove_action( 'woocommerce_order_item_fee_after_calculate_taxes', $round_fee, 25 );
+		}
+
+		// Charged: 0.80 on the $20 line, 0.20 on Handling, nothing on the $10 shipping.
+		// Cart: Second is split before Handling is taxed, -5 x 0.80 / 30 = -0.133333, and
+		// rounded to -0.13, so it keeps that. First's split, -0.08, does not change when
+		// rounded, so it is split again: -3 x 1.00 / 35 = -0.085714. Tax 0.80 + 0.20 - 0.09
+		// - 0.13 = 0.78; total 20 + 10 - 3 - 5 + 5 + 0.78. The classic checkout copies it.
+		// Block checkout and Recalculate: Handling already has its 0.20 when the discounts
+		// are split, -0.085714 and -0.142857, rounded to -0.09 and -0.14: tax 0.77, $27.77.
+		$this->assertEqualsWithDelta( array( -0.13 ), array_values( $results['cart']['fee'] ), 0.000001, 'cart: Second keeps its rounded split from before Handling' );
+		foreach ( array( 'cart', 'classic' ) as $path ) {
+			$this->assertEqualsWithDelta( 0.78, $results[ $path ]['tax'], 0.001, "$path: tax" );
+			$this->assertEqualsWithDelta( 27.78, $results[ $path ]['total'], 0.001, "$path: total" );
+		}
+		foreach ( array( 'block', 'recalculate' ) as $path ) {
+			$this->assertEqualsWithDelta( array( -0.09 ), array_values( $results[ $path ]['fee'] ), 0.000001, "$path: First" );
+			$this->assertEqualsWithDelta( 0.77, $results[ $path ]['tax'], 0.001, "$path: tax" );
+			$this->assertEqualsWithDelta( 27.77, $results[ $path ]['total'], 0.001, "$path: total" );
+		}
+	}
+
+	/**
 	 * A classic checkout order from a $20 line at 4%, $10 untaxed shipping and taxable fees.
 	 *
 	 * @param array $fees Fee amounts by name, in the order they are added.
@@ -2751,9 +2949,10 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Kept on purpose (review of #3119, decision D-1 a): any change a later callback makes
-	 * to a discount fee's taxes stands, rounding too, even when it keeps a split made
-	 * before the shipping was taxed. A later callback has the final say.
+	 * Kept on purpose: any change a later callback makes to a discount fee's taxes stands,
+	 * rounding too, even when it keeps a split made before the shipping was taxed. A later
+	 * callback has the final say. Ignoring changes as small as rounding could also swallow
+	 * a real small change, and a rounding callback on these hooks is rare.
 	 *
 	 * @testdox WOOTAX-489: on Recalculate of a new order, a plugin that only rounds the discount fees' taxes (priority 25 on the fee hook) keeps the second at the split made before the shipping was taxed: -0.13, not -0.20; tax 0.95, $22.95.
 	 */

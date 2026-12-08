@@ -6484,7 +6484,10 @@ class WC_Connect_TaxJar_Integration {
 	 * Any change counts, rounding too: a later callback that only rounds a discount's
 	 * taxes keeps the split made when that discount was taxed, before the fees taxed after
 	 * it, and the filter leaves it alone when they are. That is intended: a later callback
-	 * has the final say.
+	 * has the final say. The order can then differ from the cart by a few cents: the block
+	 * checkout and Recalculate split the order's discount fees when the fees after them
+	 * already have their taxes, so a callback that rounds on the order's fee hook too keeps
+	 * a later split there than in the cart. The classic checkout copies the cart's taxes.
 	 *
 	 * @internal Hooked to woocommerce_cart_totals_get_fees_from_cart_taxes.
 	 *
