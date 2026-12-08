@@ -4,6 +4,8 @@ use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\Address;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
+use Automattic\WCServices\Tax\ProductTaxCodeList;
+use Automattic\WCServices\Tax\TaxClassCodeNotice;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Utilities\NumberUtil;
 
@@ -726,6 +728,16 @@ class WC_Connect_TaxJar_Integration {
 			$store_address_verifier = new StoreAddressVerifier( $this->api_client, $this );
 			$store_address_verifier->init();
 			( new StoreAddressNotice( $store_address_verifier ) )->init();
+		}
+
+		// Name tax classes whose TaxJar product tax code is not on TaxJar's list or not at the
+		// end of the name, on the Tax settings screen. It reads codes with the same helper
+		// checkout uses. Guarded like the store address check above.
+		if ( class_exists( TaxClassCodeNotice::class ) && class_exists( ProductTaxCodeList::class ) ) {
+			( new TaxClassCodeNotice(
+				new ProductTaxCodeList( $this->api_client, $this->logger ),
+				Closure::fromCallable( array( __CLASS__, 'get_product_tax_code_from_tax_class' ) )
+			) )->init();
 		}
 
 		// Tell the merchant about orders that got no tax because the tax service did not
