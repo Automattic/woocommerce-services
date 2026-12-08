@@ -6342,9 +6342,9 @@ class WC_Connect_TaxJar_Integration {
 	 * Any change counts, rounding too. WooCommerce taxes the fees before the shipping, so
 	 * the split made when a discount fee is taxed still uses the shipping's old taxes. A
 	 * later callback that only rounds that fee's taxes keeps this early split, and the
-	 * shipping's hook then leaves the fee alone: on a Recalculate that first taxes the
-	 * shipping, the fee takes off less than the last split would. That is intended: a
-	 * later callback has the final say.
+	 * shipping's hook then leaves the fee alone: on a Recalculate that changes the
+	 * shipping's tax, for example one that first taxes it, the fee keeps the split from
+	 * the shipping's old tax. That is intended: a later callback has the final say.
 	 *
 	 * Not on an order this plugin re-taxes once the totals are calculated (a REST or
 	 * programmatic edit, see preserve_order_taxes_on_recalculation()): that splits the
