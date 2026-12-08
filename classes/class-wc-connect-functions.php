@@ -5,6 +5,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! class_exists( 'WC_Connect_Functions' ) ) {
+	/**
+	 * Collection of static helper functions for WooCommerce Services.
+	 */
 	class WC_Connect_Functions {
 		/**
 		 * Checks if the potentially expensive Shipping/Tax API requests should be sent
@@ -59,8 +62,8 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 			}
 			$rest_route = $GLOBALS['wp']->query_vars['rest_route'];
 
-			// Use regex to check any route that has "wc/store" with any of these text : "cart", "checkout", or "batch"
-			// Example : wc/store/v3/batch
+			// Use regex to check any route that has "wc/store" with any of these text : "cart", "checkout", or "batch".
+			// Example : wc/store/v3/batch.
 			preg_match( '/wc\/store\/v[0-9]{1,}\/(batch|cart|checkout)/', $rest_route, $route_matches, PREG_OFFSET_CAPTURE );
 
 			return ( ! empty( $route_matches ) );
@@ -140,7 +143,11 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 		 */
 		public static function user_can_manage_labels() {
 			/**
+			 * Filters whether the current user can manage shipping labels.
+			 *
 			 * @since 1.25.14
+			 *
+			 * @param bool $can_manage_labels Whether the current user can manage shipping labels.
 			 */
 			return apply_filters( 'wcship_user_can_manage_labels', current_user_can( 'manage_woocommerce' ) || current_user_can( 'wcship_manage_labels' ) );
 		}
@@ -156,7 +163,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 		public static function backup_existing_tax_rates() {
 			global $wpdb;
 
-			// Export Tax Rates
+			// Export Tax Rates.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Full dump of WooCommerce's tax rate table for the CSV backup taken right before the CA rate deletion tool wipes rows; core exposes no reader for the whole table, and a cached copy would defeat the point of backing up the current contents.
 			$rates = $wpdb->get_results(
 				$wpdb->prepare(
@@ -207,7 +214,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 					// Tax Class is left empty, as it has always been in this export.
 					'',
 				);
-			} // End foreach().
+			}//end foreach
 
 			$csv = self::rows_to_csv( $rows );
 
@@ -399,7 +406,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 						}
 					}
 					// If $dir_ready is false, legacy files remain in place and are picked up below.
-				}
+				}//end if
 
 				// Mark migration complete only when no old files remain, so it retries if rename() failed.
 				// Check for false explicitly: glob() returns false on filesystem error (not just an empty
@@ -409,12 +416,15 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 				if ( false !== $remaining_old_files && empty( $remaining_old_files ) ) {
 					update_option( 'wcs_tax_backup_files_migrated', true, false );
 				}
-			}
+			}//end if
 
 			// Collect files from the protected directory and, if migration was not possible, the uploads root.
-			$found_files = array_merge(
-				glob( $backup_dir . '/taxjar-wc_tax_rates-*.csv' ) ?: array(),
-				glob( $upload_dir['basedir'] . '/taxjar-wc_tax_rates-*.csv' ) ?: array()
+			// glob() returns false on a filesystem error; treat that as no files.
+			$backup_files = glob( $backup_dir . '/taxjar-wc_tax_rates-*.csv' );
+			$root_files   = glob( $upload_dir['basedir'] . '/taxjar-wc_tax_rates-*.csv' );
+			$found_files  = array_merge(
+				is_array( $backup_files ) ? $backup_files : array(),
+				is_array( $root_files ) ? $root_files : array()
 			);
 
 			if ( empty( $found_files ) ) {
@@ -429,4 +439,4 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 			return $files;
 		}
 	}
-}
+}//end if

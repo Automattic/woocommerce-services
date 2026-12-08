@@ -6,19 +6,28 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 
+	/**
+	 * Stores and synchronizes saved payment methods from the Connect server.
+	 */
 	class WC_Connect_Payment_Methods_Store {
 
 		/**
+		 * The service settings store instance.
+		 *
 		 * @var WC_Connect_Service_Settings_Store
 		 */
 		protected $service_settings_store;
 
 		/**
+		 * The Connect API client instance.
+		 *
 		 * @var WC_Connect_API_Client
 		 */
 		protected $api_client;
 
 		/**
+		 * The logger instance.
+		 *
 		 * @var WC_Connect_Logger
 		 */
 		protected $logger;
@@ -30,6 +39,13 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 		 */
 		private $fetch_result_in_request = null;
 
+		/**
+		 * Constructor.
+		 *
+		 * @param WC_Connect_Service_Settings_Store $service_settings_store Service settings store.
+		 * @param WC_Connect_API_Client             $api_client             API client.
+		 * @param WC_Connect_Logger                 $logger                 Logger.
+		 */
 		public function __construct(
 			WC_Connect_Service_Settings_Store $service_settings_store,
 			WC_Connect_API_Client $api_client,
@@ -90,6 +106,12 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 			return $this->fetch_result_in_request;
 		}
 
+		/**
+		 * Keep the selected payment method in line with the fetched payment methods.
+		 *
+		 * @param array $payment_methods Payment methods returned by the Connect server.
+		 * @return void
+		 */
 		protected function potentially_update_selected_payment_method_from_payment_methods( $payment_methods ) {
 			$payment_method_ids = array();
 
@@ -117,10 +139,21 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 			}
 		}
 
+		/**
+		 * Get the stored payment methods.
+		 *
+		 * @return array The stored payment methods.
+		 */
 		public function get_payment_methods() {
 			return WC_Connect_Options::get_option( 'payment_methods', array() );
 		}
 
+		/**
+		 * Update the stored payment methods.
+		 *
+		 * @param array $payment_methods The payment methods to store.
+		 * @return void
+		 */
 		protected function update_payment_methods( $payment_methods ) {
 			WC_Connect_Options::update_option( 'payment_methods', $payment_methods );
 		}
@@ -147,6 +180,12 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 			return true;
 		}
 
+		/**
+		 * Extract and validate payment methods from the response body.
+		 *
+		 * @param object $response_body The response body object.
+		 * @return array|WP_Error The payment methods, or a WP_Error on failure.
+		 */
 		protected function get_payment_methods_from_response_body( $response_body ) {
 			$payment_methods = $response_body->payment_methods;
 			if ( ! is_array( $payment_methods ) ) {
@@ -194,4 +233,4 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 			WC_Connect_Options::update_option( 'add_payment_method_url', esc_url_raw( $add_payment_method_url ) );
 		}
 	}
-}
+}//end if

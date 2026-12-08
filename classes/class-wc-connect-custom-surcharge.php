@@ -124,4 +124,4 @@ if ( ! class_exists( 'WC_Connect_Custom_Surcharge' ) ) {
 			}
 		}
 	}
-}
+}//end if

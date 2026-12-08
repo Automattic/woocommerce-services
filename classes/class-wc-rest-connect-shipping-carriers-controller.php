@@ -8,7 +8,15 @@ if ( class_exists( 'WC_REST_Connect_Shipping_Carriers_Controller' ) ) {
 	return;
 }
 
+/**
+ * REST controller for retrieving the available shipping carriers.
+ */
 class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_Controller {
+	/**
+	 * The REST base for this controller.
+	 *
+	 * @var string
+	 */
 	protected $rest_base = 'connect/shipping/carriers';
 
 	/**

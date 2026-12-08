@@ -7,14 +7,21 @@ use Automattic\WCServices\Tax\StoreAddressVerifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Utilities\NumberUtil;
 
+/**
+ * Integrates WooCommerce with the TaxJar SmartCalcs API for automated tax calculation.
+ */
 class WC_Connect_TaxJar_Integration {
 
 	/**
+	 * TaxJar API client.
+	 *
 	 * @var WC_Connect_API_Client
 	 */
 	public $api_client;
 
 	/**
+	 * Logger instance.
+	 *
 	 * @var WC_Connect_Logger
 	 */
 	public $logger;
@@ -26,18 +33,28 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private $notifier;
 
+	/**
+	 * WC Connect base URL.
+	 *
+	 * @var string
+	 */
 	public $wc_connect_base_url;
 
+	/**
+	 * WooCommerce options that are forced to specific values when automated taxes are enabled.
+	 *
+	 * @var array
+	 */
 	private $expected_options = array(
-		// Users can set either billing or shipping address for tax rates but not shop
+		// Users can set either billing or shipping address for tax rates but not shop.
 		'woocommerce_tax_based_on'       => 'shipping',
-		// Rate calculations assume tax not included
+		// Rate calculations assume tax not included.
 		'woocommerce_prices_include_tax' => 'no',
-		// Use no special handling on shipping taxes, our API handles that
+		// Use no special handling on shipping taxes, our API handles that.
 		'woocommerce_shipping_tax_class' => '',
-		// Rates are calculated in the cart assuming tax not included
+		// Rates are calculated in the cart assuming tax not included.
 		'woocommerce_tax_display_shop'   => 'excl',
-		// TaxJar returns one total amount, not line item amounts
+		// TaxJar returns one total amount, not line item amounts.
 		'woocommerce_tax_display_cart'   => 'excl',
 	);
 
@@ -70,11 +87,15 @@ class WC_Connect_TaxJar_Integration {
 	private $failed_lookup_cache_time;
 
 	/**
+	 * Tax rate IDs keyed by line item, from the last TaxJar response.
+	 *
 	 * @var array
 	 */
 	private $response_rate_ids;
 
 	/**
+	 * Line item tax data from the last TaxJar response.
+	 *
 	 * @var array
 	 */
 	private $response_line_items;
@@ -273,6 +294,8 @@ class WC_Connect_TaxJar_Integration {
 	);
 
 	/**
+	 * Whether the store displays taxes itemized.
+	 *
 	 * @var bool
 	 */
 	private $is_itemized_tax_display;
@@ -673,6 +696,11 @@ class WC_Connect_TaxJar_Integration {
 		return $words;
 	}
 
+	/**
+	 * Initialize the integration by registering hooks and filters.
+	 *
+	 * @return void
+	 */
 	public function init() {
 		// Only enable WCS TaxJar integration if the official TaxJar plugin isn't active.
 		if ( class_exists( 'WC_Taxjar' ) ) {
@@ -688,7 +716,7 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		// Add toggle for automated taxes to the core settings page
+		// Add toggle for automated taxes to the core settings page.
 		add_filter( 'woocommerce_tax_settings', array( $this, 'add_tax_settings' ) );
 
 		// Fix tooltip with link on older WC.
@@ -696,10 +724,10 @@ class WC_Connect_TaxJar_Integration {
 			add_action( 'admin_enqueue_scripts', array( $this, 'fix_tooltip_keepalive' ), 11 );
 		}
 
-		// Settings values filter to handle the hardcoded settings
+		// Settings values filter to handle the hardcoded settings.
 		add_filter( 'woocommerce_admin_settings_sanitize_option', array( $this, 'sanitize_tax_option' ), 10, 2 );
 
-		// Bow out if we're not wanted
+		// Bow out if we're not wanted.
 		if ( ! $this->is_enabled() ) {
 			return;
 		}
@@ -713,7 +741,7 @@ class WC_Connect_TaxJar_Integration {
 			);
 		}
 
-		// Scripts / Stylesheets
+		// Scripts / Stylesheets.
 		add_action( 'admin_enqueue_scripts', array( $this, 'load_taxjar_admin_new_order_assets' ) );
 
 		$this->configure_tax_settings();
@@ -743,8 +771,9 @@ class WC_Connect_TaxJar_Integration {
 		// A WooCommerce Subscriptions subscription is an order that fires its own save hook.
 		add_action( 'woocommerce_before_subscription_object_save', $forget_untaxed_order_noted, 10, 1 );
 
-		// Calculate Taxes at Cart / Checkout
-		if ( class_exists( 'WC_Cart_Totals' ) ) { // Woo 3.2+
+		// Calculate Taxes at Cart / Checkout.
+		if ( class_exists( 'WC_Cart_Totals' ) ) {
+			// Woo 3.2+.
 			add_action( 'woocommerce_before_calculate_totals', Closure::fromCallable( array( $this, 'forget_answers_before_main_cart_total' ) ), PHP_INT_MIN );
 			add_action( 'woocommerce_after_calculate_totals', array( $this, 'maybe_calculate_totals' ), 20 );
 		} else {
@@ -754,7 +783,7 @@ class WC_Connect_TaxJar_Integration {
 		// admin-ajax.php fires admin_init before any wp_ajax_ handler can switch the user.
 		add_action( 'admin_init', array( $this, 'record_admin_ajax_user' ), PHP_INT_MIN );
 
-		// Calculate Taxes for Backend Orders (Woo 2.6+)
+		// Calculate Taxes for Backend Orders (Woo 2.6+).
 		add_action( 'woocommerce_before_save_order_items', array( $this, 'calculate_backend_totals' ), 20 );
 		add_action( 'woocommerce_saved_order_items', array( $this, 'keep_charged_tax_after_saving_order_items' ), 10, 1 );
 		add_action( 'woocommerce_ajax_order_items_added', array( $this, 'remember_items_added_after_tax_charged' ), 10, 2 );
@@ -783,7 +812,7 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_before_order_object_save', array( $this, 'remember_order_before_save' ), 10, 1 );
 		add_action( 'woocommerce_after_order_object_save', array( $this, 'remember_order_created' ), 10, 1 );
 
-		// Set customer taxable location for local pickup
+		// Set customer taxable location for local pickup.
 		add_filter( 'woocommerce_customer_taxable_address', array( $this, 'append_base_address_to_customer_taxable_address' ), 10, 1 );
 
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
@@ -831,7 +860,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool
 	 */
 	public function is_enabled() {
-		// Migrate automated taxes selection from the setup wizard
+		// Migrate automated taxes selection from the setup wizard.
 		if ( get_option( self::SETUP_WIZARD_OPTION_NAME ) ) {
 			update_option( self::OPTION_NAME, 'yes' );
 			delete_option( self::SETUP_WIZARD_OPTION_NAME );
@@ -845,7 +874,7 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Add our "automated taxes" setting to the core group.
 	 *
-	 * @param array $tax_settings WooCommerce Tax Settings
+	 * @param array $tax_settings WooCommerce Tax Settings.
 	 *
 	 * @return array
 	 */
@@ -878,24 +907,25 @@ class WC_Connect_TaxJar_Integration {
 			) : array( $desctructive_action_notice, $desctructive_backup_notice, $tax_nexus_notice )
 		);
 		$automated_taxes             = array(
-			'title'    => __( 'Automated taxes', 'woocommerce-services' ),
-			'id'       => self::OPTION_NAME, // TODO: save in `wc_connect_options`?
-			'desc_tip' => $this->get_tax_tooltip(),
-			'desc'     => $automated_taxes_description,
-			'default'  => 'no',
-			'type'     => 'select',
-			'class'    => 'wc-enhanced-select',
-			'options'  => array(
+			'title'                    => __( 'Automated taxes', 'woocommerce-services' ),
+			'id'                       => self::OPTION_NAME,
+			// TODO: save in `wc_connect_options`?
+							'desc_tip' => $this->get_tax_tooltip(),
+			'desc'                     => $automated_taxes_description,
+			'default'                  => 'no',
+			'type'                     => 'select',
+			'class'                    => 'wc-enhanced-select',
+			'options'                  => array(
 				'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
 				'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
 			),
 		);
 
-		// Insert the "automated taxes" setting at the top (under the section title)
+		// Insert the "automated taxes" setting at the top (under the section title).
 		array_splice( $tax_settings, 1, 0, array( $automated_taxes ) );
 
 		if ( $enabled ) {
-			// If the automated taxes are enabled, disable the settings that would be reverted in the original plugin
+			// If the automated taxes are enabled, disable the settings that would be reverted in the original plugin.
 			foreach ( $tax_settings as $index => $tax_setting ) {
 				if ( empty( $tax_setting['id'] ) || ! array_key_exists( $tax_setting['id'], $this->expected_options ) ) {
 					continue;
@@ -980,29 +1010,29 @@ class WC_Connect_TaxJar_Integration {
 	 * This is similar to the original plugin functionality where these options were reverted on page load
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/82bf7c58/includes/class-wc-taxjar-integration.php#L66-L91
 	 *
-	 * @param mixed $value - option value
-	 * @param array $option - option metadata
+	 * @param mixed $value - option value.
+	 * @param array $option - option metadata.
 	 * @return string new option value, based on the automated taxes state or $value
 	 */
 	public function sanitize_tax_option( $value, $option ) {
     // phpcs:disable WordPress.Security.NonceVerification.Missing --- Security is taken care of by WooCommerce
 		if (
-			// skip unrecognized option format
+			// skip unrecognized option format.
 			! is_array( $option )
-			// skip if unexpected option format
+			// skip if unexpected option format.
 			|| ! isset( $option['id'] )
-			// skip if not enabled or not being enabled in the current request
-			|| ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' != $_POST[ self::OPTION_NAME ] ) ) {
+			// skip if not enabled or not being enabled in the current request.
+			|| ( ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' != $_POST[ self::OPTION_NAME ] ) ) ) {
 			return $value;
 		}
 
-		// the option is currently being enabled - backup the rates and flush the rates table
+		// the option is currently being enabled - backup the rates and flush the rates table.
 		if ( ! $this->is_enabled() && self::OPTION_NAME === $option['id'] && 'yes' === $value ) {
 			$this->backup_existing_tax_rates();
 			return $value;
 		}
 
-		// skip if unexpected option
+		// skip if unexpected option.
 		if ( ! array_key_exists( $option['id'], $this->expected_options ) ) {
 			return $value;
 		}
@@ -1019,7 +1049,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	public function configure_tax_settings() {
 		foreach ( $this->expected_options as $option => $value ) {
-			// first check the option value - with default memory caching this should help to avoid unnecessary DB operations
+			// first check the option value - with default memory caching this should help to avoid unnecessary DB operations.
 			if ( get_option( $option ) !== $value ) {
 				update_option( $option, $value );
 			}
@@ -1079,6 +1109,14 @@ class WC_Connect_TaxJar_Integration {
 			'postcode' => WC()->countries->get_base_postcode(),
 		);
 
+		/**
+		 * Filter the store location settings used for tax calculation.
+		 *
+		 * @since 3.6.3
+		 *
+		 * @param array $store_settings Store address settings (street, city, state, country, postcode).
+		 * @param array $args           Additional arguments (unused).
+		 */
 		$filtered = apply_filters( 'taxjar_store_settings', $store_settings, array() );
 
 		if ( ! is_array( $filtered ) ) {
@@ -1091,7 +1129,11 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * @param $message
+	 * Log a message via the WCS Tax logger.
+	 *
+	 * @param mixed $message Message to log; non-scalar values are JSON-encoded.
+	 *
+	 * @return void
 	 */
 	public function _log( $message ) {
 		if ( ! $this->logger->is_logging_enabled() ) {
@@ -1104,7 +1146,11 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * @param $message
+	 * Log an error, surfacing customer-facing notices for address input errors.
+	 *
+	 * @param mixed $message Error message; non-scalar values are JSON-encoded.
+	 *
+	 * @return void
 	 */
 	public function _error( $message ) {
 		$formatted_message = is_scalar( $message ) ? $message : json_encode( $message );
@@ -1145,7 +1191,7 @@ class WC_Connect_TaxJar_Integration {
 			$this->notifier->error( $message, array(), 'taxjar' );
 
 			return;
-		}
+		}//end if
 
 		$this->logger->error( $formatted_message, 'WCS Tax' );
 	}
@@ -1153,7 +1199,9 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Wrapper to avoid calling calculate_totals() for admin carts.
 	 *
-	 * @param $wc_cart_object
+	 * @param WC_Cart $wc_cart_object The cart object.
+	 *
+	 * @return void
 	 */
 	public function maybe_calculate_totals( $wc_cart_object ) {
 		if ( ! WC_Connect_Functions::should_send_cart_api_request() && ! $this->is_opted_in_admin_ajax_cart( $wc_cart_object ) ) {
@@ -1218,7 +1266,7 @@ class WC_Connect_TaxJar_Integration {
 	 * Unchanged from the TaxJar plugin.
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/4b481f5/includes/class-wc-taxjar-integration.php#L471
 	 *
-	 * @param WC_Cart $wc_cart_object
+	 * @param WC_Cart $wc_cart_object The cart object.
 	 * @return void
 	 */
 	public function calculate_totals( $wc_cart_object ) {
@@ -1249,7 +1297,8 @@ class WC_Connect_TaxJar_Integration {
 		 * @var WC_Coupon $coupon
 		*/
 		foreach ( $wc_cart_object->coupons as $coupon ) {
-			if ( method_exists( $coupon, 'get_limit_usage_to_x_items' ) ) { // Woo 3.0+.
+			if ( method_exists( $coupon, 'get_limit_usage_to_x_items' ) ) {
+				// Woo 3.0+.
 				$limit_usage_qty = $coupon->get_limit_usage_to_x_items();
 
 				if ( $limit_usage_qty ) {
@@ -1313,7 +1362,7 @@ class WC_Connect_TaxJar_Integration {
 				do_action( 'woocommerce_services_cart_tax_lookup_failed', $wc_cart_object );
 			}
 			return;
-		}
+		}//end if
 
 		$main_cart_answers = null;
 		if ( ! $is_main_cart && 0 < $this->main_cart_total_depth ) {
@@ -1349,9 +1398,11 @@ class WC_Connect_TaxJar_Integration {
 				// line as exempt too. Its own answer's 0% rates keep the renewal untaxed.
 				if ( empty( $wc_cart_object->recurring_cart_key ) && null !== $line_item_key && isset( $taxes['line_items'][ $line_item_key ] ) && ! $taxes['line_items'][ $line_item_key ]->combined_tax_rate ) {
 					if ( method_exists( $product, 'set_tax_status' ) ) {
-						$product->set_tax_status( 'none' ); // Woo 3.0+
+						$product->set_tax_status( 'none' );
+						// Woo 3.0+.
 					} else {
-						$product->tax_status = 'none'; // Woo 2.6
+						$product->tax_status = 'none';
+						// Woo 2.6.
 					}
 				}
 			}
@@ -1365,7 +1416,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( null !== $main_cart_answers ) {
 				list( $this->response_rate_ids, $this->response_line_items, $this->response_cart_item_keys, $this->response_shipping_answer ) = $main_cart_answers;
 			}
-		}
+		}//end try
 	}
 
 	/**
@@ -1376,7 +1427,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Cart $wc_cart_object The cart.
 	 */
 	private function calculate_cart_totals_again( $wc_cart_object ) {
-		// Recalculate shipping package rates
+		// Recalculate shipping package rates.
 		foreach ( $wc_cart_object->get_shipping_packages() as $package_key => $package ) {
 			WC()->session->set( 'shipping_for_package_' . $package_key, null );
 		}
@@ -1385,11 +1436,27 @@ class WC_Connect_TaxJar_Integration {
 		// is, like a recurring cart Subscriptions totals from the main cart's
 		// woocommerce_after_calculate_totals, would otherwise hook it back in the middle of
 		// that action, and the main cart would be looked up again.
-		if ( class_exists( 'WC_Cart_Totals' ) ) { // Woo 3.2+
+		if ( class_exists( 'WC_Cart_Totals' ) ) {
+			// Woo 3.2+.
+			/**
+			 * This action is documented in WooCommerce core.
+			 *
+			 * @since 3.6.3
+			 */
 			do_action( 'woocommerce_cart_reset', $wc_cart_object, false );
+			/**
+			 * This action is documented in WooCommerce core.
+			 *
+			 * @since 3.6.3
+			 */
 			do_action( 'woocommerce_before_calculate_totals', $wc_cart_object );
 			new WC_Cart_Totals( $wc_cart_object );
 			$was_hooked = remove_action( 'woocommerce_after_calculate_totals', array( $this, 'maybe_calculate_totals' ), 20 );
+			/**
+			 * This action is documented in WooCommerce core.
+			 *
+			 * @since 3.6.3
+			 */
 			do_action( 'woocommerce_after_calculate_totals', $wc_cart_object );
 			if ( $was_hooked ) {
 				add_action( 'woocommerce_after_calculate_totals', array( $this, 'maybe_calculate_totals' ), 20 );
@@ -1400,7 +1467,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( $was_hooked ) {
 				add_action( 'woocommerce_calculate_totals', array( $this, 'maybe_calculate_totals' ), 20 );
 			}
-		}
+		}//end if
 	}
 
 	/**
@@ -1528,9 +1595,11 @@ class WC_Connect_TaxJar_Integration {
 		}
 		$line_items = $this->get_backend_line_items( $order );
 		if ( method_exists( $order, 'get_shipping_total' ) ) {
-			$shipping = $order->get_shipping_total(); // Woo 3.0+
+			$shipping = $order->get_shipping_total();
+			// Woo 3.0+.
 		} else {
-			$shipping = $order->get_total_shipping(); // Woo 2.6
+			$shipping = $order->get_total_shipping();
+			// Woo 2.6.
 		}
 		$unanswered_before = $this->unanswered_lookups;
 		$taxes             = $this->calculate_tax(
@@ -1643,6 +1712,13 @@ class WC_Connect_TaxJar_Integration {
 		return WC_Tax::find_rates( Address::from_taxable_tuple( $location )->to_find_rates_args( $tax_class ) );
 	}
 
+	/**
+	 * Strip the jurisdiction prefix from a tax rate label when taxes are displayed itemized.
+	 *
+	 * @param string $rate_name The tax rate label.
+	 *
+	 * @return string The cleaned-up tax rate label.
+	 */
 	public function cleanup_tax_label( $rate_name ) {
 
 		if ( ! $this->is_itemized_tax_display ) {
@@ -1697,10 +1773,24 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool
 	 */
 	protected function is_local_pickup() {
+		/**
+		 * Filter whether the store base address should be used for tax on local pickup.
+		 *
+		 * @since 3.6.3
+		 *
+		 * @param bool $apply Whether to apply base address tax for local pickup.
+		 */
 		if ( ! apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) ) {
 			return false;
 		}
 
+		/**
+		 * Filter the list of shipping method IDs treated as local pickup.
+		 *
+		 * @since 3.6.3
+		 *
+		 * @param array $methods Local pickup shipping method IDs.
+		 */
 		$local_pickup_methods = apply_filters(
 			'woocommerce_local_pickup_methods',
 			array( 'legacy_local_pickup', 'local_pickup' )
@@ -1787,7 +1877,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( $location_type === $shipping_location ) {
 				$merged_taxes['shipping_answer'] = $taxes['shipping_answer'] ?? null;
 			}
-		}
+		}//end foreach
 
 		// If no group produced any taxes (e.g. all groups were cross-state), return false
 		// to preserve backward compatibility with callers that check for false.
@@ -2217,7 +2307,7 @@ class WC_Connect_TaxJar_Integration {
 				// A cart left with no numeric line sends no request, so this is its only trace.
 				$this->_log( 'Skipping line item for product ' . $id . ': non-numeric price "' . $unit_price . '"' );
 			}
-		}
+		}//end foreach
 
 		// Re-keys $non_taxable_line_items and $line_item_tax_classes onto the
 		// canonical ids as it goes.
@@ -2245,7 +2335,8 @@ class WC_Connect_TaxJar_Integration {
 		$default_location             = get_option( 'woocommerce_tax_based_on', 'shipping' );
 
 		foreach ( $order->get_items() as $item_key => $item ) {
-			if ( is_object( $item ) ) { // Woo 3.0+
+			if ( is_object( $item ) ) {
+				// Woo 3.0+
 				// A variation is sent under its own id, as the cart sends it, and its order
 				// item is matched back to its line by that id. The class its answer is
 				// written to is the line's own, recorded below: a line keeps the class it
@@ -2257,7 +2348,8 @@ class WC_Connect_TaxJar_Integration {
 				$tax_class_name = $item->get_tax_class();
 				$tax_status     = $item->get_tax_status();
 				$product        = $item->get_product();
-			} else { // Woo 2.6
+			} else {
+				// Woo 2.6.
 				$id             = $item['product_id'];
 				$quantity       = $item['qty'];
 				$unit_price     = empty( $quantity ) ? $item['line_subtotal'] : wc_format_decimal( $item['line_subtotal'] / $quantity );
@@ -2265,7 +2357,7 @@ class WC_Connect_TaxJar_Integration {
 				$tax_class_name = $item['tax_class'];
 				$product        = $order->get_product_from_item( $item );
 				$tax_status     = $product ? $product->get_tax_status() : 'taxable';
-			}
+			}//end if
 			$this->backend_tax_classes[ $id ]                     = $tax_class_name;
 			$this->line_item_tax_classes[ $id . '-' . $item_key ] = $tax_class_name;
 			$tax_code = self::get_product_tax_code_from_tax_class( $tax_class_name );
@@ -2282,7 +2374,11 @@ class WC_Connect_TaxJar_Integration {
 				$tax_code = '99999';
 			}
 
-			/** This filter is documented in get_line_items() */
+			/**
+			 * This filter is documented in get_line_items()
+			 *
+			 * @since 3.4.0
+			 */
 			$tax_location = apply_filters( 'woocommerce_tax_line_item_location', $default_location, $product );
 
 			if ( $tax_location !== $default_location ) {
@@ -2299,7 +2395,7 @@ class WC_Connect_TaxJar_Integration {
 					'tax_location'     => $tax_location,
 				);
 			}
-		}
+		}//end foreach
 
 		// Re-keys $non_taxable_line_items and $line_item_tax_classes onto the
 		// canonical ids as it goes.
@@ -2308,6 +2404,14 @@ class WC_Connect_TaxJar_Integration {
 		return $line_items;
 	}
 
+	/**
+	 * Find a line item by its ID.
+	 *
+	 * @param string $id         The line item ID to find.
+	 * @param array  $line_items Line items to search.
+	 *
+	 * @return array|null The matching line item, or null if not found.
+	 */
 	protected function get_line_item( $id, $line_items ) {
 		foreach ( $line_items as $line_item ) {
 			if ( $line_item['id'] === $id ) {
@@ -2384,7 +2488,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$line_items[ $key ]['id'] = $canonical_id;
-		}
+		}//end foreach
 
 		$this->non_taxable_line_items = $non_taxable;
 		$this->line_item_tax_classes  = $tax_classes;
@@ -2521,7 +2625,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			return $canonical;
-		}
+		}//end if
 
 		if ( in_array( $key, $numeric_fields, true ) ) {
 			return $this->normalize_cache_number( $value );
@@ -2966,13 +3070,23 @@ class WC_Connect_TaxJar_Integration {
 
 		list( $country, $state, $postcode, $city, $street ) = array_pad( $address, 5, '' );
 
-		// See WC_Customer get_taxable_address()
-		// wc_get_chosen_shipping_method_ids() available since Woo 2.6.2+
+		// See WC_Customer get_taxable_address().
+		// wc_get_chosen_shipping_method_ids() available since Woo 2.6.2+.
 		if ( function_exists( 'wc_get_chosen_shipping_method_ids' ) ) {
-			if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && sizeof( array_intersect( wc_get_chosen_shipping_method_ids(), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
+			/**
+			 * This filter is documented in is_local_pickup()
+			 *
+			 * @since 3.6.3
+			 */
+			if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( wc_get_chosen_shipping_method_ids(), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
 				$tax_based_on = 'base';
 			}
-		} elseif ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && sizeof( array_intersect( WC()->session->get( 'chosen_shipping_methods', array() ), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
+			/**
+			 * This filter is documented in is_local_pickup()
+			 *
+			 * @since 3.6.3
+			 */
+		} elseif ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( WC()->session->get( 'chosen_shipping_methods', array() ), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
 				$tax_based_on = 'base';
 		}
 
@@ -3017,7 +3131,16 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
-		$new_tax_rate  = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body ) );
+		/**
+		 * Filter the tax rate returned by TaxJar before it is applied.
+		 *
+		 * @since 3.6.3
+		 *
+		 * @param float  $rate            The tax rate from the TaxJar response.
+		 * @param object $taxjar_resp_tax The TaxJar response tax object.
+		 * @param array  $body            The TaxJar API request body.
+		 */
+		$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body ) );
 
 		if ( $new_tax_rate === $original_rate ) {
 			return $taxjar_resp_tax;
@@ -3057,7 +3180,7 @@ class WC_Connect_TaxJar_Integration {
 				$breakdown->shipping->combined_tax_rate = $new_tax_rate;
 				$breakdown->shipping->country_tax_rate  = $new_tax_rate;
 			}
-		}
+		}//end if
 
 		$taxjar_resp_tax->rate = $new_tax_rate;
 
@@ -3120,7 +3243,7 @@ class WC_Connect_TaxJar_Integration {
 
 				return false;
 			}
-		}
+		}//end foreach
 
 		$nexus = Address::from_nexus( $address );
 
@@ -3165,6 +3288,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Direct from the TaxJar plugin, without Nexus check.
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/96b5d57/includes/class-wc-taxjar-integration.php#L247
+	 *
+	 * @param array $options Tax calculation options (to_country, to_state, to_zip, to_city, to_street, shipping_amount, line_items).
 	 *
 	 * @return array|boolean
 	 */
@@ -3281,7 +3406,7 @@ class WC_Connect_TaxJar_Integration {
 			$nexus_address = array_merge( $nexus_address, array_intersect_key( $normalized, $nexus_address ) );
 
 			$body['nexus_addresses'] = array( $nexus_address );
-		}
+		}//end if
 
 		$address_parts = $this->get_address_parts( $body );
 
@@ -3483,14 +3608,14 @@ class WC_Connect_TaxJar_Integration {
 						$this->record_written_priority( $written, $tax_class, $priority, $rate_name );
 					}
 					++$priority;
-				}
+				}//end foreach
 
 				// A line with no rate id had every rate answered at 0%. It is still TaxJar's
 				// answer: an empty list says the line is not taxed.
 				if ( 1 < $priority ) {
 					$taxes['rate_ids'][ $line_item_key ] = $rate_ids;
 				}
-			}
+			}//end foreach
 
 			// Add shipping tax rate.
 			$_tax_rates = isset( $taxjar_taxes->breakdown->shipping ) ? self::get_answered_rates( $taxjar_taxes->breakdown->shipping ) : array();
@@ -3522,7 +3647,7 @@ class WC_Connect_TaxJar_Integration {
 					$this->record_written_priority( $written, '', $priority, $rate_name );
 				}
 				++$priority;
-			}
+			}//end foreach
 
 			if ( 1 < $priority ) {
 				$taxes['rate_ids']['shipping'] = $rate_ids;
@@ -3537,7 +3662,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$taxes['shipping_answer'] = $this->get_shipping_answer( $taxes, $location, $taxjar_taxes->breakdown->shipping ?? null );
-		}
+		}//end if
 
 		return $taxes;
 	}
@@ -3684,7 +3809,7 @@ class WC_Connect_TaxJar_Integration {
 			} else {
 				$to_move[ $name ] = $keep;
 			}
-		}
+		}//end foreach
 
 		// A row that cannot move holds its priority, which can stop another row from
 		// moving there in turn.
@@ -3986,12 +4111,12 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Add or update WooCommerce tax rate.
 	 *
-	 * @param  array     $location
-	 * @param  int|float $rate
-	 * @param  string    $tax_class
-	 * @param  int       $freight_taxable
-	 * @param  int       $rate_priority
-	 * @param  string    $tax_rate_name
+	 * @param  array     $location        Location data (to_country, to_state, to_zip, to_city).
+	 * @param  int|float $rate            Tax rate percentage.
+	 * @param  string    $tax_class       Tax class slug.
+	 * @param  int       $freight_taxable Whether shipping is taxable (1 or 0).
+	 * @param  int       $rate_priority   Tax rate priority.
+	 * @param  string    $tax_rate_name   Tax rate label.
 	 *
 	 * @return int
 	 */
@@ -4020,7 +4145,7 @@ class WC_Connect_TaxJar_Integration {
 			'tax_rate_state'    => $address->state_compact(),
 			// For the US, we're going to modify the name of the tax rate to simplify the reporting and distinguish between the tax rates at the counties level.
 			// I would love to do this for other locations, but it looks like that would create issues.
-			// For example, for the UK it would continuously rename the rate name with an updated `state` "piece", each time a request is made
+			// For example, for the UK it would continuously rename the rate name with an updated `state` "piece", each time a request is made.
 			'tax_rate_name'     => $tax_rate_name,
 			'tax_rate_priority' => $rate_priority,
 			'tax_rate_compound' => false,
@@ -4035,10 +4160,10 @@ class WC_Connect_TaxJar_Integration {
 			$this->_log( ':: Tax Rate Found ::' );
 			$this->_log( $wc_rate );
 
-			// Get the existing ID
+			// Get the existing ID.
 			$rate_id = key( $wc_rate );
 
-			// Update Tax Rates with TaxJar rates ( rates might be coming from a cached taxjar rate )
+			// Update Tax Rates with TaxJar rates ( rates might be coming from a cached taxjar rate ).
 			$this->_log( ':: Updating Tax Rate To ::' );
 			$this->_log( $tax_rate );
 			if ( $wc_rate[ $rate_id ]['label'] !== $tax_rate_name || (float) $wc_rate[ $rate_id ]['rate'] !== (float) $rate ) {
@@ -4051,7 +4176,7 @@ class WC_Connect_TaxJar_Integration {
 				WC_Tax::_update_tax_rate( $rate_id, $tax_rate );
 			}
 		} else {
-			// Insert a rate if we did not find one
+			// Insert a rate if we did not find one.
 			$this->_log( ':: Adding New Tax Rate ::' );
 			$this->_log( $tax_rate );
 			$rate_id = WC_Tax::_insert_tax_rate( $tax_rate );
@@ -4062,7 +4187,7 @@ class WC_Connect_TaxJar_Integration {
 				WC_Tax::_update_tax_rate_postcodes( $rate_id, $locations['postcode'] );
 				WC_Tax::_update_tax_rate_cities( $rate_id, $locations['city'] );
 			}
-		}
+		}//end if
 
 		$this->_log( 'Tax Rate ID Set for ' . $rate_id );
 
@@ -4565,13 +4690,13 @@ class WC_Connect_TaxJar_Integration {
 
 			WC_Tax::_update_tax_rate_postcodes( $shadow_id, $locations['postcode'] );
 			WC_Tax::_update_tax_rate_cities( $shadow_id, $locations['city'] );
-		}
+		}//end foreach
 	}
 
 	/**
 	 * Validate TaxJar API request json value and add the error to log.
 	 *
-	 * @param $json
+	 * @param string $json The JSON-encoded request body.
 	 *
 	 * @return bool
 	 */
@@ -4639,8 +4764,8 @@ class WC_Connect_TaxJar_Integration {
 	 * projection of the body rather than its raw bytes — see get_cache_signature().
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/4b481f5/includes/class-wc-taxjar-integration.php#L451
 	 *
-	 * @param $json
-	 * @param $from_state
+	 * @param string $json       The JSON-encoded request body.
+	 * @param string $from_state The origin state code.
 	 *
 	 * @return mixed|WP_Error
 	 */
@@ -4729,8 +4854,8 @@ class WC_Connect_TaxJar_Integration {
 				if ( $this->is_cart_lookup ) {
 					set_transient( 'failed_' . $cache_key, true, $this->failed_lookup_cache_time );
 				}
-			}
-		}
+			}//end if
+		}//end if
 
 		if ( in_array( $response_code, $save_error_codes ) ) {
 			$this->_log( 'Retrieved the error from the cache. Received (' . $response['response']['code'] . '): ' . $response['body'] );
@@ -4844,7 +4969,7 @@ class WC_Connect_TaxJar_Integration {
 	 * Modified from TaxJar's plugin.
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/82bf7c58/includes/class-wc-taxjar-integration.php#L440
 	 *
-	 * @param $json
+	 * @param string $json The JSON-encoded request body.
 	 *
 	 * @return array|WP_Error
 	 */
@@ -4890,7 +5015,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	public function backup_existing_tax_rates() {
 
-		// Back up all tax rates to a csv file
+		// Back up all tax rates to a csv file.
 		$backed_up = WC_Connect_Functions::backup_existing_tax_rates();
 
 		if ( ! $backed_up ) {
@@ -4899,7 +5024,7 @@ class WC_Connect_TaxJar_Integration {
 
 		global $wpdb;
 
-		// Delete all tax rates
+		// Delete all tax rates.
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
 	}
@@ -4944,17 +5069,20 @@ class WC_Connect_TaxJar_Integration {
 		if ( ! $this->on_order_page() ) {
 			return;
 		}
-		// Load Javascript for WooCommerce new order page
+		// Load Javascript for WooCommerce new order page.
 		wp_enqueue_script( 'wc-taxjar-order', $this->wc_connect_base_url . 'woocommerce-services-new-order-taxjar-' . WC_Connect_Loader::get_wcs_version() . '.js', array( 'jquery' ), null, true ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion -- Served from the Connect Server and the version is already in the file name, so no ?ver= is wanted.
 	}
 
 	/**
 	 * Check for incorrect California tax nexus in the TaxJar API response or cached response.
 	 *
-	 * @param $response_body
-	 * @param $cached
+	 * @param string|object $response_body The TaxJar response body (JSON string when cached, object otherwise).
+	 * @param bool          $cached        Whether the response body comes from the cache.
+	 * @param string        $from_state    The origin state code.
 	 *
 	 * @return void
+	 *
+	 * @throws Exception When the to_state, to_country, or has_nexus values are not set.
 	 */
 	private function check_for_incorrect_california_tax_nexus( $response_body, $cached, $from_state ): void {
 		$log_suffix = 'in TaxJar API response.';
@@ -4973,7 +5101,7 @@ class WC_Connect_TaxJar_Integration {
 				sprintf(
 					'Incorrect California tax nexus detected %1$s (from_state: %2$s, to_state: %3$s, to_country: %4$s, has_nexus: %5$s).',
 					$log_suffix,
-					$from_state ?: 'unknown',
+					$from_state ? $from_state : 'unknown',
 					$to_state,
 					$to_country,
 					json_encode( $has_nexus ),
@@ -5500,7 +5628,7 @@ class WC_Connect_TaxJar_Integration {
 			$notes[] = __( 'Tax was not updated after this order changed, because the order does not record the tax rates it was placed with. Check the tax on this order.', 'woocommerce-services' );
 		} else {
 			$reapplied = $this->reapply_order_tax_rates( $order, $snapshot );
-		}
+		}//end if
 
 		// TaxJar was asked only about a line with no rates of its own (see
 		// find_unrated_lines()). The edit is applied as it is without a lookup.
@@ -6117,7 +6245,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( $moved ) {
 				$changed_ids[] = $item_id;
 			}
-		}
+		}//end foreach
 
 		$saved_items = array();
 		foreach ( $types as $type ) {
@@ -6596,7 +6724,7 @@ class WC_Connect_TaxJar_Integration {
 			$row->object->tax      = wc_remove_number_precision_deep( $row->total_tax );
 
 			$this->cart_fees_split[ $key ] = $split;
-		}
+		}//end foreach
 
 		return $taxes;
 	}
@@ -7135,7 +7263,7 @@ class WC_Connect_TaxJar_Integration {
 				$item_rate_ids = $shipping_rate_ids;
 			} else {
 				$item_rate_ids = $rate_ids_by_class[ $item->get_tax_class() ] ?? array();
-			}
+			}//end if
 
 			$item_rates = array_intersect_key( $rates, array_flip( array_map( 'intval', $item_rate_ids ) ) );
 
@@ -7160,7 +7288,7 @@ class WC_Connect_TaxJar_Integration {
 				'taxes'    => $taxes,
 				'run_hook' => true,
 			);
-		}
+		}//end foreach
 
 		if ( $negative_fees ) {
 			$taxes_by_item = array();
@@ -7716,7 +7844,7 @@ class WC_Connect_TaxJar_Integration {
 					wc_price( array_sum( array_map( 'floatval', (array) ( $taxes_now['total'] ?? array() ) ) ), $currency )
 				);
 			}
-		}
+		}//end foreach
 
 		foreach ( $snapshot['base_changes']['removed_items'] as $item ) {
 			if ( 'line_item' === $item->get_type() ) {
@@ -8035,7 +8163,7 @@ class WC_Connect_TaxJar_Integration {
 			$base += (float) $entry['total'];
 			$tax  += array_sum( $charged );
 			++$count;
-		}
+		}//end foreach
 
 		if ( null === $rate_ids || array_diff( $rate_ids, array_keys( $percents ) ) ) {
 			return null;
@@ -8405,7 +8533,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( array_intersect( $method_ids, $local_pickup_methods ) ) {
 				return 'base';
 			}
-		}
+		}//end if
 
 		return (string) get_option( 'woocommerce_tax_based_on', 'shipping' );
 	}
@@ -8523,7 +8651,7 @@ class WC_Connect_TaxJar_Integration {
 			// which only the default group sends.
 			$result['rate_ids']       += $taxes['rate_ids'];
 			$result['response_lines'] += $taxes['line_items'];
-		}
+		}//end foreach
 
 		return $result;
 	}
@@ -8688,7 +8816,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( ! array_key_exists( $item->get_tax_class(), $rates_by_class ) && ( $fee_rates || ( $fee_line && ! self::answer_taxes_line( $fee_line ) ) ) ) {
 				$rates_by_class[ $item->get_tax_class() ] = $fee_rates;
 			}
-		}
+		}//end foreach
 		$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
 
 		$percents      = array();
@@ -8742,7 +8870,7 @@ class WC_Connect_TaxJar_Integration {
 			foreach ( $rates as $rate_id => $rate ) {
 				$percents[ $rate_id ] = array( 'rate_percent' => $rate['rate'] );
 			}
-		}
+		}//end foreach
 
 		if ( $negative_fees ) {
 			$split = $this->split_negative_fees_taxes( $order );
