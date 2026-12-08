@@ -754,29 +754,29 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		return array(
 			'before connection'    => array(
 				'show_banner_before_connection',
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
 				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
 			),
 			'site-only connection' => array(
 				'show_banner_site_only_connection',
-				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated sales tax calculation.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated sales tax calculation for US stores.',
 				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'after connection'     => array(
 				'show_banner_after_connection',
-				'You can now enjoy automated sales tax calculation.',
+				'You can now enjoy automated sales tax calculation for US stores.',
 				'You can now enjoy automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'terms of service'     => array(
 				'show_tos_banner',
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
 				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
 			),
 		);
 	}
 
 	/**
-	 * A US store's banner reads "automated sales tax calculation", with no note about US stores.
+	 * A US store's banner reads "automated sales tax calculation for US stores", with no "designed for stores based in the United States" note.
 	 *
 	 * @dataProvider provide_feature_banners
 	 *
