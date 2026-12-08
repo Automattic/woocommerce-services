@@ -74,7 +74,7 @@ This plugin relies on the following external services:
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
 * Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
-* Fix   - Tax shipping as the tax service answered for the order, not by the Shipping box of saved or manual tax rates.
+* Fix   - Tax shipping as the tax service answered for the order, even where a tax rate's Shipping box is ticked; an unticked box still keeps that rate off shipping.
 * Fix   - Keep the tax of a paid or shipped order when the order is edited, and add a note on what changed.
 * Fix   - Stop the cart showing tax for an earlier address or shipping method when the checkout sends several changes at once.
 * Fix   - Send TaxJar product tax codes that contain a letter, such as 81162000A0000 for SaaS.
