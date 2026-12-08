@@ -514,23 +514,58 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			return $supports_shipping || $supports_taxes;
 		}
 
+		/**
+		 * The features the connect banners promise a store in the given country.
+		 *
+		 * US stores get "automated sales tax calculation"; other stores that can turn on
+		 * automated taxes get "automated tax calculation".
+		 *
+		 * @param string $country Store country code.
+		 * @return string|false The feature list, or false when the store gets none of the features.
+		 */
 		public function get_feature_list_for_country( $country ) {
 			$feature_list   = false;
 			$supports_taxes = $this->is_taxjar_supported_country( $country );
+			$is_us_store    = 'US' === $country;
 
 			$is_ppec_active    = is_plugin_active( 'woocommerce-gateway-paypal-express-checkout/woocommerce-gateway-paypal-express-checkout.php' );
 			$ppec_settings     = get_option( 'woocommerce_ppec_paypal_settings', array() );
 			$supports_payments = $is_ppec_active && ( ! isset( $ppec_settings['enabled'] ) || 'yes' === $ppec_settings['enabled'] );
 
 			if ( $supports_payments && $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation and smoother payment setup', 'woocommerce-services' )
+					: __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_payments ) {
 				$feature_list = __( 'smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation', 'woocommerce-services' )
+					: __( 'automated tax calculation', 'woocommerce-services' );
 			}
 
 			return $feature_list;
+		}
+
+		/**
+		 * Fill a connect banner description with the features the store gets.
+		 *
+		 * For a store outside the US that can turn on automated taxes, the description is
+		 * followed by a sentence saying that WooCommerce Tax is designed for stores based in
+		 * the United States.
+		 *
+		 * @param string $description_base Description with a %s placeholder for the feature list.
+		 * @param string $country          Store country code.
+		 * @return string
+		 */
+		public function get_banner_description( $description_base, $country ) {
+			$description = sprintf( $description_base, $this->get_feature_list_for_country( $country ) );
+
+			if ( 'US' !== $country && $this->is_taxjar_supported_country( $country ) ) {
+				$description .= ' ' . __( 'WooCommerce Tax is designed for stores based in the United States.', 'woocommerce-services' );
+			}
+
+			return $description;
 		}
 
 		public function get_jetpack_redirect_url() {
@@ -625,10 +660,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 			$banner_content   = array(
 				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-				'description'       => sprintf( $description_base, $feature_list ),
+				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
 				'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 				'should_show_terms' => true,
@@ -669,8 +703,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			// exactly as it is for a store connecting from scratch.
 			WC_Connect_Options::delete_option( self::SHOULD_SHOW_AFTER_CXN_BANNER );
 
-			$country      = WC()->countries->get_base_country();
-			$feature_list = $this->get_feature_list_for_country( $country );
+			$country = WC()->countries->get_base_country();
 
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock %s.', 'woocommerce-services' );
@@ -678,7 +711,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
-					'description'       => sprintf( $description_base, $feature_list ),
+					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
 					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => true,
@@ -739,12 +772,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( 'You can now enjoy %s.', 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
@@ -794,12 +826,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Connect', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
