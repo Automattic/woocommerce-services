@@ -14,7 +14,8 @@ class WC_REST_Connect_Shipping_Rates_Controller extends WC_REST_Connect_Base_Con
 	/**
 	 * Prefix to add in package name for making requests with multiple rates.
 	 */
-	public $special_rate_prefix = '_wcs_rate_type_';
+	// phpcs:ignore WordPress.NamingConventions.ValidVariableName.PropertyNotSnakeCase -- public property of a WC_REST_Connect_* class; renaming it would break external code.
+	public $SPECIAL_RATE_PREFIX = '_wcs_rate_type_';
 
 	/**
 	 * Array of extra options to collect rates for.
@@ -155,7 +156,8 @@ class WC_REST_Connect_Shipping_Rates_Controller extends WC_REST_Connect_Base_Con
 					$new_package                 = $package;
 					$new_package[ $option_name ] = $option_value;
 
-					$new_package['id']   .= $this->special_rate_prefix . $rate_name;
+					// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- public property, kept for backward compatibility.
+					$new_package['id']   .= $this->SPECIAL_RATE_PREFIX . $rate_name;
 					$signature_packages[] = $new_package;
 				}
 			}
@@ -196,7 +198,8 @@ class WC_REST_Connect_Shipping_Rates_Controller extends WC_REST_Connect_Base_Con
 
 			// Get package for each extra rate to group them under the original package name.
 			foreach ( $this->extra_rates as $extra_rate_name => $option ) {
-				$extra_rate_package_name = $name . $this->special_rate_prefix . $extra_rate_name;
+				// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- public property, kept for backward compatibility.
+				$extra_rate_package_name = $name . $this->SPECIAL_RATE_PREFIX . $extra_rate_name;
 				if ( isset( $rates->{ $extra_rate_package_name } ) ) {
 					$parsed_rates[ $name ][ $extra_rate_name ] = $rates->{ $extra_rate_package_name };
 				}

@@ -26,4 +26,4 @@ if ( ! class_exists( 'WC_Connect_Payment_Gateway' ) ) {
 		}
 	}
 
-}
+}//end if

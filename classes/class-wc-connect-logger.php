@@ -240,8 +240,9 @@ if ( ! class_exists( 'WC_Connect_Logger' ) ) {
 		/**
 		 * Logs messages to file and error_log if WP_DEBUG.
 		 *
-		 * @param WP_Error|string $message Message to log
-		 * @param string          $context Optional context (e.g. a class or function name)
+		 * @param WP_Error|string $message Message to log.
+		 * @param string          $context Optional context (e.g. a class or function name).
+		 * @param bool            $force   Optional. Log even when logging is disabled. Default false.
 		 */
 		public function log( $message, $context = '', $force = false ) {
 			$log_message = $this->format_message( $message, $context );

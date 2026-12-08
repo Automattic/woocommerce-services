@@ -39,6 +39,13 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 		 */
 		private $fetch_result_in_request = null;
 
+		/**
+		 * Constructor.
+		 *
+		 * @param WC_Connect_Service_Settings_Store $service_settings_store Service settings store.
+		 * @param WC_Connect_API_Client             $api_client             API client.
+		 * @param WC_Connect_Logger                 $logger                 Logger.
+		 */
 		public function __construct(
 			WC_Connect_Service_Settings_Store $service_settings_store,
 			WC_Connect_API_Client $api_client,
@@ -99,6 +106,12 @@ if ( ! class_exists( 'WC_Connect_Payment_Methods_Store' ) ) {
 			return $this->fetch_result_in_request;
 		}
 
+		/**
+		 * Keep the selected payment method in line with the fetched payment methods.
+		 *
+		 * @param array $payment_methods Payment methods returned by the Connect server.
+		 * @return void
+		 */
 		protected function potentially_update_selected_payment_method_from_payment_methods( $payment_methods ) {
 			$payment_method_ids = array();
 

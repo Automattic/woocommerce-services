@@ -45,6 +45,12 @@ if ( ! class_exists( 'WC_Connect_API_Client' ) ) {
 		 */
 		private $is_alive_failed_in_request = false;
 
+		/**
+		 * Constructor.
+		 *
+		 * @param WC_Connect_Service_Schemas_Validator $validator         Service schemas validator.
+		 * @param WC_Connect_Loader                    $wc_connect_loader Plugin loader.
+		 */
 		public function __construct(
 			WC_Connect_Service_Schemas_Validator $validator,
 			WC_Connect_Loader $wc_connect_loader
@@ -702,8 +708,10 @@ if ( ! class_exists( 'WC_Connect_API_Client' ) ) {
 			$request_url = WC_Helper_API::url( $endpoint );
 
 			$data = array(
-				'host'        => wp_parse_url( $request_url, PHP_URL_HOST ), // host URL.
-				'request_uri' => wp_parse_url( $request_url, PHP_URL_PATH ), // endpoint URL.
+				// host URL.
+				'host'        => wp_parse_url( $request_url, PHP_URL_HOST ),
+				// endpoint URL.
+				'request_uri' => wp_parse_url( $request_url, PHP_URL_PATH ),
 				'method'      => $method,
 			);
 

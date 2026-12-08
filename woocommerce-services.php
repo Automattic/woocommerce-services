@@ -111,6 +111,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		private const REST_ERROR_LOG_BODY_LIMIT = 1024;
 
 		/**
+		 * Logger instance.
+		 *
 		 * @var WC_Connect_Logger
 		 */
 		protected $logger;
@@ -1278,6 +1280,12 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				&& WC_Connect_Nux::current_user_can_accept_tos();
 		}
 
+		/**
+		 * Build the default values for a service settings schema.
+		 *
+		 * @param object $schema Service settings schema.
+		 * @return array Default values keyed by property name.
+		 */
 		public function get_service_schema_defaults( $schema ) {
 			$defaults = array();
 
@@ -1796,7 +1804,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				$rest_carrier_types_controller = new WC_REST_Connect_Shipping_Carrier_Types_Controller( $this->api_client, $settings_store, $logger );
 				$this->set_carrier_types_controller( $rest_carrier_types_controller );
 				$rest_carrier_types_controller->register_routes();
-			}
+			}//end if
 
 			// Kept outside the WC Shipping check: the migration posts its flag after it activates WC Shipping.
 			if ( ! $has_only_tax_functionality ) {
@@ -2274,7 +2282,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$has_schemas       = $schemas_store->has_service_schemas();
 			$last_fetch_result = $schemas_store->get_last_fetch_result_code();
 
-			if ( ! $has_schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
+			if ( ! $has_schemas && '401' !== $last_fetch_result ) {
+				// Don't retry auth failures wait for next scheduled time.
 				$schemas_store->fetch_service_schemas_from_connect_server();
 			} elseif ( defined( 'WOOCOMMERCE_CONNECT_FREQUENT_FETCH' ) && WOOCOMMERCE_CONNECT_FREQUENT_FETCH ) {
 				$schemas_store->fetch_service_schemas_from_connect_server();
@@ -3124,7 +3133,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 						$dismiss_nonce_action,
 						self::DISMISS_SERVER_NOTICE_NONCE_NAME
 					);
-				}
+				}//end if
 				?>
 				<div class='<?php echo esc_attr( 'notice notice-' . $notice->type ); ?>' style="position: relative;">
 					<?php if ( $dismissible ) : ?>

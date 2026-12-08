@@ -312,12 +312,12 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 			if ( 'yes' === $settings->reroute_requests ) {
 				$form_fields = $this->adjust_api_subject_form_field( $form_fields );
 
-				// Prevent user from changing Payment Action away from "Sale", the only option for which payments will work
+				// Prevent user from changing Payment Action away from "Sale", the only option for which payments will work.
 				$form_fields['paymentaction']['disabled'] = true;
 				/* translators: %s: existing description of the payment action setting */
 				$form_fields['paymentaction']['description'] = sprintf( __( '%s (Note that "authorizing payment only" requires linking a PayPal account.)', 'woocommerce-services' ), $form_fields['paymentaction']['description'] );
 
-				// Communicate WCS proxying and provide option to disable
+				// Communicate WCS proxying and provide option to disable.
 				$reset_link = add_query_arg(
 					array(
 						'reroute_requests' => 'no',
@@ -338,7 +338,7 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 					unset( $form_fields['sandbox_api_username'], $form_fields['sandbox_api_password'], $form_fields['sandbox_api_signature'], $form_fields['sandbox_api_certificate'] );
 				}
 			} else {
-				// Provide option to enable request proxying
+				// Provide option to enable request proxying.
 				$reset_link = add_query_arg(
 					array(
 						'reroute_requests' => 'yes',

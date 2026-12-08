@@ -373,8 +373,8 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 		/**
 		 * Adds new labels to the order
 		 *
-		 * @param $order_id
-		 * @param array $new_labels - labels to be added
+		 * @param int   $order_id   Order ID.
+		 * @param array $new_labels Labels to be added.
 		 */
 		public function add_labels_to_order( $order_id, $new_labels ) {
 			$order = wc_get_order( $order_id );

@@ -189,7 +189,7 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 					unset( $cached[ $option ] );
 					wp_cache_set( 'alloptions', $cached, 'options' );
 				}
-			}
+			}//end foreach
 		}
 
 		/**

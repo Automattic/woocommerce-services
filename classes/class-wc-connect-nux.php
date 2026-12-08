@@ -36,6 +36,8 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		const DISMISS_AFTER_CXN_BANNER_NONCE_ACTION = 'wcs-nux-notice-dismiss';
 
 		/**
+		 * Tracks instance used to record NUX events.
+		 *
 		 * @var WC_Connect_Tracks
 		 */
 		protected $tracks;
@@ -473,7 +475,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 						}
 						break;
 				}
-			}
+			}//end foreach
 
 			if ( ! $changes_tos || self::current_user_can_accept_tos() ) {
 				return null;
@@ -655,6 +657,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			return $description;
 		}
 
+		/**
+		 * Get the current admin page URL, for Jetpack to redirect back to.
+		 *
+		 * @return string
+		 */
 		public function get_jetpack_redirect_url() {
 			$full_path = add_query_arg( array() );
 			// Remove [...]/wp-admin so we can use admin_url().
@@ -834,6 +841,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			return (bool) wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), $action );
 		}
 
+		/**
+		 * Show the banner displayed after the store connects to WordPress.com.
+		 *
+		 * @return void
+		 */
 		public function show_banner_after_connection() {
 			if ( ! $this->should_display_nux_notice_for_current_store_locale() ) {
 				return;
@@ -861,7 +873,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				return;
 			}
 
-			// By going through the connection process, the user has accepted our TOS
+			// By going through the connection process, the user has accepted our TOS.
 			WC_Connect_Options::update_option( 'tos_accepted', true );
 
 			$this->tracks->opted_in( 'connection_banner' );

@@ -163,7 +163,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 		public static function backup_existing_tax_rates() {
 			global $wpdb;
 
-			// Export Tax Rates
+			// Export Tax Rates.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Full dump of WooCommerce's tax rate table for the CSV backup taken right before the CA rate deletion tool wipes rows; core exposes no reader for the whole table, and a cached copy would defeat the point of backing up the current contents.
 			$rates = $wpdb->get_results(
 				$wpdb->prepare(
@@ -214,7 +214,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 					// Tax Class is left empty, as it has always been in this export.
 					'',
 				);
-			} // End foreach().
+			}//end foreach
 
 			$csv = self::rows_to_csv( $rows );
 
@@ -419,9 +419,12 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 			}//end if
 
 			// Collect files from the protected directory and, if migration was not possible, the uploads root.
-			$found_files = array_merge(
-				(array) glob( $backup_dir . '/taxjar-wc_tax_rates-*.csv' ),
-				(array) glob( $upload_dir['basedir'] . '/taxjar-wc_tax_rates-*.csv' )
+			// glob() returns false on a filesystem error; treat that as no files.
+			$backup_files = glob( $backup_dir . '/taxjar-wc_tax_rates-*.csv' );
+			$root_files   = glob( $upload_dir['basedir'] . '/taxjar-wc_tax_rates-*.csv' );
+			$found_files  = array_merge(
+				is_array( $backup_files ) ? $backup_files : array(),
+				is_array( $root_files ) ? $root_files : array()
 			);
 
 			if ( empty( $found_files ) ) {

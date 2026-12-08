@@ -25,6 +25,11 @@ class WC_REST_Connect_Account_Settings_Controller extends WC_REST_Connect_Base_C
 		'paper_size',
 	);
 
+	/**
+	 * Route base.
+	 *
+	 * @var string
+	 */
 	protected $rest_base = 'connect/account/settings';
 
 	/**

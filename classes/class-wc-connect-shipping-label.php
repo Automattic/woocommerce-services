@@ -731,7 +731,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Label' ) ) {
 			 * @param WC_Order $order   The order being rendered.
 			 * @param WC_Connect_Shipping_Label $shipping_label The shipping label instance.
 			 */
-			$payload                 = apply_filters(
+			$payload = apply_filters(
 				'wc_connect_meta_box_payload',
 				array(
 					'order'             => $connect_order_presenter->get_order_for_api( $order ),

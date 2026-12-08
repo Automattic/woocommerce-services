@@ -65,12 +65,12 @@ if ( ! class_exists( 'WC_Connect_Service_Schemas_Store' ) ) {
 			$this->maybe_mark_as_legacy_site( $response_body );
 
 			if ( $old_schemas == $response_body ) {
-				// schemas weren't changed, but were fetched without problems
+				// schemas weren't changed, but were fetched without problems.
 				$this->update_last_fetch_timestamp();
 				return true;
 			}
 
-			// If we made it this far, it is safe to store the object
+			// If we made it this far, it is safe to store the object.
 			$result = $this->update_service_schemas( $response_body );
 
 			// Saved after the schemas, so a request that reads them in between still finds the

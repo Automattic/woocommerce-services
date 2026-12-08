@@ -49,7 +49,7 @@ if ( ! class_exists( 'WC_Connect_Migration_Survey' ) ) {
 		 * @return bool True when the survey should be displayed, false otherwise.
 		 */
 		public function should_show_survey() {
-			// Force survey to show for testing/debugging
+			// Force survey to show for testing/debugging.
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only debug switch that only decides whether the survey is localized into the label script; nothing is written here and the survey's own submit/dismiss/track AJAX handlers each verify the wcs_migration_survey nonce.
 			if ( isset( $_GET['force_survey'] ) ) {
 				return true;
@@ -124,7 +124,7 @@ if ( ! class_exists( 'WC_Connect_Migration_Survey' ) ) {
 				wp_die( 'Security check failed' );
 			}
 
-			// Get survey data
+			// Get survey data.
 			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON payload; each value is sanitized below before use.
 			$survey_data = isset( $_POST['survey_data'] ) ? json_decode( wp_unslash( $_POST['survey_data'] ), true ) : null;
 
