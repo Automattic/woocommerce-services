@@ -445,7 +445,9 @@ class WC_Connect_TaxJar_Integration {
 	 * or Store API payment that was stopped, while the tax service still did not answer.
 	 * The "Tax recalculated" note of the lookup that is answered then starts from it (see
 	 * apply_looked_up_order_taxes()). Holds the order's id and the tax, so a copy on
-	 * another order does not count. Removed with LOOKUP_UNANSWERED_META_KEY.
+	 * another order does not count. Removed with LOOKUP_UNANSWERED_META_KEY, and when a
+	 * note says what the order's recorded rates moved its tax to (see
+	 * restart_tax_before_saved_rates()).
 	 */
 	private const TAX_BEFORE_SAVED_RATES_META_KEY = '_wc_connect_taxjar_tax_before_saved_rates';
 
@@ -5706,6 +5708,12 @@ class WC_Connect_TaxJar_Integration {
 			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
 		}
 
+		// The order's tax is told now: by the answer, or by a note that says what the
+		// recorded rates moved it to. A later "Tax recalculated" note starts from it.
+		if ( is_array( $lookup ) || ( null !== $reapplied && $reapplied['moved'] && ! $quiet && 'checkout-draft' !== $order->get_status() ) ) {
+			$this->restart_tax_before_saved_rates( $order );
+		}
+
 		$this->forget_order_tax_edit( $order );
 	}
 
@@ -7805,6 +7813,30 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return null;
+	}
+
+	/**
+	 * Start the tax an order whose last lookup got no answer had before the store's saved
+	 * rates changed it from the tax it has now, once that tax is told: a lookup answered
+	 * it, or a note said what the recorded rates moved it to. Without this, the "Tax
+	 * recalculated" note of a later answer would start from the tax before that note and
+	 * contradict it. Clears TAX_BEFORE_SAVED_RATES_META_KEY, and sets the tax remembered
+	 * for this request (see $order_taxes_before_payment) to the order's tax, which a
+	 * long-running process that recalculates the order several times would otherwise
+	 * keep from its first recalculation.
+	 *
+	 * @param WC_Order $order The recalculated order.
+	 */
+	private function restart_tax_before_saved_rates( WC_Order $order ) {
+		$order_id = (int) $order->get_id();
+		if ( isset( $this->order_taxes_before_payment[ $order_id ] ) ) {
+			$this->order_taxes_before_payment[ $order_id ] = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+		}
+
+		if ( $order_id && $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) ) {
+			$order->delete_meta_data( self::TAX_BEFORE_SAVED_RATES_META_KEY );
+			$order->save_meta_data();
+		}
 	}
 
 	/**
