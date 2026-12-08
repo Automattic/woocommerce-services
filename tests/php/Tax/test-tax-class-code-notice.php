@@ -336,6 +336,17 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An integration built without a logger still falls back to the shipped copy, with no error.
+	 */
+	public function test_a_failed_fetch_without_a_logger_uses_the_shipped_copy() {
+		$this->api_client->method( 'proxy_request' )->willReturn( new WP_Error( 'http_request_failed', 'timed out' ) );
+
+		$codes = ( new ProductTaxCodeList( $this->api_client, null ) )->get_codes();
+
+		$this->assertSame( ProductTaxCodeList::get_shipped_codes(), $codes );
+	}
+
+	/**
 	 * @testdox The notice reads codes exactly as checkout sends them: only from the end of the slug, and only code-shaped words.
 	 */
 	public function test_the_notice_agrees_with_what_checkout_sends() {

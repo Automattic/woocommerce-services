@@ -733,7 +733,7 @@ class WC_Connect_TaxJar_Integration {
 		// Name tax classes whose TaxJar product tax code is not on TaxJar's list or not at the
 		// end of the name, on the Tax settings screen. It reads codes with the same helper
 		// checkout uses. Guarded like the store address check above.
-		if ( class_exists( TaxClassCodeNotice::class ) && class_exists( ProductTaxCodeList::class ) ) {
+		if ( class_exists( TaxClassCodeNotice::class ) && class_exists( ProductTaxCodeList::class ) && $this->api_client instanceof WC_Connect_API_Client ) {
 			( new TaxClassCodeNotice(
 				new ProductTaxCodeList( $this->api_client, $this->logger ),
 				Closure::fromCallable( array( __CLASS__, 'get_product_tax_code_from_tax_class' ) )

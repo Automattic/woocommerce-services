@@ -66,21 +66,24 @@ final class ProductTaxCodeList {
 	private $api_client;
 
 	/**
-	 * Logger for a failed fetch.
+	 * Logger for a failed fetch, if the integration has one.
 	 *
-	 * @var WC_Connect_Logger
+	 * @var WC_Connect_Logger|null
 	 */
 	private $logger;
 
 	/**
 	 * Constructor.
 	 *
-	 * @param WC_Connect_API_Client $api_client API client.
-	 * @param WC_Connect_Logger     $logger     Logger.
+	 * The integration's public api_client and logger properties are passed in. Code outside
+	 * this plugin can build the integration without a logger, so it is optional here.
+	 *
+	 * @param WC_Connect_API_Client  $api_client API client.
+	 * @param WC_Connect_Logger|null $logger     Logger.
 	 */
-	public function __construct( WC_Connect_API_Client $api_client, WC_Connect_Logger $logger ) {
+	public function __construct( WC_Connect_API_Client $api_client, $logger = null ) {
 		$this->api_client = $api_client;
-		$this->logger     = $logger;
+		$this->logger     = $logger instanceof WC_Connect_Logger ? $logger : null;
 	}
 
 	/**
@@ -202,6 +205,10 @@ final class ProductTaxCodeList {
 	 * @param string $why What went wrong.
 	 */
 	private function log_failure( $why ) {
+		if ( null === $this->logger ) {
+			return;
+		}
+
 		$this->logger->log( 'TaxJar\'s list of product tax codes could not be fetched, so the copy shipped with the plugin is used (' . $why . ').', 'WCS Tax', true );
 	}
 }
