@@ -790,6 +790,10 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			// Last, so a later filter that returns null cannot discard the refusal.
 			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
 
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
+			}
+
 			if ( WC_Connect_Nux::JETPACK_NOT_CONNECTED === $this->nux->get_jetpack_install_status() ) {
 				return;
 			}
@@ -825,6 +829,50 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return get_option( 'woocommerce_setup_jetpack_opted_in' )
 				&& current_user_can( 'manage_woocommerce' )
 				&& WC_Connect_Nux::current_user_can_accept_tos();
+		}
+
+		/**
+		 * Let the REST settings API save the automated taxes choice while the setup opt-in waits
+		 * for a user who may accept the terms.
+		 *
+		 * WooCommerce's tax task treats a waiting opt-in as accepted terms, so it offers "Yes
+		 * please" and saves wc_connect_taxes_enabled through the REST settings API. The automated
+		 * taxes setting is normally registered only once the terms are accepted, so without this
+		 * the save is dropped and automated taxes stay off after the owner accepts. Only REST
+		 * requests get the field: the settings page is unchanged, and nothing is sent to the tax
+		 * service until the terms are accepted.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.8
+		 *
+		 * @param mixed $tax_settings Settings of the WooCommerce tax section.
+		 * @return mixed The settings, with the automated taxes field added on a REST request.
+		 */
+		public function add_automated_taxes_setting_while_opt_in_waits( $tax_settings ) {
+			// The integration does not add the field when the TaxJar plugin is active, so neither does this.
+			if ( ! is_array( $tax_settings ) || ! wp_is_rest_endpoint() || class_exists( 'WC_Taxjar' ) ) {
+				return $tax_settings;
+			}
+
+			foreach ( $tax_settings as $setting ) {
+				if ( is_array( $setting ) && isset( $setting['id'] ) && WC_Connect_TaxJar_Integration::OPTION_NAME === $setting['id'] ) {
+					return $tax_settings;
+				}
+			}
+
+			$tax_settings[] = array(
+				'title'   => __( 'Automated taxes', 'woocommerce-services' ),
+				'id'      => WC_Connect_TaxJar_Integration::OPTION_NAME,
+				'default' => 'no',
+				'type'    => 'select',
+				'options' => array(
+					'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
+					'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
+				),
+			);
+
+			return $tax_settings;
 		}
 
 		public function get_service_schema_defaults( $schema ) {
