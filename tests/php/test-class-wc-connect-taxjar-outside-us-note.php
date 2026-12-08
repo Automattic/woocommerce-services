@@ -308,17 +308,42 @@ class WP_Test_WC_Connect_TaxJar_Outside_US_Note extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The connect banners promise automated sales tax calculation for US stores, in every country that gets them.
+	 * @testdox The connect banners promise automated sales tax calculation to US stores and automated tax calculation to other stores that get them.
 	 */
-	public function test_banner_feature_list_says_us_stores() {
+	public function test_banner_feature_list_by_country() {
 		$reflection = new ReflectionClass( 'WC_Connect_Nux' );
 		$nux        = $reflection->newInstanceWithoutConstructor();
 
-		foreach ( array( 'US', 'CA', 'AU', 'DE' ) as $country ) {
-			$this->assertSame( 'automated sales tax calculation for US stores', $nux->get_feature_list_for_country( $country ), $country );
+		$this->assertSame( 'automated sales tax calculation', $nux->get_feature_list_for_country( 'US' ) );
+
+		foreach ( array( 'CA', 'AU', 'DE' ) as $country ) {
+			$this->assertSame( 'automated tax calculation', $nux->get_feature_list_for_country( $country ), $country );
 		}
 
 		// A country without automated taxes gets no tax promise, as before.
 		$this->assertFalse( $nux->get_feature_list_for_country( 'BR' ) );
+	}
+
+	/**
+	 * @testdox With PayPal Express Checkout active, the banners add smoother payment setup, with the same tax wording.
+	 */
+	public function test_banner_feature_list_with_payments() {
+		$reflection = new ReflectionClass( 'WC_Connect_Nux' );
+		$nux        = $reflection->newInstanceWithoutConstructor();
+
+		$active_plugins = get_option( 'active_plugins' );
+		update_option( 'active_plugins', array( 'woocommerce-gateway-paypal-express-checkout/woocommerce-gateway-paypal-express-checkout.php' ) );
+
+		try {
+			$this->assertSame( 'automated sales tax calculation and smoother payment setup', $nux->get_feature_list_for_country( 'US' ) );
+			$this->assertSame( 'automated tax calculation and smoother payment setup', $nux->get_feature_list_for_country( 'DE' ) );
+			$this->assertSame( 'smoother payment setup', $nux->get_feature_list_for_country( 'BR' ) );
+		} finally {
+			if ( false === $active_plugins ) {
+				delete_option( 'active_plugins' );
+			} else {
+				update_option( 'active_plugins', $active_plugins );
+			}
+		}
 	}
 }
