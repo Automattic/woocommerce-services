@@ -2,6 +2,7 @@
 
 use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\Address;
+use Automattic\WCServices\Tax\DamagedRatesNotice;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
@@ -705,6 +706,12 @@ class WC_Connect_TaxJar_Integration {
 			$store_address_verifier = new StoreAddressVerifier( $this->api_client, $this );
 			$store_address_verifier->init();
 			( new StoreAddressNotice( $store_address_verifier ) )->init();
+		}
+
+		// Tell the merchant on the Tax settings screen about rate rows an earlier lookup may
+		// have damaged (WOOTAX-371). Guarded like the store address check above.
+		if ( class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice() )->init();
 		}
 
 		// Tell the merchant about orders that got no tax because the tax service did not
