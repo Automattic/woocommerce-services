@@ -3,7 +3,7 @@
  * Plugin Name: WooCommerce Tax
  * Requires Plugins: woocommerce
  * Plugin URI: https://woocommerce.com/
- * Description: Automated tax calculation for WooCommerce.
+ * Description: Automated sales tax calculation for WooCommerce stores in the United States.
  * Author: WooCommerce
  * Author URI: https://woocommerce.com/
  * Text Domain: woocommerce-services
@@ -2252,7 +2252,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_legacy_sites() {
-			return __( 'Hosted services for WooCommerce: automated tax calculation, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
+			return __( 'Hosted services for WooCommerce: automated sales tax calculation for US stores, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
 		}
 
 		private function get_plugin_name_for_new_sites() {
@@ -2260,7 +2260,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_new_sites() {
-			return __( 'Automated tax calculation for WooCommerce.', 'woocommerce-services' );
+			return __( 'Automated sales tax calculation for WooCommerce stores in the United States.', 'woocommerce-services' );
 		}
 
 		/**
