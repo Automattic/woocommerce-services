@@ -87,6 +87,7 @@ This plugin relies on the following external services:
 * Fix   - Take only the tax the order was charged off a discount added as a negative fee.
 * Fix   - Save each tax rate under its own tax's name, so a tax is not charged twice from the saved rates.
 * Fix   - Stop an exempt order from saving 0% tax rates for its address.
+* Fix   - Correct, once per address, saved tax rates that hold another tax's rate, which could charge a tax twice.
 * Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.

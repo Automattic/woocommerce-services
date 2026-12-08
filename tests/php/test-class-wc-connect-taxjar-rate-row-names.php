@@ -33,6 +33,13 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	private $products = array();
 
 	/**
+	 * TaxJar requests the integrations made.
+	 *
+	 * @var int
+	 */
+	private $requests = 0;
+
+	/**
 	 * Load the integration's dependencies.
 	 */
 	public static function set_up_before_class() {
@@ -160,6 +167,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$integration->method( 'smartcalcs_cache_request' )->willReturnCallback(
 			function ( $json ) use ( $answer_for, $shipping ) {
+				++$this->requests;
 				$body  = json_decode( $json, true );
 				$lines = array();
 				foreach ( $body['line_items'] ?? array() as $line_item ) {
@@ -565,7 +573,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	 * County twice: 12% for an 8% address, which a failed lookup charged.
 	 *
 	 * Each tax's row moves to its priority, with its id and rate, before the rates are
-	 * stored. The 0% rows 3.7.7 saved stay, at the priorities of their taxes.
+	 * stored. The 0% rows 3.7.7 saved were saved before the update, so this first lookup
+	 * deletes them for the coat's 0% City and Special (see
+	 * test_rows_saved_before_the_update_get_the_old_rule_once()).
 	 */
 	public function test_table_saved_by_3_7_7_in_another_order_ends_at_the_address_rate() {
 		$ids = $this->save_rows_as_3_7_7(
@@ -582,9 +592,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$this->assertSame(
 			array(
-				'ALBANY ALBANY : City Tax'        => array( $ids['city_tax_rate'], 1, 0.0 ),
 				'ALBANY ALBANY : County Tax'      => array( $ids['county_tax_rate'], 2, 4.0 ),
-				'ALBANY ALBANY : Special Tax'     => array( $ids['special_tax_rate'], 3, 0.0 ),
 				'ALBANY ALBANY : State Sales Tax' => array( $ids['state_sales_tax_rate'], 4, 4.0 ),
 			),
 			array_map(
@@ -606,12 +614,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 	/**
 	 * Manhattan's taxes saved by 3.7.7 in another order, City 4.5% at 2 and County 0% at
-	 * 3, then an order answered 0% for every tax, as clothing under $110 is. The rows move
-	 * to their priorities and keep their rates, so the table stays at the address's
-	 * 8.875%. Without moving them, a later taxable answer stored City at 1 beside the
-	 * City row at 2.
+	 * 3, then an order answered 0% for every tax, as clothing under $110 is.
+	 *
+	 * The rows were saved before the update, so this first lookup gives them the old rule
+	 * once (see test_rows_saved_before_the_update_get_the_old_rule_once()): it deletes each
+	 * one for its 0% answer, and the table charges no tax until a taxable answer saves the
+	 * rates again, each tax at its priority. That is the cost of healing the tables 3.7.7
+	 * left, once per address. After that an exempt order leaves the rows as they are.
 	 */
-	public function test_table_saved_by_3_7_7_in_another_order_keeps_its_rates_for_an_exempt_order() {
+	public function test_table_saved_by_3_7_7_loses_its_rates_once_for_an_exempt_first_lookup() {
 		$this->save_rows_as_3_7_7(
 			array(
 				'special_tax_rate'     => 0.375,
@@ -620,6 +631,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 				'state_sales_tax_rate' => 4.0,
 			)
 		);
+		$this->assertEqualsWithDelta( 8.875, $this->table_rate(), 0.0001 );
 
 		$exempt = array(
 			'combined_tax_rate'    => 0.0,
@@ -630,21 +642,8 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		);
 		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'shirt' => $exempt ) ) ), array( 'shirt' ) );
 
-		$this->assertSame(
-			array(
-				'ALBANY ALBANY : City Tax'        => array( 1, 4.5 ),
-				'ALBANY ALBANY : County Tax'      => array( 2, 0.0 ),
-				'ALBANY ALBANY : Special Tax'     => array( 3, 0.375 ),
-				'ALBANY ALBANY : State Sales Tax' => array( 4, 4.0 ),
-			),
-			array_map(
-				function ( $row ) {
-					return array( $row['priority'], $row['rate'] );
-				},
-				$this->rows_by_name()
-			)
-		);
-		$this->assertEqualsWithDelta( 8.875, $this->table_rate(), 0.0001 );
+		$this->assertSame( array(), $this->rows_by_name() );
+		$this->assertEqualsWithDelta( 0.0, $this->table_rate(), 0.0001 );
 
 		$taxable = array(
 			'combined_tax_rate'    => 0.08875,
@@ -655,8 +654,143 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		);
 		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => $taxable ) ) ), array( 'coat' ) );
 
-		$this->assertCount( 4, $this->rows_by_name() );
+		$after_taxable = $this->rows_by_name();
+		$this->assertSame(
+			array(
+				'ALBANY ALBANY : City Tax'        => array( 1, 4.5 ),
+				'ALBANY ALBANY : Special Tax'     => array( 3, 0.375 ),
+				'ALBANY ALBANY : State Sales Tax' => array( 4, 4.0 ),
+			),
+			array_map(
+				function ( $row ) {
+					return array( $row['priority'], $row['rate'] );
+				},
+				$after_taxable
+			)
+		);
 		$this->assertEqualsWithDelta( 8.875, $this->table_rate(), 0.0001 );
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'shirt' => $exempt ) ) ), array( 'shirt' ) );
+
+		$this->assertSame( $after_taxable, $this->rows_by_name() );
+		$this->assertEqualsWithDelta( 8.875, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * The coat and the shirt in one cart, each answered in its own order, as 3.7.7 saved
+	 * them: it kept the highest rate at each priority and the last line's name, so the row
+	 * named City Tax holds County's 4% (Special 0% at 1, County 4% at 2, City 4% at 3,
+	 * State 4% at 4). The table charges 12% for Albany's 8%, and nothing in the table
+	 * tells that row from a real 4% City rate. Under the rule that a 0% answer leaves a
+	 * row as it is (WOOTAX-416), the coat's 0% City never touches it, so it never heals.
+	 *
+	 * Rows saved before the update get the rule from before WOOTAX-416 once (D-6): the
+	 * highest rate id at the update is recorded, and the first lookup that answers for an
+	 * old row deletes it for a 0% answer and rewrites it for an answer above 0%. A row it
+	 * rewrote then follows the WOOTAX-416 rule. So the coat's lookup deletes the City and
+	 * Special rows and keeps County and State, with their ids: 8%. The shirt's lookup
+	 * after it leaves the State row at 4% for its 0% State, as for any row saved since.
+	 *
+	 * One TaxJar request per lookup, as before.
+	 */
+	public function test_rows_saved_before_the_update_get_the_old_rule_once() {
+		$ids = $this->save_rows_as_3_7_7(
+			array(
+				'special_tax_rate'     => 0.0,
+				'county_tax_rate'      => 4.0,
+				'city_tax_rate'        => 4.0,
+				'state_sales_tax_rate' => 4.0,
+			)
+		);
+		$this->assertEqualsWithDelta( 12.0, $this->table_rate(), 0.0001 );
+
+		$answers        = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+		$this->requests = 0;
+
+		$taxes = $this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
+
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001, 'The row 3.7.7 left holding County\'s rate under the City name is still charged.' );
+		$after_coat = $this->rows_by_name();
+		$this->assertSame(
+			array(
+				'ALBANY ALBANY : County Tax'      => array( $ids['county_tax_rate'], 2, 4.0 ),
+				'ALBANY ALBANY : State Sales Tax' => array( $ids['state_sales_tax_rate'], 4, 4.0 ),
+			),
+			array_map(
+				function ( $row ) {
+					return array( $row['id'], $row['priority'], $row['rate'] );
+				},
+				$after_coat
+			)
+		);
+		$this->assertSame(
+			array(
+				'ALBANY ALBANY : County Tax'      => 4.0,
+				'ALBANY ALBANY : State Sales Tax' => 4.0,
+			),
+			$this->charged_by_name( $taxes, 'coat', self::coat_as_answered() )
+		);
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
+		$this->assertSame( $after_coat, $this->rows_by_name(), 'A row the old rule rewrote got it again.' );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+
+		$this->assertSame( 2, $this->requests, 'TaxJar requests' );
+	}
+
+	/**
+	 * The same 3.7.7 table, then the shirt and the coat in one cart, the shirt first. The
+	 * shirt's 0% State does not delete the State row the coat answers at 4% in the same
+	 * lookup: as before WOOTAX-416, a row keeps the highest rate a line answered. So County
+	 * and State keep their ids, and the City and Special rows go: 8%.
+	 */
+	public function test_rows_saved_before_the_update_keep_a_row_another_line_taxes() {
+		$ids = $this->save_rows_as_3_7_7(
+			array(
+				'special_tax_rate'     => 0.0,
+				'county_tax_rate'      => 4.0,
+				'city_tax_rate'        => 4.0,
+				'state_sales_tax_rate' => 4.0,
+			)
+		);
+
+		$answers = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt', 'coat' ) );
+
+		$this->assertSame(
+			array(
+				'ALBANY ALBANY : County Tax'      => $ids['county_tax_rate'],
+				'ALBANY ALBANY : State Sales Tax' => $ids['state_sales_tax_rate'],
+			),
+			wp_list_pluck( $this->rows_by_name(), 'id' )
+		);
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * Rows saved after the update follow the WOOTAX-416 rule from the start: the first
+	 * lookup on an empty table records the update, and a later 0% answer leaves the row
+	 * it saved as it is.
+	 */
+	public function test_rows_saved_after_the_update_keep_their_rate_for_a_zero_rate_answer() {
+		$answers = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
+		$after_coat = $this->rows_by_name();
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
+
+		$this->assertSame( $after_coat, $this->rows_by_name() );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
 	}
 
 	/**
