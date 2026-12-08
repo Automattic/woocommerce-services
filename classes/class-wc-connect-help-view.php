@@ -364,7 +364,10 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 				);
 			}
 
-			$outside_us_note = $this->taxjar_integration->get_outside_us_note( $store_country );
+			// Read the country the Automated taxes setting reads (after the taxjar_store_settings
+			// filter), so the note shows on both screens or on neither.
+			$store_settings  = $this->taxjar_integration->get_store_settings();
+			$outside_us_note = $this->taxjar_integration->get_outside_us_note( $store_settings['country'] );
 			if ( '' !== $outside_us_note ) {
 				return array(
 					'state'              => 'warning',

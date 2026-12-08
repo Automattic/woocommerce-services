@@ -261,6 +261,53 @@ class WP_Test_WC_Connect_TaxJar_Outside_US_Note extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Stores whose `taxjar_store_settings` filter changes the country.
+	 *
+	 * @return array[]
+	 */
+	public function provide_filtered_store_country() {
+		return array(
+			'Canada store, filter says US' => array( 'CA:ON', 'US', false ),
+			'US store, filter says Canada' => array( 'US:CA', 'CA', true ),
+		);
+	}
+
+	/**
+	 * @testdox The status page and the Automated taxes setting agree on the note when the taxjar_store_settings filter changes the country.
+	 * @dataProvider provide_filtered_store_country
+	 *
+	 * @param string $default_country  Store location, as in the woocommerce_default_country option.
+	 * @param string $filtered_country Country the filter returns.
+	 * @param bool   $expect_note      Whether both screens show the note.
+	 */
+	public function test_health_item_and_setting_use_filtered_store_country( $default_country, $filtered_country, $expect_note ) {
+		$filter = static function ( $store_settings ) use ( $filtered_country ) {
+			$store_settings['country'] = $filtered_country;
+			return $store_settings;
+		};
+		add_filter( 'taxjar_store_settings', $filter );
+
+		try {
+			$this->set_store( $default_country, true );
+
+			$setting = $this->get_automated_taxes_setting();
+			$item    = $this->get_tax_health_item();
+		} finally {
+			remove_filter( 'taxjar_store_settings', $filter );
+		}
+
+		if ( $expect_note ) {
+			$this->assertStringStartsWith( '<p>' . esc_html( $this->integration->get_outside_us_note( $filtered_country ) ) . '</p>', $setting['desc'] );
+			$this->assertSame( 'warning', $item['state'] );
+			$this->assertSame( 'Automated taxes are enabled. ' . $this->integration->get_outside_us_note( $filtered_country ), $item['message'] );
+		} else {
+			$this->assertStringNotContainsString( self::NOTE, $setting['desc'] );
+			$this->assertSame( 'success', $item['state'] );
+			$this->assertSame( 'Automated taxes are enabled', $item['message'] );
+		}
+	}
+
+	/**
 	 * @testdox The connect banners promise automated sales tax calculation for US stores, in every country that gets them.
 	 */
 	public function test_banner_feature_list_says_us_stores() {
