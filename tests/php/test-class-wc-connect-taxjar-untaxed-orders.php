@@ -2499,6 +2499,54 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A marked order at $0 tax that a saved rate taxed on a REST edit during the outage, with only the "Tax could not be calculated" note, gets the "Tax recalculated" note from $0 when the answer gives it the same tax (Abdalsalaam).
+	 */
+	public function test_answer_after_an_unnoted_saved_rate_edit_starts_from_no_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+
+		// Only the billing phone changes, as in Abdalsalaam's test.
+		$order = $this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertStringStartsWith( 'Tax could not be calculated for this order', $this->plain_notes( $order )[0], 'The edit\'s note' );
+		$this->assertStringNotContainsString( '$6.00', implode( ' ', $this->plain_notes( $order ) ), 'No note says the new tax' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate goes with the mark' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox A new REST order a saved rate taxed during the outage gets no "Tax recalculated" note when the answer gives it the same tax: it had no tax before.
+	 */
+	public function test_new_rest_order_taxed_from_a_saved_rate_is_not_noted_from_no_tax() {
+		$this->save_colorado_rate();
+		$this->taxjar = 503;
+		$order        = $this->rest_create();
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'Nothing kept for a new order' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
 	 * @testdox Recalculations of a marked order in one long-running process note each answer from the tax the order was last told to have, as separate requests do (Cezary).
 	 */
 	public function test_answers_in_one_process_start_from_the_tax_last_told() {

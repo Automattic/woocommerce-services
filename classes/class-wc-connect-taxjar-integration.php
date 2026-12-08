@@ -442,7 +442,9 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Order meta that keeps the tax an order whose last lookup got no answer had before
 	 * the store's saved rates changed it with no note: a payment page view, or a payment
-	 * or Store API payment that was stopped, while the tax service still did not answer.
+	 * or Store API payment that was stopped, while the tax service still did not answer,
+	 * or an edit of an order with no tax lines (through the REST API, for example) whose
+	 * note says only that the tax could not be calculated.
 	 * The "Tax recalculated" note of the lookup that is answered then starts from it (see
 	 * apply_looked_up_order_taxes()). Holds the order's id and the tax, so a copy on
 	 * another order does not count. Removed with LOOKUP_UNANSWERED_META_KEY, and when a
@@ -5647,7 +5649,8 @@ class WC_Connect_TaxJar_Integration {
 			// no tax; otherwise what WC calculated stands, as before the lookup existed.
 			// Whether the tax service did not answer and no saved rate applied is read
 			// first: restoring no tax would also take off a saved rate's tax.
-			$untaxed = false === $lookup && $this->unanswered_lookups > $unanswered_before && $this->order_got_no_tax( $order );
+			$unanswered = false === $lookup && $this->unanswered_lookups > $unanswered_before;
+			$untaxed    = $unanswered && $this->order_got_no_tax( $order );
 			if ( ! empty( $snapshot['keeps_no_tax'] ) ) {
 				$this->restore_order_taxes( $order, $snapshot );
 			}
@@ -5660,6 +5663,13 @@ class WC_Connect_TaxJar_Integration {
 				}
 			} else {
 				$notes[] = $this->get_failed_order_tax_lookup_note( $lookup );
+				// The store's saved rates taxed the order, and the note does not say how
+				// much: a later answer's "Tax recalculated" note starts from the tax before.
+				// A lookup before the customer pays keeps it itself (see
+				// look_up_order_on_pay_page()), and a new order had no tax before.
+				if ( $unanswered && ! $quiet && $order_id && ! isset( $this->orders_created_in_request['ids'][ $order_id ] ) && 'checkout-draft' !== $order->get_status() ) {
+					$this->remember_tax_before_saved_rates( $order, (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'] );
+				}
 			}
 		} elseif ( empty( $snapshot['base_changes']['has_changes'] ) ) {
 			$this->restore_order_taxes( $order, $snapshot );
@@ -7774,15 +7784,18 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Keep the tax an order had before this request when a lookup before its customer
-	 * pays got no answer and the store's saved rates changed its tax, with no note. See
-	 * TAX_BEFORE_SAVED_RATES_META_KEY. The first such change is kept: it is the tax the
-	 * order had when its lookup first got no answer, or since its last note.
+	 * Keep the tax an order had before the store's saved rates changed it, with no note
+	 * that says the new tax, while the tax service did not answer: before this request,
+	 * for a lookup before its customer pays, or before this recalculation, for an edit.
+	 * See TAX_BEFORE_SAVED_RATES_META_KEY. The first such change is kept: it is the tax
+	 * the order had when its lookup first got no answer, or since its last note.
 	 *
-	 * @param WC_Order $order The order, recalculated and saved in this request.
+	 * @param WC_Order   $order  The order, recalculated in this request.
+	 * @param float|null $before The tax before the saved rates changed it. Null for the
+	 *                           tax before this request (see $order_taxes_before_payment).
 	 */
-	private function remember_tax_before_saved_rates( WC_Order $order ) {
-		$before = $this->order_taxes_before_payment[ (int) $order->get_id() ] ?? null;
+	private function remember_tax_before_saved_rates( WC_Order $order, $before = null ) {
+		$before = $before ?? $this->order_taxes_before_payment[ (int) $order->get_id() ] ?? null;
 		$now    = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
 		if ( null === $before || abs( $before - $now ) < 0.000001 || null !== $this->get_tax_before_saved_rates( $order ) ) {
 			return;
