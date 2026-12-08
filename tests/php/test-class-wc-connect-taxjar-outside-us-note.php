@@ -308,13 +308,13 @@ class WP_Test_WC_Connect_TaxJar_Outside_US_Note extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The connect banners promise automated sales tax calculation to US stores and automated tax calculation to other stores that get them.
+	 * @testdox The connect banners promise "automated sales tax calculation for US stores" to US stores and "automated tax calculation" to other stores that get them.
 	 */
 	public function test_banner_feature_list_by_country() {
 		$reflection = new ReflectionClass( 'WC_Connect_Nux' );
 		$nux        = $reflection->newInstanceWithoutConstructor();
 
-		$this->assertSame( 'automated sales tax calculation', $nux->get_feature_list_for_country( 'US' ) );
+		$this->assertSame( 'automated sales tax calculation for US stores', $nux->get_feature_list_for_country( 'US' ) );
 
 		foreach ( array( 'CA', 'AU', 'DE' ) as $country ) {
 			$this->assertSame( 'automated tax calculation', $nux->get_feature_list_for_country( $country ), $country );
@@ -335,7 +335,7 @@ class WP_Test_WC_Connect_TaxJar_Outside_US_Note extends WC_Unit_Test_Case {
 		update_option( 'active_plugins', array( 'woocommerce-gateway-paypal-express-checkout/woocommerce-gateway-paypal-express-checkout.php' ) );
 
 		try {
-			$this->assertSame( 'automated sales tax calculation and smoother payment setup', $nux->get_feature_list_for_country( 'US' ) );
+			$this->assertSame( 'automated sales tax calculation for US stores and smoother payment setup', $nux->get_feature_list_for_country( 'US' ) );
 			$this->assertSame( 'automated tax calculation and smoother payment setup', $nux->get_feature_list_for_country( 'DE' ) );
 			$this->assertSame( 'smoother payment setup', $nux->get_feature_list_for_country( 'BR' ) );
 		} finally {

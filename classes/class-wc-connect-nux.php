@@ -517,7 +517,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		/**
 		 * The features the connect banners promise a store in the given country.
 		 *
-		 * US stores get "automated sales tax calculation"; other stores that can turn on
+		 * US stores get "automated sales tax calculation for US stores"; other stores that can turn on
 		 * automated taxes get "automated tax calculation".
 		 *
 		 * @param string $country Store country code.
@@ -534,13 +534,13 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			if ( $supports_payments && $supports_taxes ) {
 				$feature_list = $is_us_store
-					? __( 'automated sales tax calculation and smoother payment setup', 'woocommerce-services' )
+					? __( 'automated sales tax calculation for US stores and smoother payment setup', 'woocommerce-services' )
 					: __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_payments ) {
 				$feature_list = __( 'smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_taxes ) {
 				$feature_list = $is_us_store
-					? __( 'automated sales tax calculation', 'woocommerce-services' )
+					? __( 'automated sales tax calculation for US stores', 'woocommerce-services' )
 					: __( 'automated tax calculation', 'woocommerce-services' );
 			}
 
