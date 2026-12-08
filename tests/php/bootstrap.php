@@ -10,12 +10,15 @@
 /**
  * Support for:
  * 1. `WC_DEVELOP_DIR` environment variable.
- * 2. Tests checked out to /tmp.
+ * 2. WooCommerce checked out under the system temp dir (honors `TMPDIR` so the
+ *    fallback matches the namespaced path tests/bin/install-wc-tests.sh writes
+ *    to — see tests/bin/test-config.sh).
  */
+$wc_tmp_root = rtrim( sys_get_temp_dir(), '/\\' ) . '/woocommerce/plugins/woocommerce';
 if ( false !== getenv( 'WC_DEVELOP_DIR' ) ) {
 	$wc_root = getenv( 'WC_DEVELOP_DIR' );
-} elseif ( file_exists( '/tmp/woocommerce/plugins/woocommerce/tests/legacy/bootstrap.php' ) ) {
-	$wc_root = '/tmp/woocommerce/plugins/woocommerce';
+} elseif ( file_exists( $wc_tmp_root . '/tests/legacy/bootstrap.php' ) ) {
+	$wc_root = $wc_tmp_root;
 } else {
 	exit( 'Could not determine test root directory. Aborting. Have you run bin/install-wc-tests.sh?' );
 }
@@ -29,6 +32,34 @@ if ( ! $wp_tests_dir ) {
 if ( ! file_exists( $wp_tests_dir . '/includes/functions.php' ) ) {
 	echo "Could not find $wp_tests_dir/includes/functions.php, have you run bin/install-wp-tests.sh ?" . PHP_EOL; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 	exit( 1 );
+}
+
+// Use this plugin's own wp-tests-config.php, written by tests/bin/run-tests.sh
+// with this plugin's DB_HOST. The copy in the shared WP test library is
+// rewritten by other plugins' setups, so a run that read it could connect to,
+// and wipe, another plugin's test database.
+if ( ! defined( 'WP_TESTS_CONFIG_FILE_PATH' ) ) {
+	$plugin_wp_tests_config = getenv( 'WP_TESTS_CONFIG_FILE_PATH' );
+	if ( $plugin_wp_tests_config && ! is_readable( $plugin_wp_tests_config ) ) {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- CLI bootstrap error before WP loads; WP_Filesystem unavailable.
+		fwrite( STDERR, "WP_TESTS_CONFIG_FILE_PATH points to {$plugin_wp_tests_config}, which cannot be read. Run composer test." . PHP_EOL );
+		exit( 1 );
+	}
+	if ( ! $plugin_wp_tests_config ) {
+		// vendor/bin/phpunit run by hand: use the file the last `composer test` wrote.
+		$plugin_wp_tests_config = dirname( __DIR__ ) . '/.wp-tests-config.php';
+	}
+	if ( is_readable( $plugin_wp_tests_config ) ) {
+		define( 'WP_TESTS_CONFIG_FILE_PATH', $plugin_wp_tests_config );
+	} elseif ( ! getenv( 'CI' ) ) {
+		// Without this plugin's file, WordPress would load the shared one, which names
+		// whichever DB the last plugin to set it up used, and install the tables there.
+		// CI has one plugin per runner and sets up the shared file itself, so it may use it.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- CLI bootstrap error before WP loads; WP_Filesystem unavailable.
+		fwrite( STDERR, "{$plugin_wp_tests_config} is missing. Run composer test once first: it sets up the test environment and writes this file, which vendor/bin/phpunit then uses." . PHP_EOL );
+		exit( 1 );
+	}
+	unset( $plugin_wp_tests_config );
 }
 
 // load test function so tests_add_filter() is available.

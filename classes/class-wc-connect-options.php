@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Options' ) ) {
 	/**
 	 * Manages reading, writing, and deleting WooCommerce Tax plugin options,
@@ -13,6 +17,18 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		 */
 		private static $grouped_options = array(
 			'compact' => 'wc_connect_options',
+		);
+
+		/**
+		 * Non-compact options stored with autoload off.
+		 *
+		 * The service schemas are large and only the pages that use them read them,
+		 * so loading them on every request costs memory for nothing.
+		 *
+		 * @var array
+		 */
+		private static $not_autoloaded = array(
+			'services',
 		);
 
 		/**
@@ -118,6 +134,9 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		 */
 		public static function update_option( $name, $value ) {
 			if ( self::is_valid( $name, 'non_compact' ) ) {
+				if ( in_array( $name, self::$not_autoloaded, true ) ) {
+					return update_option( "wc_connect_$name", $value, false );
+				}
 				return update_option( "wc_connect_$name", $value );
 			}
 			foreach ( array_keys( self::$grouped_options ) as $group ) {
@@ -127,6 +146,50 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 			}
 			wp_trigger_error( 'WC_Connect_Options::update_option', esc_html( sprintf( 'Invalid WooCommerce Tax option name: %s', $name ) ), E_USER_WARNING );
 			return false;
+		}
+
+		/**
+		 * Turns autoload off for options that older versions saved as autoloaded.
+		 *
+		 * An unchanged schema refresh does not save the option again, so its autoload
+		 * value would never change by itself. The check is a lookup in the autoloaded
+		 * options WordPress has already loaded, so it runs no query once the row is off.
+		 *
+		 * @since 3.7.8
+		 */
+		public static function maybe_disable_autoload() {
+			if ( wp_installing() ) {
+				return;
+			}
+
+			// The cached copy holds what the database autoloads. The filtered list from
+			// wp_load_alloptions() can also hold keys a filter adds, which are not rows.
+			$alloptions = wp_cache_get( 'alloptions', 'options' );
+			if ( ! is_array( $alloptions ) ) {
+				$alloptions = wp_load_alloptions();
+			}
+
+			foreach ( self::$not_autoloaded as $name ) {
+				$option = "wc_connect_$name";
+				if ( ! isset( $alloptions[ $option ] ) ) {
+					continue;
+				}
+
+				if ( wp_set_option_autoload( $option, false ) ) {
+					continue;
+				}
+
+				// False means no row needed a change (it is already off or gone, and a
+				// persistent object cache still lists it) or the UPDATE failed. Remove just
+				// this key from the cached copy, as WordPress does when it turns autoload off,
+				// so this request (and, with a persistent object cache, the next ones) does
+				// not try again.
+				$cached = wp_cache_get( 'alloptions', 'options', true );
+				if ( is_array( $cached ) && isset( $cached[ $option ] ) ) {
+					unset( $cached[ $option ] );
+					wp_cache_set( 'alloptions', $cached, 'options' );
+				}
+			}
 		}
 
 		/**
@@ -141,7 +204,7 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 			$result = true;
 			$names  = (array) $names;
 			if ( ! self::is_valid( $names ) ) {
-				wp_trigger_error( 'WC_Connect_Options::delete_option', esc_html( sprintf( 'Invalid WooCommerce Tax option names: %s', print_r( $names, 1 ) ) ), E_USER_WARNING );
+				wp_trigger_error( 'WC_Connect_Options::delete_option', esc_html( sprintf( 'Invalid WooCommerce Tax option names: %s', wp_json_encode( $names ) ) ), E_USER_WARNING );
 				return false;
 			}
 			foreach ( array_intersect( $names, self::get_option_names( 'non_compact' ) ) as $name ) {
@@ -363,6 +426,7 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		 */
 		private static function delete_all_shipping_methods_options() {
 			global $wpdb;
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Needs the raw method_id/instance_id rows of every shipping zone method; WC_Shipping_Zones would instantiate each method object, which is exactly what must not happen while the plugin's options are being torn down. Runs once, on uninstall (WC_Connect_Loader::plugin_uninstall()), so there is nothing to cache.
 			$methods = $wpdb->get_results( "SELECT * FROM {$wpdb->prefix}woocommerce_shipping_zone_methods " );
 
 			foreach ( (array) $methods as $method ) {

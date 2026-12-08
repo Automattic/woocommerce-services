@@ -5,6 +5,10 @@ use Automattic\Jetpack\Connection\Package_Version;
 use Automattic\Jetpack\Status;
 use Automattic\Jetpack\Status\Host;
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Jetpack' ) ) {
 	/**
 	 * Wraps the Jetpack connection package for use within WooCommerce Shipping & Tax.
@@ -133,6 +137,23 @@ if ( ! class_exists( 'WC_Connect_Jetpack' ) ) {
 		}
 
 		/**
+		 * Determines whether the site holds a WordPress.com token but has no connected owner.
+		 *
+		 * This is the "half connected" state: registration completed and left a blog token
+		 * behind, but nobody finished signing in with a WordPress.com account. Everything
+		 * that needs a user token - automated taxes included - stays unavailable, while
+		 * self::is_connected() reports false exactly as it does for a site that was never
+		 * connected at all. Callers that want to tell those two apart use this method.
+		 *
+		 * @return bool Whether the connection is site-level only.
+		 */
+		public static function is_site_only_connection() {
+			$connection_manager = self::get_connection_manager();
+
+			return $connection_manager->is_connected() && ! $connection_manager->has_connected_owner();
+		}
+
+		/**
 		 * Connects the site to Jetpack.
 		 * This code performs a redirection, so anything executed after it will be ignored.
 		 *
@@ -143,7 +164,7 @@ if ( ! class_exists( 'WC_Connect_Jetpack' ) ) {
 
 			// Register the site to wp.com.
 			if ( ! $connection_manager->is_connected() ) {
-				$result = $connection_manager->try_registration();
+				$result = $connection_manager->try_registration( true, true );
 				if ( is_wp_error( $result ) ) {
 					wp_die( esc_html( $result->get_error_message() ), 'wc_services_jetpack_register_site_failed', 500 );
 				}

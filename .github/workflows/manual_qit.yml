@@ -39,6 +39,7 @@ on:
           - 'PHPStan'
           - 'PHP Compatibility'
           - 'WooCommerce E2E and API tests'
+          - 'Custom Plugin E2E (tests/e2e-playwright)'
           - 'Plugin Checks (for dotOrg metadata)'
           - 'None'
       qit-wait:
@@ -46,11 +47,14 @@ on:
         type: boolean
         default: true
       options:
-        description: 'QIT Additional options for `qit` command, like `--optional_features=hpos`.'
+        description: 'QIT Additional options for `qit` command, like `--optional_features=hpos`. Passed to every selected test; Custom Plugin E2E (run:e2e) rejects options it lacks, including --optional_features.'
         type: string
         default: ''
 
 run-name: Tests with WP-${{ inputs.wp-version }} - WC-${{ inputs.wc-version }} - PHP ${{ inputs.php-version }} - Tests ${{ inputs.extension-tests }} - QIT ${{ inputs.qit-tests }}
+
+permissions:
+  contents: read
 
 jobs:
   find_latest_versions:
@@ -62,7 +66,7 @@ jobs:
       wc_rc_version: ${{ steps.get_wc_rc_versions_for_matrix.outputs.wc_rc_version }}
     steps:
       - name: Checkout WooCommerce Shipping
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Get current branch
         id: get_branch
         run: echo "branch=$(echo ${GITHUB_REF#refs/heads/})" >> $GITHUB_OUTPUT
@@ -92,10 +96,8 @@ jobs:
     name: JS ESLint Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: actions/setup-node@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3
         with:
           node-version-file: '.nvmrc'
       - run: git config --global url.https://github.com/.insteadOf git://github.com/
@@ -135,12 +137,15 @@ jobs:
       test-phpstan: ${{ contains(inputs.qit-tests, 'PHPStan') && true || false }}
       test-woo-api: ${{ contains(inputs.qit-tests, 'API') && true || false }}
       test-woo-e2e: ${{ contains(inputs.qit-tests, 'WooCommerce E2E') && true || false }}
+      test-e2e: ${{ contains(inputs.qit-tests, 'Custom Plugin E2E') && true || false }}
       test-malware: ${{ contains(inputs.qit-tests, 'Malware') && true || false }}
       test-validation: ${{ contains(inputs.qit-tests, 'Validation') && true || false }}
       test-plugin-check: ${{ contains(inputs.qit-tests, 'dotOrg') && true || false }}
       options: ${{ inputs.options }}
       wait: ${{ inputs.qit-wait }}
-    secrets: inherit
+    secrets:
+      PARTNER_SECRET: ${{ secrets.PARTNER_SECRET }}
+      PARTNER_USER: ${{ secrets.PARTNER_USER }}
 
   e2e-tests:
     if: contains(inputs.extension-tests, 'All') || contains(inputs.extension-tests, 'E2E')
@@ -149,7 +154,6 @@ jobs:
     uses: ./.github/workflows/e2e_runner.yml
     with:
       php_version: ${{ inputs.php-version }}
-    secrets: inherit
 
   handle-success:
     if: |
@@ -164,7 +168,7 @@ jobs:
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
     steps:
-      - uses: act10ns/slack@v2
+      - uses: act10ns/slack@d96404edccc6d6467fc7f8134a420c851b1e9054 # v2.2.0
         with:
           status: success
           message: 'Test Runner Workflow <{{workflowUrl}}|{{workflow}}> with run ID <{{workflowRunUrl}}|{{runId}}> passed.'
@@ -177,7 +181,7 @@ jobs:
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
     steps:
-      - uses: act10ns/slack@v2
+      - uses: act10ns/slack@d96404edccc6d6467fc7f8134a420c851b1e9054 # v2.2.0
         with:
           status: cancelled
           message: 'Test Runner Workflow <{{workflowUrl}}|{{workflow}}> with run ID <{{workflowRunUrl}}|{{runId}}> cancelled.'
@@ -190,7 +194,7 @@ jobs:
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
     steps:
-      - uses: act10ns/slack@v2
+      - uses: act10ns/slack@d96404edccc6d6467fc7f8134a420c851b1e9054 # v2.2.0
         with:
           status: failure
           message: 'Test Runner Workflow <{{workflowUrl}}|{{workflow}}> with run ID <{{workflowRunUrl}}|{{runId}}> failed.'

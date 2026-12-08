@@ -168,7 +168,7 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 						__( 'Link a PayPal account', 'woocommerce-services' ),
 						sprintf(
 							wp_kses(
-								/* translators: %s: URL to link a PayPal account */
+								/* translators: %s: PayPal signup URL */
 								__( 'To issue refunds via PayPal Checkout, you will need to <a href="%s">link a PayPal account</a> with the email address that received this payment.', 'woocommerce-services' ),
 								array( 'a' => array( 'href' => array() ) )
 							),
@@ -231,10 +231,12 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 					)
 				|| ( // WooCommerce » Settings » Payments.
 					'woocommerce_page_wc-settings' === $screen->base
+					// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only screen check: WooCommerce puts its settings tab in the URL, and this only decides whether the PayPal banner is enqueued. Nothing is written.
 					&& isset( $_GET['tab'] ) && 'checkout' === $_GET['tab']
 					)
 				|| ( // WooCommerce » Extensions » Payments.
 					'woocommerce_page_wc-addons' === $screen->base
+					// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only screen check, as above: the section query arg is WooCommerce's own and only selects where the banner renders.
 					&& isset( $_GET['section'] ) && 'payment-gateways' === $_GET['section']
 					)
 			) {
@@ -310,20 +312,20 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 			if ( 'yes' === $settings->reroute_requests ) {
 				$form_fields = $this->adjust_api_subject_form_field( $form_fields );
 
-				// Prevent user from changing Payment Action away from "Sale", the only option for which payments will work.
-				$form_fields['paymentaction']['disabled']    = true;
-				/* translators: %s: existing payment action field description */
+				// Prevent user from changing Payment Action away from "Sale", the only option for which payments will work
+				$form_fields['paymentaction']['disabled'] = true;
+				/* translators: %s: existing description of the payment action setting */
 				$form_fields['paymentaction']['description'] = sprintf( __( '%s (Note that "authorizing payment only" requires linking a PayPal account.)', 'woocommerce-services' ), $form_fields['paymentaction']['description'] );
 
-				// Communicate WCS proxying and provide option to disable.
-				$reset_link         = add_query_arg(
+				// Communicate WCS proxying and provide option to disable
+				$reset_link = add_query_arg(
 					array(
 						'reroute_requests' => 'no',
 						'nonce'            => wp_create_nonce( 'reroute_requests' ),
 					),
 					wc_gateway_ppec()->get_admin_setting_link()
 				);
-				/* translators: %s: URL to disable request proxying and link a PayPal account */
+				/* translators: %s: URL that resets the PayPal API credentials */
 				$api_creds_template = __( 'Payments will be authenticated by WooCommerce Tax and directed to the following email address. To disable this feature and link a PayPal account, <a href="%s">click here</a>.', 'woocommerce-services' );
 				if ( empty( $settings->api_username ) ) {
 					$api_creds_text                                = sprintf( $api_creds_template, esc_url( add_query_arg( 'environment', 'live', $reset_link ) ) );
@@ -336,15 +338,15 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 					unset( $form_fields['sandbox_api_username'], $form_fields['sandbox_api_password'], $form_fields['sandbox_api_signature'], $form_fields['sandbox_api_certificate'] );
 				}
 			} else {
-				// Provide option to enable request proxying.
-				$reset_link         = add_query_arg(
+				// Provide option to enable request proxying
+				$reset_link = add_query_arg(
 					array(
 						'reroute_requests' => 'yes',
 						'nonce'            => wp_create_nonce( 'reroute_requests' ),
 					),
 					wc_gateway_ppec()->get_admin_setting_link()
 				);
-				/* translators: %s: URL to enable request proxying */
+				/* translators: %s: URL that resets the PayPal API credentials */
 				$api_creds_template = __( 'To authenticate payments with WooCommerce Tax, <a href="%s">click here</a>.', 'woocommerce-services' );
 				if ( empty( $settings->api_username ) ) {
 					$api_creds_text                                 = sprintf( $api_creds_template, esc_url( add_query_arg( 'environment', 'live', $reset_link ) ) );

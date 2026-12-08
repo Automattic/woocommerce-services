@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Payment_Gateway' ) ) {
 
 	/**
@@ -22,4 +26,4 @@ if ( ! class_exists( 'WC_Connect_Payment_Gateway' ) ) {
 		}
 	}
 
-}//end if
+}

@@ -8,6 +8,10 @@
 
 use Automattic\WCServices\Utils;
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Migration_Survey' ) ) {
 
 	/**
@@ -45,7 +49,8 @@ if ( ! class_exists( 'WC_Connect_Migration_Survey' ) ) {
 		 * @return bool True when the survey should be displayed, false otherwise.
 		 */
 		public function should_show_survey() {
-			// Force survey to show for testing/debugging.
+			// Force survey to show for testing/debugging
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only debug switch that only decides whether the survey is localized into the label script; nothing is written here and the survey's own submit/dismiss/track AJAX handlers each verify the wcs_migration_survey nonce.
 			if ( isset( $_GET['force_survey'] ) ) {
 				return true;
 			}
@@ -119,9 +124,9 @@ if ( ! class_exists( 'WC_Connect_Migration_Survey' ) ) {
 				wp_die( 'Security check failed' );
 			}
 
-			// Get survey data. This is a JSON payload, so it cannot be pre-sanitized without
-			// corrupting it; it is unslashed here and each decoded value is sanitized below.
-			$survey_data = isset( $_POST['survey_data'] ) ? json_decode( wp_unslash( $_POST['survey_data'] ), true ) : array(); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON payload sanitized per-value below.
+			// Get survey data
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON payload; each value is sanitized below before use.
+			$survey_data = isset( $_POST['survey_data'] ) ? json_decode( wp_unslash( $_POST['survey_data'] ), true ) : null;
 
 			if ( ! $survey_data ) {
 				wp_send_json_error( 'Invalid survey data' );

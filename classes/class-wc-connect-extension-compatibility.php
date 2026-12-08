@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Extension_Compatibility' ) ) {
 	/**
 	 * Handles compatibility between WooCommerce Shipping & Tax and other extensions.

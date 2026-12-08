@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 	/**
@@ -22,8 +26,16 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		const SHOULD_SHOW_AFTER_CXN_BANNER = 'should_display_nux_after_jp_cxn_banner';
 
 		/**
-		 * Tracks instance.
-		 *
+		 * Nonce action guarding the "accept the Terms of Service" link on the connection banner.
+		 */
+		const ACCEPT_TOS_NONCE_ACTION = 'wcs-nux-tos-accept';
+
+		/**
+		 * Nonce action guarding the "dismiss" link on the post-connection banner.
+		 */
+		const DISMISS_AFTER_CXN_BANNER_NONCE_ACTION = 'wcs-nux-notice-dismiss';
+
+		/**
 		 * @var WC_Connect_Tracks
 		 */
 		protected $tracks;
@@ -191,6 +203,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			if ( false === $is_new_user ) {
 				global $wpdb;
 
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Existence probe for one meta key across all posts; core has no API for "does any post carry this meta". The answer is memoised in the IS_NEW_LABEL_USER transient a few lines below, so this runs once per transient lifetime.
 				$results     = $wpdb->get_results(
 					$wpdb->prepare(
 						"SELECT meta_key FROM {$wpdb->postmeta} WHERE meta_key = %s LIMIT 1",
@@ -236,7 +249,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 					'content'  => sprintf(
 						'<h3>%s</h3><p>%s</p>',
 						__( 'Discounted Shipping Labels', 'woocommerce-services' ),
-						/* translators: %s: list of supported shipping carriers */
+						/* translators: %s: list of supported carriers */
 						sprintf( __( "When you're ready, purchase and print discounted labels from %s right here.", 'woocommerce-services' ), implode( ' or ', $supported_carriers ) )
 					),
 					'position' => array(
@@ -306,6 +319,12 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				1. show_banner_before_connection()
 				2. connect to JP
 				3. show_banner_after_connection(), which sets the TOS acceptance in options
+			- Case 1b: the site registered but nobody finished signing in, so there is a blog
+				token and no connection owner. Jetpack reports this as "not connected", which is
+				what gates the plugin, but the merchant needs to be told something different:
+				there is nothing left to connect, only a sign-in to finish.
+				1. show_banner_site_only_connection()
+				2. finish the WordPress.com sign-in, which lands on the same flow as Case 1
 			- Case 2: Jetpack connected, no TOS
 				1. show_tos_only_banner(), which accepts TOS on button click
 			- Case 3: Jetpack connected, and TOS accepted
@@ -313,6 +332,12 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			*/
 			switch ( $status['jetpack_connection_status'] ) {
 				case self::JETPACK_NOT_CONNECTED:
+					// Only callers that pass the key can get this banner, so older callers
+					// keep the behaviour they have always had.
+					if ( ! empty( $status['is_site_only_connection'] ) ) {
+						return 'site_only_connection';
+					}
+
 					return 'before_jetpack_connection';
 				case self::JETPACK_CONNECTED:
 				case self::JETPACK_OFFLINE_MODE:
@@ -367,41 +392,178 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		}
 
 		/**
-		 * Determine whether a NUX notice should display on the given admin screen.
+		 * Whether the current user may accept the Terms of Service.
 		 *
-		 * @param WP_Screen $screen Current admin screen.
-		 * @return bool True if a notice should display on this screen.
+		 * Only the Jetpack connection owner may, or any user while Jetpack is in offline mode.
+		 * This checks no capability, so in offline mode it is true for every user: callers must
+		 * check capabilities themselves.
+		 *
+		 * @since 3.7.1
+		 *
+		 * @return bool
+		 */
+		public static function current_user_can_accept_tos() {
+			return WC_Connect_Jetpack::is_current_user_connection_owner() || WC_Connect_Jetpack::is_offline_mode();
+		}
+
+		/**
+		 * Refuse a WooCommerce core options update that could lead to an accepted Terms of
+		 * Service when the current user may not accept the terms.
+		 *
+		 * The core wc-admin/options route lets any shop manager write wc_connect_options,
+		 * which holds the acceptance and the flag that makes the owner's next admin page
+		 * accept it, and woocommerce_setup_jetpack_opted_in, which pre_wc_init() turns into
+		 * an accepted ToS on the next request by a user who can manage WooCommerce and may
+		 * accept the terms. A user who may not accept them may not change wc_connect_options
+		 * there at all; writing back the stored value is allowed. Without an owner (not
+		 * connected, or a site-only connection) the opt-in stays writable, as WooCommerce
+		 * sets it in its tax task and when Jetpack registers the site, before the store has
+		 * an owner. The handler is matched rather than the route, so every way of reaching
+		 * it is covered, and the whole request is refused.
+		 *
+		 * Hooked to rest_dispatch_request, which runs after the route's permission check, so
+		 * a user without access to the route gets WooCommerce's own error.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.7
+		 *
+		 * @param mixed           $dispatch_result Result from an earlier filter, or null to dispatch.
+		 * @param WP_REST_Request $request         Request used to generate the response.
+		 * @param string          $route           Route matched for the request.
+		 * @param array           $handler         Route handler used for the request.
+		 * @return mixed The incoming result, null to let the request run, or a WP_Error to refuse it.
+		 */
+		public static function restrict_tos_change_through_core_options( $dispatch_result, $request, $route, $handler ) {
+			if ( null !== $dispatch_result || ! $request instanceof WP_REST_Request || ! self::is_core_options_update_handler( $handler ) ) {
+				return $dispatch_result;
+			}
+
+			// The core handler writes only the JSON params.
+			$params = $request->get_json_params();
+			if ( ! is_array( $params ) ) {
+				return null;
+			}
+
+			$changes_tos = false;
+
+			foreach ( $params as $name => $value ) {
+				$normalized_name = self::normalize_option_name( $name );
+
+				// The database collation can fold a non-ASCII name onto either guarded name.
+				if ( null === $normalized_name ) {
+					$changes_tos = true;
+					continue;
+				}
+
+				switch ( $normalized_name ) {
+					case 'wc_connect_options':
+						// Any change counts: other keys, such as the one that arms the
+						// after-connection banner, lead to an accepted ToS too. The stored
+						// value goes through JSON like the request did, so objects in it
+						// (such as cached payment methods) compare as arrays.
+						$stored = json_decode( (string) wp_json_encode( get_option( 'wc_connect_options' ) ), true );
+						if ( self::sort_keys_recursively( $value ) !== self::sort_keys_recursively( $stored ) ) {
+							$changes_tos = true;
+						}
+						break;
+					case 'woocommerce_setup_jetpack_opted_in':
+						if ( ! empty( $value ) && WC_Connect_Jetpack::is_connected() ) {
+							$changes_tos = true;
+						}
+						break;
+				}
+			}
+
+			if ( ! $changes_tos || self::current_user_can_accept_tos() ) {
+				return null;
+			}
+
+			return new WP_Error(
+				'wc_connect_tos_owner_only',
+				__( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		/**
+		 * Sort array keys at every level, so values that differ only in key order compare equal.
+		 *
+		 * @param mixed $value Value to normalize.
+		 * @return mixed
+		 */
+		private static function sort_keys_recursively( $value ) {
+			if ( ! is_array( $value ) ) {
+				return $value;
+			}
+
+			ksort( $value );
+
+			return array_map( array( __CLASS__, 'sort_keys_recursively' ), $value );
+		}
+
+		/**
+		 * Reduce an option name to the form the guard compares, or null when it is not ASCII.
+		 *
+		 * WooCommerce 11.1 lets an administrator write option names it does not allow-list on
+		 * a production site, and the database collation resolves " WC_Connect_Options" or
+		 * "ｗｃ_connect_options" to wc_connect_options. ASCII names are lowercased and
+		 * stripped to a-z, 0-9 and the underscore; non-ASCII names are left to the caller.
+		 *
+		 * @param int|string $name Option name as sent.
+		 * @return string|null
+		 */
+		private static function normalize_option_name( $name ) {
+			$name = (string) $name;
+			if ( preg_match( '/[^\x00-\x7F]/', $name ) ) {
+				return null;
+			}
+
+			return (string) preg_replace( '/[^a-z0-9_]/', '', strtolower( $name ) );
+		}
+
+		/**
+		 * Whether a REST handler is the WooCommerce core options update.
+		 *
+		 * @param array|mixed $handler Route handler used for the request.
+		 * @return bool
+		 */
+		private static function is_core_options_update_handler( $handler ) {
+			$options_class = 'Automattic\WooCommerce\Admin\API\Options';
+
+			// No autoload: on a request the handler cannot match, the class need not load.
+			return class_exists( $options_class, false )
+				&& is_array( $handler )
+				&& isset( $handler['callback'] )
+				&& is_array( $handler['callback'] )
+				&& isset( $handler['callback'][0], $handler['callback'][1] )
+				&& $handler['callback'][0] instanceof $options_class
+				&& 'update_options' === $handler['callback'][1];
+		}
+
+		/**
+		 * Whether the WooCommerce Tax connection banner may render on the given screen.
+		 *
+		 * The banner only offers WooCommerce Tax, so it is confined to where WooCommerce
+		 * Tax is configured: WooCommerce » Settings » Tax, including that tab's rate-table
+		 * sections. The Plugins page is kept as well, since that is where a store lands
+		 * right after activating the plugin and has not connected yet.
+		 *
+		 * @param WP_Screen|null $screen Current admin screen.
+		 * @return bool
 		 */
 		public function should_display_nux_notice_on_screen( $screen ) {
-			if ( // Display if on any of these admin pages.
-				( // Products list.
-					'product' === $screen->post_type
-					&& 'edit' === $screen->base
-				)
-				|| ( // Orders list and edit order page when not using HPOS.
-					'shop_order' === $screen->post_type
-					&& in_array( $screen->base, array( 'edit', 'post' ), true )
-					)
-				|| ( // Orders list and edit order page when using HPOS.
-					wc_get_page_screen_id( 'shop_order' ) === $screen->id
-				)
-				|| ( // WooCommerce settings.
-					'woocommerce_page_wc-settings' === $screen->base
-					)
-				|| ( // WooCommerce featured extension page.
-					'woocommerce_page_wc-addons' === $screen->base
-					&& isset( $_GET['section'] ) && 'featured' === $_GET['section']
-					)
-				|| ( // WooCommerce shipping extension page.
-					'woocommerce_page_wc-addons' === $screen->base
-					&& isset( $_GET['section'] ) && 'shipping_methods' === $_GET['section']
-					)
-				|| 'plugins' === $screen->base
-			) {
+			if ( ! $screen || ! isset( $screen->base ) ) {
+				return false;
+			}
+
+			if ( 'plugins' === $screen->base ) {
 				return true;
 			}
 
-			return false;
+			return 'woocommerce_page_wc-settings' === $screen->base
+				// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only screen check: WooCommerce puts the settings tab in the URL, and this only decides whether the banner is rendered on it. No state is touched here.
+				&& isset( $_GET['tab'] ) && 'tax' === $_GET['tab'];
 		}
 
 		/**
@@ -440,35 +602,59 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		}
 
 		/**
-		 * Build the human-readable feature list available for a given country.
+		 * The features the connect banners promise a store in the given country.
 		 *
-		 * @param string $country Two-letter country code.
-		 * @return string|false Translated feature list, or false when no features apply.
+		 * US stores get "automated sales tax calculation for US stores"; other stores that can turn on
+		 * automated taxes get "automated tax calculation".
+		 *
+		 * @param string $country Store country code.
+		 * @return string|false The feature list, or false when the store gets none of the features.
 		 */
 		public function get_feature_list_for_country( $country ) {
 			$feature_list   = false;
 			$supports_taxes = $this->is_taxjar_supported_country( $country );
+			$is_us_store    = 'US' === $country;
 
 			$is_ppec_active    = is_plugin_active( 'woocommerce-gateway-paypal-express-checkout/woocommerce-gateway-paypal-express-checkout.php' );
 			$ppec_settings     = get_option( 'woocommerce_ppec_paypal_settings', array() );
 			$supports_payments = $is_ppec_active && ( ! isset( $ppec_settings['enabled'] ) || 'yes' === $ppec_settings['enabled'] );
 
 			if ( $supports_payments && $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation for US stores and smoother payment setup', 'woocommerce-services' )
+					: __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_payments ) {
 				$feature_list = __( 'smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation for US stores', 'woocommerce-services' )
+					: __( 'automated tax calculation', 'woocommerce-services' );
 			}
 
 			return $feature_list;
 		}
 
 		/**
-		 * Build the admin redirect URL used after the Jetpack connection flow.
+		 * Fill a connect banner description with the features the store gets.
 		 *
-		 * @return string Escaped admin URL.
+		 * For a store outside the US that can turn on automated taxes, the description is
+		 * followed by a sentence saying that WooCommerce Tax is designed for stores based in
+		 * the United States.
+		 *
+		 * @param string $description_base Description with a %s placeholder for the feature list.
+		 * @param string $country          Store country code.
+		 * @return string
 		 */
+		public function get_banner_description( $description_base, $country ) {
+			$description = sprintf( $description_base, $this->get_feature_list_for_country( $country ) );
+
+			if ( 'US' !== $country && $this->is_taxjar_supported_country( $country ) ) {
+				$description .= ' ' . __( 'WooCommerce Tax is designed for stores based in the United States.', 'woocommerce-services' );
+			}
+
+			return $description;
+		}
+
 		public function get_jetpack_redirect_url() {
 			$full_path = add_query_arg( array() );
 			// Remove [...]/wp-admin so we can use admin_url().
@@ -492,13 +678,16 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			// Admins might not be able to install or activate plugins, but Jetpack might already have been installed by a superadmin.
 			// If this is the case, the admin can connect the site on their own, and should be able to use WCS as ususal.
 			$jetpack_install_status = $this->get_jetpack_install_status();
+			$can_accept_tos         = self::current_user_can_accept_tos();
 
 			$banner_to_display = self::get_banner_type_to_display(
 				array(
 					'jetpack_connection_status'       => $jetpack_install_status,
 					'tos_accepted'                    => WC_Connect_Options::get_option( 'tos_accepted' ),
-					'can_accept_tos'                  => WC_Connect_Jetpack::is_current_user_connection_owner() || WC_Connect_Jetpack::is_offline_mode(),
-					'should_display_after_cxn_banner' => WC_Connect_Options::get_option( self::SHOULD_SHOW_AFTER_CXN_BANNER ),
+					'can_accept_tos'                  => $can_accept_tos,
+					// The after-connection banner accepts the terms on render, so only a user who may accept gets it.
+					'should_display_after_cxn_banner' => $can_accept_tos && WC_Connect_Options::get_option( self::SHOULD_SHOW_AFTER_CXN_BANNER ),
+					'is_site_only_connection'         => WC_Connect_Jetpack::is_site_only_connection(),
 				)
 			);
 
@@ -511,6 +700,15 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 					);
 					wp_enqueue_style( 'wc_connect_banner' );
 					add_action( 'admin_notices', array( $this, 'show_banner_before_connection' ), 9 );
+					break;
+				case 'site_only_connection':
+					wp_enqueue_script( 'wc_connect_banner' );
+					add_action(
+						'admin_post_register_woocommerce_services_jetpack',
+						array( $this, 'register_woocommerce_services_jetpack' )
+					);
+					wp_enqueue_style( 'wc_connect_banner' );
+					add_action( 'admin_notices', array( $this, 'show_banner_site_only_connection' ), 9 );
 					break;
 				case 'tos_only_banner':
 					wp_enqueue_style( 'wc_connect_banner' );
@@ -559,10 +757,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 			$banner_content   = array(
 				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-				'description'       => sprintf( $description_base, $feature_list ),
+				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
 				'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 				'should_show_terms' => true,
@@ -572,10 +769,71 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		}
 
 		/**
-		 * Render the NUX banner shown after the Jetpack connection completes.
+		 * Banner for a site that is registered with WordPress.com but has no connected owner.
 		 *
-		 * @return void
+		 * Without it this store sees the same "connect your site" banner as a store that never
+		 * connected, and the Automated taxes setting is simply absent from WooCommerce >
+		 * Settings > Tax with nothing naming the reason. Both symptoms come from the same
+		 * place: WC_Connect_Jetpack::is_connected() requires a connected owner, so the plugin
+		 * never boots its tax integration. The sign-in is the only missing step, and the
+		 * existing connect handler already takes the merchant straight to it - a site that is
+		 * already registered skips registration and goes to the authorization flow.
 		 */
+		public function show_banner_site_only_connection() {
+			if ( ! $this->should_display_nux_notice_for_current_store_locale() ) {
+				return;
+			}
+
+			if ( ! $this->should_display_nux_notice_on_screen( get_current_screen() ) ) {
+				return;
+			}
+
+			// Remove Jetpack's connect banners since we're showing our own.
+			if ( class_exists( 'Jetpack_Connection_Banner' ) ) {
+				$jetpack_banner = Jetpack_Connection_Banner::init();
+
+				remove_action( 'admin_notices', array( $jetpack_banner, 'render_banner' ) );
+				remove_action( 'admin_notices', array( $jetpack_banner, 'render_connect_prompt_full_screen' ) );
+			}
+
+			// The after-connection banner is owed to whoever finishes the sign-in from here,
+			// exactly as it is for a store connecting from scratch.
+			WC_Connect_Options::delete_option( self::SHOULD_SHOW_AFTER_CXN_BANNER );
+
+			$country = WC()->countries->get_base_country();
+
+			/* translators: %s: list of features, potentially comma separated */
+			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock %s.', 'woocommerce-services' );
+
+			$this->show_nux_banner(
+				array(
+					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
+					'description'       => $this->get_banner_description( $description_base, $country ),
+					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
+					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
+					'should_show_terms' => true,
+				)
+			);
+		}
+
+		/**
+		 * Verifies the nonce carried by a banner link before it is allowed to change any state.
+		 *
+		 * The banner links are plain GET links rendered into an admin notice, so without this
+		 * an attacker could make a logged-in admin accept the Terms of Service or dismiss the
+		 * banner just by getting them to load a URL.
+		 *
+		 * @param string $action Nonce action the link was created with.
+		 * @return bool True when the request carries a valid nonce for $action.
+		 */
+		private static function is_nux_action_verified( $action ) {
+			if ( empty( $_GET['_wpnonce'] ) ) {
+				return false;
+			}
+
+			return (bool) wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), $action );
+		}
+
 		public function show_banner_after_connection() {
 			if ( ! $this->should_display_nux_notice_for_current_store_locale() ) {
 				return;
@@ -586,14 +844,24 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			}
 
 			// Did the user just dismiss?
-			if ( isset( $_GET['wcs-nux-notice'] ) && 'dismiss' === $_GET['wcs-nux-notice'] ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The nonce is verified by self::is_nux_action_verified() on the next line before anything is written.
+			if ( isset( $_GET['wcs-nux-notice'] ) && 'dismiss' === $_GET['wcs-nux-notice']
+				&& self::is_nux_action_verified( self::DISMISS_AFTER_CXN_BANNER_NONCE_ACTION ) ) {
 				// No longer need to keep track of whether the before connection banner was displayed.
 				WC_Connect_Options::delete_option( self::SHOULD_SHOW_AFTER_CXN_BANNER );
-				wp_safe_redirect( remove_query_arg( 'wcs-nux-notice' ) );
+				wp_safe_redirect( remove_query_arg( array( 'wcs-nux-notice', '_wpnonce' ) ) );
 				exit;
 			}
 
-			// By going through the connection process, the user has accepted our TOS.
+			// Only a user who may accept the terms accepts them by seeing this banner.
+			if ( ! self::current_user_can_accept_tos() ) {
+				if ( ! WC_Connect_Options::get_option( 'tos_accepted' ) ) {
+					$this->show_tos_informational_banner();
+				}
+				return;
+			}
+
+			// By going through the connection process, the user has accepted our TOS
 			WC_Connect_Options::update_option( 'tos_accepted', true );
 
 			$this->tracks->opted_in( 'connection_banner' );
@@ -601,17 +869,19 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( 'You can now enjoy %s.', 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
-					'button_link'       => add_query_arg(
-						array(
-							'wcs-nux-notice' => 'dismiss',
-						)
+					'button_link'       => wp_nonce_url(
+						add_query_arg(
+							array(
+								'wcs-nux-notice' => 'dismiss',
+							)
+						),
+						self::DISMISS_AFTER_CXN_BANNER_NONCE_ACTION
 					),
 					'image_url'         => plugins_url(
 						'images/wcs-notice.png',
@@ -636,29 +906,41 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				return;
 			}
 
-			if ( isset( $_GET['wcs-nux-tos'] ) && 'accept' === $_GET['wcs-nux-tos'] ) {
+			// Only a user who may accept the terms gets the link that accepts them.
+			if ( ! self::current_user_can_accept_tos() ) {
+				if ( ! WC_Connect_Options::get_option( 'tos_accepted' ) ) {
+					$this->show_tos_informational_banner();
+				}
+				return;
+			}
+
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The nonce is verified by self::is_nux_action_verified() on the next line before the Terms of Service acceptance is stored.
+			if ( isset( $_GET['wcs-nux-tos'] ) && 'accept' === $_GET['wcs-nux-tos']
+				&& self::is_nux_action_verified( self::ACCEPT_TOS_NONCE_ACTION ) ) {
 				WC_Connect_Options::update_option( 'tos_accepted', true );
 
 				$this->tracks->opted_in( 'tos_banner' );
 
-				wp_safe_redirect( remove_query_arg( 'wcs-nux-tos' ) );
+				wp_safe_redirect( remove_query_arg( array( 'wcs-nux-tos', '_wpnonce' ) ) );
 				exit;
 			}
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Connect', 'woocommerce-services' ),
-					'button_link'       => add_query_arg(
-						array(
-							'wcs-nux-tos' => 'accept',
-						)
+					'button_link'       => wp_nonce_url(
+						add_query_arg(
+							array(
+								'wcs-nux-tos' => 'accept',
+							)
+						),
+						self::ACCEPT_TOS_NONCE_ACTION
 					),
 					'image_url'         => plugins_url(
 						'images/wcs-notice.png',
@@ -729,7 +1011,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							<?php
 							printf(
 								wp_kses(
-									/* translators: %1$s: button text (e.g. "Install Jetpack and CONNECT >", "Activate Jetpack and CONNECT >", "CONNECT >"), %2$s: URL to Terms of Service, %3$s: URL to Privacy Policy */
+									/* translators: %1$s: button text, example values include "Install Jetpack and CONNECT >", "Activate Jetpack and CONNECT >", "CONNECT >", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
 									__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
 									array(
 										'a' => array(

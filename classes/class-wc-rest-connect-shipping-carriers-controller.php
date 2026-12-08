@@ -20,12 +20,12 @@ class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_
 	protected $rest_base = 'connect/shipping/carriers';
 
 	/**
-	 * Retrieve all available shipping carriers.
+	 * Get the store's carrier accounts from the Connect server.
 	 *
-	 * @return array|WP_Error The shipping carriers response, or a WP_Error on failure.
+	 * @return WP_REST_Response|WP_Error The carriers list (empty when the server sent no list), or the error it returned.
 	 */
 	public function get() {
-		$response = $this->api_client->get_all_shipping_carriers();
+		$response = $this->api_client->get_carrier_accounts();
 		if ( is_wp_error( $response ) ) {
 			$error = new WP_Error(
 				$response->get_error_code(),
@@ -36,6 +36,21 @@ class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_
 			return $error;
 		}
 
-		return $response;
+		return new WP_REST_Response(
+			array(
+				'success'  => true,
+				'carriers' => isset( $response->carriers ) && is_array( $response->carriers ) ? $response->carriers : array(),
+			)
+		);
+	}
+
+	/**
+	 * Carrier accounts belong to the whole store, so the label capability alone is not enough.
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return bool|WP_Error
+	 */
+	public function check_permission( $request ) {
+		return $this->check_store_permission( $request );
 	}
 }

@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 
 	/**
@@ -84,7 +88,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 				$health_item = array(
 					'state'   => 'error',
 					'message' => sprintf(
-						/* translators: %1$s: minimum required WooCommerce version, %2$s: currently running WooCommerce version */
+						/* translators: %1$s: minimum required WooCommerce version, %2$s: installed WooCommerce version */
 						__( 'WooCommerce %1$s or higher is required (You are running %2$s)', 'woocommerce-services' ),
 						WOOCOMMERCE_CONNECT_MINIMUM_WOOCOMMERCE_VERSION,
 						WC()->version
@@ -99,7 +103,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 				$health_item = array(
 					'state'   => 'success',
 					'message' => sprintf(
-						/* translators: %s: WooCommerce version */
+						/* translators: %s: installed WooCommerce version */
 						__( 'WooCommerce %s is configured correctly', 'woocommerce-services' ),
 						WC()->version
 					),
@@ -389,7 +393,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 					'state'              => 'error',
 					'settings_link_type' => '',
 					/* translators: %s: store country code */
-					'message'            => sprintf( __( 'Your store\'s country (%s) is not supported. Automated taxes functionality is disabled', 'woocommerce-services' ), $store_country ),
+					'message'            => sprintf( __( 'Automated taxes are not available for your store\'s country (%s). WooCommerce Tax is designed for stores based in the United States.', 'woocommerce-services' ), $store_country ),
 				);
 			}
 
@@ -414,6 +418,22 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 					'state'              => 'error',
 					'settings_link_type' => 'tax',
 					'message'            => __( 'The automated taxes functionality is disabled. Enable the "Automated taxes" setting on the WooCommerce settings page', 'woocommerce-services' ),
+				);
+			}
+
+			// Read the country the Automated taxes setting reads (after the taxjar_store_settings
+			// filter), so the note shows on both screens or on neither.
+			$store_settings  = $this->taxjar_integration->get_store_settings();
+			$outside_us_note = $this->taxjar_integration->get_outside_us_note( $store_settings['country'] );
+			if ( '' !== $outside_us_note ) {
+				return array(
+					'state'              => 'warning',
+					'settings_link_type' => 'tax',
+					'message'            => sprintf(
+						/* translators: %s: note that WooCommerce Tax is designed for stores based in the United States */
+						__( 'Automated taxes are enabled. %s', 'woocommerce-services' ),
+						$outside_us_note
+					),
 				);
 			}
 

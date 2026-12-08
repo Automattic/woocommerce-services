@@ -13,17 +13,18 @@ on:
                 required: true
                 type: string
 
+permissions:
+  contents: read
+
 jobs:
   php_lint:
     name: PHP Syntax Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout latest WCS
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
         with:
           php-version: '7.4'
       - name: Lint
@@ -67,25 +68,23 @@ jobs:
             echo "SVN is already installed."
           fi
       - name: Checkout WCS&T
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Checkout WooCommerce
         run: git clone --depth=1 --branch=${{ env.WC_VERSION }} https://github.com/woocommerce/woocommerce.git /tmp/woocommerce
       - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
         with:
           php-version: ${{ env.PHP_VERSION }}
       - name: Get WC pinned pnpm version
         id: get_wc_pnpm_version
         run: echo "WC_PNPM=$( grep packageManager /tmp/woocommerce/package.json | sed -nr 's/.+packageManager.+pnpm@([[:digit:].]+).+/\1/p' )" >> "$GITHUB_OUTPUT"
       - name: Setup PNPM
-        uses: pnpm/action-setup@v2
+        uses: pnpm/action-setup@eae0cfeb286e66ffb5155f1a79b90583a127a68b # v2.4.1
         with:
           version: ${{ steps.get_wc_pnpm_version.outputs.WC_PNPM }}
-      - uses: actions/setup-node@v3
+      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3
         with:
-          node-version: 'v20'
+          node-version-file: '.nvmrc'
       - name: Build WooCommerce essentials for running tests
         run: |
           cd /tmp/woocommerce/plugins/woocommerce
@@ -99,4 +98,18 @@ jobs:
       - name: Install Composer dependencies
         run: composer install
       - name: Run PHPUnit tests
-        run: ./vendor/bin/phpunit -c phpunit.xml.dist
+        # PHPUnit exits 0 even when it executes zero tests (it prints
+        # "No tests executed!"), so a broken bootstrap or misconfigured suite
+        # silently turned CI green before (see #2638). Preserve PHPUnit's own
+        # exit code via PIPESTATUS (tee must not mask it) and additionally fail
+        # the build on an empty run.
+        shell: bash
+        run: |
+          set +e
+          ./vendor/bin/phpunit -c phpunit.xml.dist 2>&1 | tee phpunit-output.log
+          status=${PIPESTATUS[0]}
+          if grep -q 'No tests executed' phpunit-output.log; then
+            echo "::error::PHPUnit executed zero tests — failing the build."
+            exit 1
+          fi
+          exit "$status"

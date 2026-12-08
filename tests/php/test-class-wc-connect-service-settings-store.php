@@ -284,4 +284,185 @@ class WP_Test_WC_Connect_Service_Settings_Store extends WC_Unit_Test_Case {
 
 		$this->assertEquals( $expected, $actual );
 	}
+
+	/**
+	 * Add a raw shipping zone method row of the given type, bypassing the check that the
+	 * method type is registered with WooCommerce.
+	 *
+	 * @param WC_Shipping_Zone $zone      Zone to add the method to.
+	 * @param string           $method_id Method id to store.
+	 * @return int Instance id of the new row.
+	 */
+	private function add_zone_method( $zone, $method_id ) {
+		return WC_Data_Store::load( 'shipping-zone' )->add_method( $zone->get_id(), $method_id, 1 );
+	}
+
+	/**
+	 * The enabled-services query binds each id through prepare(), so ids that need
+	 * escaping match their rows and the rest of the row comes back intact.
+	 */
+	public function test_get_enabled_services_by_ids_binds_each_id() {
+		$zone = new WC_Shipping_Zone();
+		$zone->set_zone_name( "Zone o'test" );
+		$zone->save();
+
+		$quoted_id   = "wc_services_o'quoted";
+		$instance_id = $this->add_zone_method( $zone, $quoted_id );
+		$this->add_zone_method( $zone, 'wc_services_other' );
+
+		$settings_store = $this->get_settings_store();
+
+		$services = $settings_store->get_enabled_services_by_ids( array( $quoted_id, 'wc_services_missing' ) );
+
+		$this->assertCount( 1, $services );
+		$this->assertSame( $quoted_id, $services[0]->method_id );
+		$this->assertEquals( $instance_id, $services[0]->instance_id );
+		$this->assertSame( "Zone o'test", $services[0]->zone_name );
+		$this->assertSame( 'shipping', $services[0]->service_type );
+
+		$both = $settings_store->get_enabled_services_by_ids( array( $quoted_id, 'wc_services_other' ) );
+		$this->assertCount( 2, $both );
+
+		$zone->delete( true );
+	}
+
+	/**
+	 * Ids that match no zone method, and arguments that are not a list at all, return
+	 * an empty array instead of a broken query.
+	 */
+	public function test_get_enabled_services_by_ids_returns_empty_for_no_match_or_non_array() {
+		$settings_store = $this->get_settings_store();
+
+		$this->assertSame( array(), $settings_store->get_enabled_services_by_ids( array( 'wc_services_nothing_here' ) ) );
+		$this->assertSame( array(), $settings_store->get_enabled_services_by_ids( 'wc_services_nothing_here' ) );
+		$this->assertSame( array(), $settings_store->get_enabled_services_by_ids( array() ) );
+	}
+
+	/**
+	 * Store account settings that differ from every default, so a reset shows.
+	 */
+	private function store_non_default_account_settings() {
+		WC_Connect_Options::update_option(
+			'account_settings',
+			array(
+				'selected_payment_method_id' => 123,
+				'enabled'                    => false,
+				'email_receipts'             => false,
+				'use_last_service'           => true,
+				'use_last_package'           => false,
+			)
+		);
+		WC_Connect_Options::update_option( 'paper_size', 'label' );
+	}
+
+	/**
+	 * @testdox Saving account settings without a paper size keeps the saved paper size.
+	 */
+	public function test_update_account_settings_without_paper_size_keeps_paper_size() {
+		$this->store_non_default_account_settings();
+		$settings_store = $this->get_settings_store();
+
+		$settings_store->update_account_settings( array( 'enabled' => true ) );
+
+		$this->assertSame( 'label', WC_Connect_Options::get_option( 'paper_size' ) );
+	}
+
+	/**
+	 * @testdox Saving account settings with a paper size saves it apart from the other settings.
+	 */
+	public function test_update_account_settings_with_paper_size_saves_it() {
+		$this->store_non_default_account_settings();
+		$settings_store = $this->get_settings_store();
+
+		$settings_store->update_account_settings(
+			array(
+				'enabled'    => true,
+				'paper_size' => 'a4',
+			)
+		);
+
+		$this->assertSame( 'a4', WC_Connect_Options::get_option( 'paper_size' ) );
+		$this->assertSame( array( 'enabled' => true ), WC_Connect_Options::get_option( 'account_settings' ) );
+	}
+
+	/**
+	 * @testdox The saved array replaces the stored account settings: a key left out is gone.
+	 */
+	public function test_update_account_settings_replaces_stored_settings() {
+		$this->store_non_default_account_settings();
+		$settings_store = $this->get_settings_store();
+
+		$settings_store->update_account_settings(
+			array(
+				'selected_payment_method_id' => 456,
+				'paper_size'                 => 'label',
+			)
+		);
+
+		$this->assertSame( array( 'selected_payment_method_id' => 456 ), WC_Connect_Options::get_option( 'account_settings' ) );
+	}
+
+	/**
+	 * @testdox Choosing a payment method keeps the other account settings.
+	 */
+	public function test_set_selected_payment_method_id_keeps_other_settings() {
+		$this->store_non_default_account_settings();
+		$settings_store = $this->get_settings_store();
+		$expected       = $settings_store->get_account_settings();
+
+		$settings_store->set_selected_payment_method_id( 456 );
+
+		$expected['selected_payment_method_id'] = 456;
+		$this->assertEquals( $expected, $settings_store->get_account_settings() );
+	}
+
+	/**
+	 * Stored account settings values that are not an array.
+	 *
+	 * @return array[]
+	 */
+	public function stored_non_arrays() {
+		return array(
+			'string'       => array( 'broken' ),
+			'number'       => array( 5 ),
+			'empty string' => array( '' ),
+			'false'        => array( false ),
+		);
+	}
+
+	/**
+	 * @testdox Reading account settings when the stored value is not an array ($_dataName) gives the defaults.
+	 * @dataProvider stored_non_arrays
+	 *
+	 * @param mixed $stored The stored value.
+	 */
+	public function test_get_account_settings_with_stored_non_array_returns_defaults( $stored ) {
+		WC_Connect_Options::update_option( 'account_settings', $stored );
+		WC_Connect_Options::update_option( 'paper_size', 'label' );
+		$settings_store = $this->get_settings_store();
+
+		$this->assertEquals(
+			array(
+				'selected_payment_method_id' => 0,
+				'enabled'                    => true,
+				'paper_size'                 => 'label',
+				'email_receipts'             => true,
+				'use_last_service'           => false,
+				'use_last_package'           => true,
+			),
+			$settings_store->get_account_settings()
+		);
+	}
+
+	/**
+	 * @testdox A value that is not an array is refused and changes nothing.
+	 */
+	public function test_update_account_settings_refuses_a_non_array() {
+		$this->store_non_default_account_settings();
+		$settings_store = $this->get_settings_store( false, false, $this->createMock( WC_Connect_Logger::class ) );
+		$before         = WC_Connect_Options::get_option( 'account_settings' );
+
+		$this->assertFalse( $settings_store->update_account_settings( 'enabled' ) );
+		$this->assertSame( $before, WC_Connect_Options::get_option( 'account_settings' ) );
+	}
 }
