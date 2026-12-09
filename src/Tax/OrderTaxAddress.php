@@ -57,8 +57,9 @@ final class OrderTaxAddress {
 	 * Save a result on the order.
 	 *
 	 * Saves only the meta when the order exists, so the order's own save hooks don't
-	 * run in the middle of a tax calculation. An order not saved yet gets the meta with
-	 * its first save.
+	 * run in the middle of a tax calculation. With HPOS, WooCommerce also saves the
+	 * whole order after a meta change when the order has no other changes; that save is
+	 * skipped here. An order not saved yet gets the meta with its first save.
 	 *
 	 * @param WC_Order $order  Order.
 	 * @param array    $result Result from CustomerAddressValidator::check().
@@ -72,7 +73,28 @@ final class OrderTaxAddress {
 		$order->update_meta_data( self::META_KEY, $result );
 
 		if ( $order->get_id() ) {
+			self::save_meta_only( $order );
+		}
+	}
+
+	/**
+	 * Save the order's meta without the whole-order save HPOS adds after a meta change,
+	 * with the filter WooCommerce has for this since 8.8.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private static function save_meta_only( WC_Order $order ) {
+		// A closure of its own, so removing it can't remove another plugin's __return_false.
+		$skip_order_save = static function () {
+			return false;
+		};
+
+		add_filter( 'woocommerce_orders_table_datastore_should_save_after_meta_change', $skip_order_save, PHP_INT_MAX );
+
+		try {
 			$order->save_meta_data();
+		} finally {
+			remove_filter( 'woocommerce_orders_table_datastore_should_save_after_meta_change', $skip_order_save, PHP_INT_MAX );
 		}
 	}
 

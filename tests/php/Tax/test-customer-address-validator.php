@@ -260,12 +260,20 @@ class WP_Test_WCServices_Tax_Customer_Address_Validator extends WC_Unit_Test_Cas
 	}
 
 	/**
-	 * @testdox A failed request, another 404, a server error or an unreadable answer is an error.
+	 * @testdox A failed request, another 404, a rate limit, a server error or an unreadable answer is an error.
 	 */
 	public function test_failures_are_errors() {
 		$responses = array(
 			'wp_error'    => new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ),
 			'route_404'   => $this->response( 404, '<!DOCTYPE html><pre>Cannot POST /taxjar/v2/addresses/validate</pre>' ),
+			'rate_limit'  => $this->response(
+				429,
+				array(
+					'error'  => 'Too Many Requests',
+					'detail' => 'You have exceeded your API rate limit.',
+					'status' => 429,
+				)
+			),
 			'server_500'  => $this->response( 500, array( 'error' => 'Internal Server Error' ) ),
 			'no_list'     => $this->response( 200, array( 'tax' => array() ) ),
 			'not_json'    => $this->response( 200, 'not json' ),

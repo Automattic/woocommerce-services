@@ -7,6 +7,9 @@
 
 use Automattic\WCServices\Tax\CustomerAddressValidator;
 use Automattic\WCServices\Tax\OrderTaxAddress;
+use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
+use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use Automattic\WooCommerce\Utilities\OrderUtil;
 
 /**
  * Class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation
@@ -46,6 +49,13 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	 * @var WC_Product
 	 */
 	private $product;
+
+	/**
+	 * The HPOS setting before use_hpos() changed it, or null when it did not.
+	 *
+	 * @var mixed
+	 */
+	private $hpos_option = null;
 
 	/**
 	 * Load the integration's dependencies.
@@ -106,6 +116,12 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		wp_cache_flush();
 
 		$this->product->delete( true );
+
+		if ( null !== $this->hpos_option ) {
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $this->hpos_option );
+			$this->hpos_option = null;
+		}
+
 		foreach ( array( 'woocommerce_calc_taxes', 'woocommerce_tax_based_on', 'woocommerce_store_address', 'woocommerce_store_city', 'woocommerce_store_postcode', WC_Connect_TaxJar_Integration::OPTION_NAME ) as $option ) {
 			delete_option( $option );
 		}
@@ -291,6 +307,29 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		} finally {
 			$_POST = $saved;
 		}
+	}
+
+	/**
+	 * Store orders in the HPOS tables for this test; tear_down() restores the setting.
+	 */
+	private function use_hpos() {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			return;
+		}
+
+		$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+
+		$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+		if ( ! $synchronizer->check_orders_table_exists() ) {
+			$synchronizer->create_database_tables();
+		}
+
+		update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, 'yes' );
+		$this->assertTrue( OrderUtil::custom_orders_table_usage_is_enabled() );
 	}
 
 	// -------------------------------------------------------------------------
@@ -501,6 +540,32 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->recalculate( $order );
 
 		$this->assertSame( array(), $this->requests );
+	}
+
+	/**
+	 * @testdox With HPOS, keeping the checked address on a saved order saves only the meta: the order's save hooks don't run.
+	 */
+	public function test_keeping_checked_address_saves_only_meta_with_hpos() {
+		$this->use_hpos();
+
+		$order = $this->create_order();
+		// HPOS adds its whole-order save only when the order was not modified this second.
+		$order->set_date_modified( time() - HOUR_IN_SECONDS );
+		$order->save();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( 'Automattic\\WooCommerce\\Internal\\DataStores\\Orders\\OrdersTableDataStore', $order->get_data_store()->get_current_class_name() );
+
+		$result = array(
+			'for'        => CustomerAddressValidator::fingerprint( Automattic\WCServices\Tax\Address::from_order( $order, 'shipping' ) ),
+			'address'    => null,
+			'checked_at' => time(),
+		);
+		$saves  = did_action( 'woocommerce_update_order' );
+
+		OrderTaxAddress::save( $order, $result );
+
+		$this->assertSame( $saves, did_action( 'woocommerce_update_order' ) );
+		$this->assertSame( $result, wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
 	}
 
 	/**
