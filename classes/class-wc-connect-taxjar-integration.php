@@ -9377,10 +9377,10 @@ class WC_Connect_TaxJar_Integration {
 		$old_tax = (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'];
 		$new_tax = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
 		// An order whose last lookup got no answer can have been taxed from the store's saved
-		// rates with no note since: on an earlier payment page view or stopped payment
-		// (TAX_BEFORE_SAVED_RATES_META_KEY), or by the Store API's route that pays for it,
-		// which recalculates it before the lookup ($order_taxes_before_payment). The note
-		// starts from the tax it had before that.
+		// rates with no note that says the new tax: on an earlier payment page view, stopped
+		// payment or edit (TAX_BEFORE_SAVED_RATES_META_KEY), or by the Store API's route that
+		// pays for it, which recalculates it before the lookup ($order_taxes_before_payment).
+		// The note starts from the tax it had before that.
 		if ( ! empty( $snapshot['lookup_unanswered'] ) ) {
 			$old_tax = $this->get_tax_before_saved_rates( $order ) ?? $this->order_taxes_before_payment[ (int) $order->get_id() ] ?? $old_tax;
 		}
