@@ -1,0 +1,60 @@
+{
+	"source": "WOOTAX-308 comment of 2026-07-23: the 'Received' line of a WooCommerce Tax debug log, logged at 2026-07-23T03:01:38+00:00. Unchanged except the line item id, replaced by a made-up one.",
+	"note": "The request was not logged. The addresses are the WOOTAX-308 repro steps: store (nexus) in San Tan Valley, AZ 85140 (street made up here); customer 5605 W Northern Ave, Glendale, AZ 85301. Arizona taxes an in-state sale where the seller is (tax_source origin), so the answer names the store's place, not Glendale.",
+	"request": null,
+	"answer": {
+		"tax": {
+			"freight_taxable": false,
+			"rate": 0.067,
+			"tax_source": "origin",
+			"jurisdictions": {
+				"state": "AZ",
+				"city": "SAN TAN VALLEY",
+				"country": "US",
+				"county": "PINAL"
+			},
+			"breakdown": {
+				"line_items": [
+					{
+						"id": "line-1",
+						"combined_tax_rate": 0.067,
+						"tax_collectable": 73.37,
+						"taxable_amount": 1095.0,
+						"state_taxable_amount": 1095.0,
+						"county_taxable_amount": 1095.0,
+						"city_taxable_amount": 0.0,
+						"special_district_taxable_amount": 0.0,
+						"city_tax_rate": 0.0,
+						"county_tax_rate": 0.011,
+						"special_tax_rate": 0.0,
+						"city_amount": 0.0,
+						"county_amount": 12.05,
+						"special_district_amount": 0.0,
+						"state_amount": 61.32,
+						"state_sales_tax_rate": 0.056
+					}
+				],
+				"combined_tax_rate": 0.067,
+				"tax_collectable": 73.37,
+				"taxable_amount": 1095.0,
+				"state_taxable_amount": 1095.0,
+				"state_tax_collectable": 61.32,
+				"county_taxable_amount": 1095.0,
+				"county_tax_collectable": 12.05,
+				"city_taxable_amount": 0.0,
+				"city_tax_collectable": 0.0,
+				"special_district_taxable_amount": 0.0,
+				"special_district_tax_collectable": 0.0,
+				"city_tax_rate": 0.0,
+				"county_tax_rate": 0.011,
+				"special_tax_rate": 0.0,
+				"state_tax_rate": 0.056
+			},
+			"has_nexus": true,
+			"shipping": 0.0,
+			"taxable_amount": 1095.0,
+			"amount_to_collect": 73.37,
+			"order_total_amount": 1095.0
+		}
+	}
+}
