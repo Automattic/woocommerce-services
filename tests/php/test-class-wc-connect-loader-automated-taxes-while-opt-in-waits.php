@@ -44,6 +44,13 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	private $shop_manager;
 
 	/**
+	 * The store country and state before the test.
+	 *
+	 * @var string
+	 */
+	private $default_country;
+
+	/**
 	 * Load the classes under test.
 	 */
 	public static function set_up_before_class() {
@@ -64,6 +71,9 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 		$this->owner        = self::factory()->user->create( array( 'role' => 'administrator' ) );
 		$this->shop_manager = self::factory()->user->create( array( 'role' => 'shop_manager' ) );
 
+		$this->default_country = get_option( 'woocommerce_default_country' );
+		update_option( 'woocommerce_default_country', 'US:CA' );
+
 		WCS_Test_Jetpack_Connection::connect( $this->owner );
 		update_option( 'wc_connect_options', array( 'tos_accepted' => false ) );
 		update_option( self::OPT_IN, true );
@@ -78,6 +88,7 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 		delete_option( 'wc_connect_options' );
 		delete_option( self::OPT_IN );
 		delete_option( self::AUTOMATED_TAXES );
+		update_option( 'woocommerce_default_country', $this->default_country );
 		wp_set_current_user( 0 );
 
 		parent::tear_down();
@@ -215,6 +226,64 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 		$this->assertNotContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
 		$this->save_choice( 'yes' );
 		$this->assertFalse( get_option( self::AUTOMATED_TAXES ), 'The choice must not be saved without a waiting opt-in.' );
+	}
+
+	/**
+	 * On a store that is not connected nobody may accept the terms yet. A choice saved there
+	 * would turn automated taxes on at the owner's first request after connecting, without
+	 * the owner choosing them, so the field is not added.
+	 */
+	public function test_field_is_not_added_when_not_connected() {
+		WCS_Test_Jetpack_Connection::reset();
+		WCS_Test_Jetpack_Connection::set_offline( false );
+		$this->assertFalse( WC_Connect_Jetpack::is_connected(), 'Precondition: the store must not be connected.' );
+
+		$loader = $this->run_request_as( $this->shop_manager );
+
+		$this->assertFalse( has_filter( 'woocommerce_tax_settings', array( $loader, 'add_automated_taxes_setting_while_opt_in_waits' ) ) );
+		$this->assertNotContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
+		$this->save_choice( 'yes' );
+		$this->assertFalse( get_option( self::AUTOMATED_TAXES ), 'The choice must not be saved on a store that is not connected.' );
+	}
+
+	/**
+	 * A site-only connection has no owner who could accept the terms, so the field is not
+	 * added either.
+	 */
+	public function test_field_is_not_added_on_site_only_connection() {
+		Jetpack_Options::delete_option( array( 'user_tokens', 'master_user' ) );
+		WCS_Test_Jetpack_Connection::reset_caches();
+		$this->assertTrue( WC_Connect_Jetpack::is_site_only_connection(), 'Precondition: the connection must be site-only.' );
+
+		$this->run_request_as( $this->shop_manager );
+
+		$this->assertNotContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
+		$this->save_choice( 'yes' );
+		$this->assertFalse( get_option( self::AUTOMATED_TAXES ), 'The choice must not be saved on a site-only connection.' );
+	}
+
+	/**
+	 * Like the integration's own field, the field is not added for a store in a country
+	 * where automated taxes cannot be turned on.
+	 */
+	public function test_field_is_not_added_for_unsupported_country() {
+		update_option( 'woocommerce_default_country', 'JP' );
+		$this->run_request_as( $this->shop_manager );
+
+		$this->assertNotContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
+		$this->save_choice( 'yes' );
+		$this->assertFalse( get_option( self::AUTOMATED_TAXES ), 'The choice must not be saved for an unsupported country.' );
+	}
+
+	/**
+	 * A store outside the US in a country the integration supports still gets the field,
+	 * as it does once the terms are accepted.
+	 */
+	public function test_field_is_listed_for_supported_country_outside_us() {
+		update_option( 'woocommerce_default_country', 'CA:ON' );
+		$this->run_request_as( $this->shop_manager );
+
+		$this->assertContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
 	}
 
 	/**

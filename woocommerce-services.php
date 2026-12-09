@@ -790,12 +790,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			// Last, so a later filter that returns null cannot discard the refusal.
 			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
 
-			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
-				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
-			}
-
 			if ( WC_Connect_Nux::JETPACK_NOT_CONNECTED === $this->nux->get_jetpack_install_status() ) {
 				return;
+			}
+
+			// Below the return: on a store that is not connected (or has a site-only connection), a
+			// saved choice would turn automated taxes on at the owner's first request after connecting.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
 			}
 
 			add_action( 'rest_api_init', array( $this, 'tos_rest_init' ) );
@@ -840,7 +842,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 * taxes setting is normally registered only once the terms are accepted, so without this
 		 * the save is dropped and automated taxes stay off after the owner accepts. Only REST
 		 * requests get the field: the settings page is unchanged, and nothing is sent to the tax
-		 * service until the terms are accepted.
+		 * service until the terms are accepted. Like the integration's own field, it is added
+		 * only for a store in a country get_supported_countries() lists.
 		 *
 		 * @internal
 		 *
@@ -852,6 +855,12 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		public function add_automated_taxes_setting_while_opt_in_waits( $tax_settings ) {
 			// The integration does not add the field when the TaxJar plugin is active, so neither does this.
 			if ( ! is_array( $tax_settings ) || ! wp_is_rest_endpoint() || class_exists( 'WC_Taxjar' ) ) {
+				return $tax_settings;
+			}
+
+			// Like the integration, only for a store in a country where automated taxes can be turned on.
+			$store_settings = $this->taxjar->get_store_settings();
+			if ( ! $this->taxjar->is_supported_country( $store_settings['country'] ) ) {
 				return $tax_settings;
 			}
 
