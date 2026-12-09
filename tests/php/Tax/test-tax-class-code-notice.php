@@ -220,8 +220,38 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 
 		$html = $this->render();
 
-		$this->assertStringContainsString( '31000 Digital Goods contains TaxJar code 31000, but codes are only read from the end of the name. Rename it to Digital Goods 31000.', $html );
-		$this->assertStringContainsString( 'Software - 81162000a0000 - SaaS contains TaxJar code 81162000A0000, but codes are only read from the end of the name. Rename it to Software - SaaS 81162000A0000.', $html );
+		$this->assertStringContainsString( '31000 Digital Goods contains TaxJar code 31000, but codes are only read from the end of the name. Add a tax class named Digital Goods 31000, move the products from 31000 Digital Goods to it, then remove 31000 Digital Goods.', $html );
+		$this->assertStringContainsString( 'Software - 81162000a0000 - SaaS contains TaxJar code 81162000A0000, but codes are only read from the end of the name. Add a tax class named Software - SaaS 81162000A0000, move the products from Software - 81162000a0000 - SaaS to it, then remove Software - 81162000a0000 - SaaS.', $html );
+	}
+
+	/**
+	 * @testdox The unlisted codes TaxJar accepts (99999, 11111) are named too when they aren't at the end of the name.
+	 */
+	public function test_accepted_unlisted_codes_elsewhere_in_the_name_are_warned() {
+		$this->add_classes( '99999 Exempt', 'Exempt 99999 items', '11111 Other' );
+		$this->expect_one_categories_request();
+
+		$html = $this->render();
+
+		$this->assertStringContainsString( '99999 Exempt contains TaxJar code 99999, but codes are only read from the end of the name. Add a tax class named Exempt 99999,', $html );
+		$this->assertStringContainsString( 'Exempt 99999 items contains TaxJar code 99999, but codes are only read from the end of the name. Add a tax class named Exempt items 99999,', $html );
+		$this->assertStringContainsString( '11111 Other contains TaxJar code 11111, but codes are only read from the end of the name. Add a tax class named Other 11111,', $html );
+	}
+
+	/**
+	 * @testdox A code in quotes is moved without leaving the empty quotes behind.
+	 */
+	public function test_a_code_in_quotes_is_moved_with_its_quotes() {
+		$this->add_classes( 'Kids "20010" & co', "Toys '20010' kids", 'Shoes “20010” kids' );
+		$this->expect_one_categories_request();
+
+		$warnings = $this->notice()->get_warnings();
+
+		$this->assertCount( 3, $warnings );
+		$text = implode( "\n", $warnings );
+		$this->assertStringContainsString( 'Add a tax class named Kids & co 20010,', $text );
+		$this->assertStringContainsString( 'Add a tax class named Toys kids 20010,', $text );
+		$this->assertStringContainsString( 'Add a tax class named Shoes kids 20010,', $text );
 	}
 
 	/**

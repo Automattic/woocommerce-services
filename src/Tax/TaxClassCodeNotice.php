@@ -29,8 +29,9 @@ defined( 'ABSPATH' ) || exit;
 final class TaxClassCodeNotice {
 
 	/**
-	 * Codes TaxJar accepts though they aren't on its list: 99999 (exempt) and 11111. TaxJar
-	 * also accepts 0, which is never read as a code from a class name.
+	 * Codes TaxJar accepts though they aren't on its list: 99999 (exempt) and 11111. They get
+	 * no notice at the end of a name, and the same notice as a listed code elsewhere in it.
+	 * TaxJar also accepts 0, which is never read as a code from a class name.
 	 */
 	const ACCEPTED_UNLISTED = array( '99999', '11111' );
 
@@ -133,7 +134,7 @@ final class TaxClassCodeNotice {
 		$warnings = array();
 		foreach ( $candidates as list( $name, $end_code, $other_codes ) ) {
 			if ( '' !== $end_code ) {
-				if ( ! isset( $listed[ $end_code ] ) && ! in_array( $end_code, self::ACCEPTED_UNLISTED, true ) ) {
+				if ( ! $this->is_accepted( $end_code, $listed ) ) {
 					$warnings[] = sprintf(
 						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000". */
 						__( '%1$s ends in %2$s, which isn\'t in TaxJar\'s list of product tax codes. TaxJar will probably tax these products at the general rate.', 'woocommerce-services' ),
@@ -145,7 +146,7 @@ final class TaxClassCodeNotice {
 			}
 
 			foreach ( $other_codes as $code ) {
-				if ( ! isset( $listed[ $code ] ) ) {
+				if ( ! $this->is_accepted( $code, $listed ) ) {
 					continue;
 				}
 
@@ -153,13 +154,13 @@ final class TaxClassCodeNotice {
 				$warnings[] = null === $new_name
 					? sprintf(
 						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000". */
-						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Move the code to the end of the name.', 'woocommerce-services' ),
+						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Add a tax class whose name ends in %2$s, move the products from %1$s to it, then remove %1$s.', 'woocommerce-services' ),
 						$name,
 						$code
 					)
 					: sprintf(
 						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000", 3: suggested tax class name. */
-						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Rename it to %3$s.', 'woocommerce-services' ),
+						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Add a tax class named %3$s, move the products from %1$s to it, then remove %1$s.', 'woocommerce-services' ),
 						$name,
 						$code,
 						$new_name
@@ -172,6 +173,17 @@ final class TaxClassCodeNotice {
 	}
 
 	/**
+	 * Does TaxJar accept this code: is it on TaxJar's list, or one of the unlisted codes it accepts?
+	 *
+	 * @param string $code   Product tax code, in upper case.
+	 * @param array  $listed TaxJar's list, codes as keys.
+	 * @return bool
+	 */
+	private function is_accepted( $code, array $listed ) {
+		return isset( $listed[ $code ] ) || in_array( $code, self::ACCEPTED_UNLISTED, true );
+	}
+
+	/**
 	 * The class name with the code moved to its end: "31000 Digital Goods" becomes "Digital Goods 31000".
 	 *
 	 * @param string $name Tax class name.
@@ -181,8 +193,21 @@ final class TaxClassCodeNotice {
 	private function suggest_name( $name, $code ) {
 		$token = '(?<![A-Za-z0-9])' . preg_quote( $code, '/' ) . '(?![A-Za-z0-9])';
 
-		// "(31000)" or "[31000]" goes whole; otherwise the code and the separators before it.
-		$rest = preg_replace( '/[\(\[]\s*' . $token . '\s*[\)\]]/i', '', $name, 1, $count );
+		// A code in brackets or quotes, such as "(31000)" or "'31000'", goes with them; otherwise the code and the separators before it.
+		$pairs   = array(
+			array( '(', ')' ),
+			array( '[', ']' ),
+			array( '"', '"' ),
+			array( "'", "'" ),
+			array( "\u{201C}", "\u{201D}" ),
+			array( "\u{2018}", "\u{2019}" ),
+		);
+		$wrapped = array();
+		foreach ( $pairs as list( $open, $close ) ) {
+			$wrapped[] = preg_quote( $open, '/' ) . '\s*' . $token . '\s*' . preg_quote( $close, '/' );
+		}
+
+		$rest = preg_replace( '/' . implode( '|', $wrapped ) . '/i', '', $name, 1, $count );
 		if ( ! $count ) {
 			$rest = preg_replace( '/[\s\-:,\/|]*' . $token . '/i', '', $name, 1, $count );
 		}
