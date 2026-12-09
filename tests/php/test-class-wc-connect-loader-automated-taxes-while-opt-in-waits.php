@@ -142,6 +142,18 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	}
 
 	/**
+	 * Control for the tests where the field must not be added: a request while the opt-in
+	 * waits does add it. That request's filter is then removed, so the test's own request
+	 * starts clean. Without the control, those tests would also pass if the field were
+	 * never added at all.
+	 */
+	private function assert_waiting_request_adds_field() {
+		$loader = $this->run_request_as( $this->shop_manager );
+		$this->assertContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids(), 'Control: a request while the opt-in waits must add the field.' );
+		remove_filter( 'woocommerce_tax_settings', array( $loader, 'add_automated_taxes_setting_while_opt_in_waits' ) );
+	}
+
+	/**
 	 * A shop manager's choice is saved while the opt-in waits, and nothing else changes.
 	 */
 	public function test_choice_is_saved_while_opt_in_waits() {
@@ -175,8 +187,9 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	public function test_unknown_value_is_refused() {
 		$this->run_request_as( $this->shop_manager );
 
-		$this->save_choice( 'maybe' );
+		$response = $this->save_choice( 'maybe' );
 
+		$this->assertSame( 'rest_setting_value_invalid', $response->get_data()['update'][0]['error']['code'], 'The field must refuse the value, not be missing.' );
 		$this->assertFalse( get_option( self::AUTOMATED_TAXES ), 'An unknown value must not be saved.' );
 	}
 
@@ -193,7 +206,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 * When something else already registered the field, it is not added a second time.
 	 */
 	public function test_field_is_not_added_twice() {
-		$this->run_request_as( $this->shop_manager );
+		$loader = $this->run_request_as( $this->shop_manager );
+		$this->assertNotFalse( has_filter( 'woocommerce_tax_settings', array( $loader, 'add_automated_taxes_setting_while_opt_in_waits' ) ), 'Precondition: the field filter must run.' );
 		add_filter(
 			'woocommerce_tax_settings',
 			static function ( $settings ) {
@@ -220,6 +234,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 * Without a waiting opt-in the field is not added, so nothing new is writable.
 	 */
 	public function test_field_is_not_added_without_opt_in() {
+		$this->assert_waiting_request_adds_field();
+
 		delete_option( self::OPT_IN );
 		$this->run_request_as( $this->shop_manager );
 
@@ -234,6 +250,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 * the owner choosing them, so the field is not added.
 	 */
 	public function test_field_is_not_added_when_not_connected() {
+		$this->assert_waiting_request_adds_field();
+
 		WCS_Test_Jetpack_Connection::reset();
 		WCS_Test_Jetpack_Connection::set_offline( false );
 		$this->assertFalse( WC_Connect_Jetpack::is_connected(), 'Precondition: the store must not be connected.' );
@@ -251,6 +269,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 * added either.
 	 */
 	public function test_field_is_not_added_on_site_only_connection() {
+		$this->assert_waiting_request_adds_field();
+
 		Jetpack_Options::delete_option( array( 'user_tokens', 'master_user' ) );
 		WCS_Test_Jetpack_Connection::reset_caches();
 		$this->assertTrue( WC_Connect_Jetpack::is_site_only_connection(), 'Precondition: the connection must be site-only.' );
@@ -268,7 +288,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 */
 	public function test_field_is_not_added_for_unsupported_country() {
 		update_option( 'woocommerce_default_country', 'JP' );
-		$this->run_request_as( $this->shop_manager );
+		$loader = $this->run_request_as( $this->shop_manager );
+		$this->assertNotFalse( has_filter( 'woocommerce_tax_settings', array( $loader, 'add_automated_taxes_setting_while_opt_in_waits' ) ), 'Precondition: the field filter must run, so its country check is what leaves the field out.' );
 
 		$this->assertNotContains( self::AUTOMATED_TAXES, $this->rest_tax_setting_ids() );
 		$this->save_choice( 'yes' );
@@ -291,6 +312,8 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	 * is not added.
 	 */
 	public function test_field_is_not_added_once_terms_are_accepted() {
+		$this->assert_waiting_request_adds_field();
+
 		update_option( 'wc_connect_options', array( 'tos_accepted' => true ) );
 
 		$loader = $this->run_request_as( $this->shop_manager );
