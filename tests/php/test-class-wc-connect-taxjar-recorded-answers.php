@@ -361,7 +361,7 @@ class WP_Test_WC_Connect_TaxJar_Recorded_Answers extends WC_Unit_Test_Case {
 		$this->assertCount( 1, $this->sent, 'Expected exactly one lookup.' );
 		$expected_request                        = $recorded['request'];
 		$expected_request['line_items'][0]['id'] = $line_id;
-		$this->assertEquals( $expected_request, $this->sent[0] );
+		$this->assertSame( $expected_request, $this->sent[0] );
 
 		// One nexus, the store, and no from_* fields beside it.
 		$this->assertCount( 1, $this->sent[0]['nexus_addresses'] );
