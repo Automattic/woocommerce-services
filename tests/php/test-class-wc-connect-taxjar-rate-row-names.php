@@ -226,14 +226,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Look up the tax on products shipped to Albany 12207, as checkout does.
+	 * Look up the tax on products shipped to Albany 12207 (or another Albany ZIP), as checkout does.
 	 *
 	 * @param WC_Connect_TaxJar_Integration $integration Integration under test.
 	 * @param string[]                      $names       Products in the cart, by name.
 	 * @param float                         $shipping    Shipping amount.
+	 * @param string                        $zip         ZIP code.
 	 * @return array calculate_tax() result.
 	 */
-	private function look_up( $integration, array $names, $shipping = 0 ) {
+	private function look_up( $integration, array $names, $shipping = 0, $zip = '12207' ) {
 		$line_items = array();
 		foreach ( $names as $name ) {
 			$product      = $this->products[ $name ];
@@ -250,7 +251,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 			array(
 				'to_country'      => 'US',
 				'to_state'        => 'NY',
-				'to_zip'          => '12207',
+				'to_zip'          => $zip,
 				'to_city'         => 'Albany',
 				'to_street'       => '4 Pine West Plaza',
 				'shipping_amount' => $shipping,
@@ -304,14 +305,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	/**
 	 * What an order taxed from the table (a failed lookup, a REST or POS order) is charged at Albany 12207.
 	 *
+	 * @param string $zip ZIP code.
 	 * @return float Sum of the rates, as a percentage.
 	 */
-	private function table_rate() {
+	private function table_rate( $zip = '12207' ) {
 		$rates = WC_Tax::find_rates(
 			array(
 				'country'   => 'US',
 				'state'     => 'NY',
-				'postcode'  => '12207',
+				'postcode'  => $zip,
 				'city'      => 'ALBANY',
 				'tax_class' => '',
 			)
@@ -323,10 +325,11 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	/**
 	 * Save rows for Albany 12207 as 3.7.7 did: each tax at the priority of its place in the answer.
 	 *
-	 * @param array $rates Rates as percentages, by TaxJar key, in the order of the answer.
+	 * @param array  $rates Rates as percentages, by TaxJar key, in the order of the answer.
+	 * @param string $zip   ZIP code.
 	 * @return int[] Row ids, by TaxJar key.
 	 */
-	private function save_rows_as_3_7_7( array $rates ) {
+	private function save_rows_as_3_7_7( array $rates, $zip = '12207' ) {
 		$ids      = array();
 		$priority = 1;
 		foreach ( $rates as $key => $rate ) {
@@ -342,13 +345,45 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 					'tax_rate_class'    => '',
 				)
 			);
-			WC_Tax::_update_tax_rate_postcodes( $id, '12207' );
+			WC_Tax::_update_tax_rate_postcodes( $id, $zip );
 			WC_Tax::_update_tax_rate_cities( $id, 'ALBANY' );
 
 			$ids[ $key ] = (int) $id;
 		}
 
 		return $ids;
+	}
+
+	/**
+	 * Read the record of the rows saved before the update, as a lookup does when it starts.
+	 *
+	 * @param WC_Connect_TaxJar_Integration $integration Integration under test.
+	 */
+	private function read_old_rule_rows( $integration ) {
+		$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'get_old_rule_rows' );
+		$method->setAccessible( true );
+		$method->invoke( $integration );
+	}
+
+	/**
+	 * Store a 0% answer at priority 1 as a lookup does, on a new integration, and end the
+	 * lookup, which gives rows saved before the update the old rule.
+	 *
+	 * @param array  $location  Location in the `to_*` shape.
+	 * @param string $rate_name Name the lookup gives the tax.
+	 */
+	private function store_zero_rate( array $location, $rate_name ) {
+		$integration = $this->albany_integration( '__return_empty_array' );
+		$this->read_old_rule_rows( $integration );
+
+		foreach ( array(
+			'store_answered_rate' => array( $location, 0.0, '', 1, 1, $rate_name ),
+			'apply_old_rule_once' => array(),
+		) as $name => $args ) {
+			$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', $name );
+			$method->setAccessible( true );
+			$method->invokeArgs( $integration, $args );
+		}
 	}
 
 	/**
@@ -791,6 +826,165 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 
 		$this->assertSame( $after_coat, $this->rows_by_name() );
 		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * Lookups at two addresses each rewrite their old rows. The second adds its ids to the
+	 * record and keeps the first's, so a later 0% answer at the first address leaves the
+	 * rows the first lookup rewrote as they are: the shirt's 0% State keeps Albany 12207
+	 * at 8%.
+	 */
+	public function test_rows_rewritten_at_two_addresses_both_stay_done() {
+		$rates   = array(
+			'special_tax_rate'     => 0.0,
+			'county_tax_rate'      => 4.0,
+			'city_tax_rate'        => 4.0,
+			'state_sales_tax_rate' => 4.0,
+		);
+		$ids     = $this->save_rows_as_3_7_7( $rates );
+		$other   = $this->save_rows_as_3_7_7( $rates, '12208' );
+		$answers = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ), 0, '12208' );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate( '12208' ), 0.0001 );
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
+
+		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $ids['state_sales_tax_rate'] ), 'The State row the coat rewrote at 12207 was deleted.' );
+		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $other['state_sales_tax_rate'] ) );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * Two lookups running at the same time, in two requests: both read the record before
+	 * either saves it. Each saves its ids on top of the record as it is when it saves, so
+	 * the second does not overwrite the ids the first recorded, and the shirt's 0% State
+	 * at 12207 later leaves the State row the first lookup rewrote as it is.
+	 */
+	public function test_lookups_running_at_the_same_time_keep_each_others_done_rows() {
+		$rates   = array(
+			'special_tax_rate'     => 0.0,
+			'county_tax_rate'      => 4.0,
+			'city_tax_rate'        => 4.0,
+			'state_sales_tax_rate' => 4.0,
+		);
+		$ids     = $this->save_rows_as_3_7_7( $rates );
+		$other   = $this->save_rows_as_3_7_7( $rates, '12208' );
+		$answers = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+
+		$first  = $this->albany_integration( $this->answer_by_product( $answers ) );
+		$second = $this->albany_integration( $this->answer_by_product( $answers ) );
+		$this->read_old_rule_rows( $first );
+		$this->read_old_rule_rows( $second );
+
+		$this->look_up( $first, array( 'coat' ) );
+		$this->look_up( $second, array( 'coat' ), 0, '12208' );
+
+		$done = get_option( 'wc_connect_taxes_rows_saved_before_zero_rate_rule' )['done'];
+		foreach ( array( $ids, $other ) as $rows ) {
+			$this->assertContains( $rows['county_tax_rate'], $done );
+			$this->assertContains( $rows['state_sales_tax_rate'], $done );
+		}
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
+
+		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $ids['state_sales_tax_rate'] ), 'The State row the first lookup rewrote was deleted.' );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * A record that is not what the integration writes takes no row for an old one. The
+	 * rows a lookup saved since the update keep their rate for a 0% answer, as they would
+	 * with the record intact: the shirt's 0% State leaves the State row at 4%.
+	 */
+	public function test_rows_saved_since_keep_their_rate_when_the_record_is_damaged() {
+		$answers = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'coat' ) );
+		$after_coat = $this->rows_by_name();
+
+		update_option( 'wc_connect_taxes_rows_saved_before_zero_rate_rule', 'not a record', false );
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( $answers ) ), array( 'shirt' ) );
+
+		$this->assertSame( $after_coat, $this->rows_by_name() );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * A VAT row saved before the update keeps its rate for a 0% answer. VAT rows are shared
+	 * by the whole country, so an exempt order in one town would take VAT off every other.
+	 */
+	public function test_old_vat_row_keeps_its_rate_for_a_zero_rate_answer() {
+		$id = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'DE',
+				'tax_rate_state'    => '',
+				'tax_rate_name'     => 'VAT',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate'          => 19.0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$this->store_zero_rate(
+			array(
+				'to_country' => 'DE',
+				'to_state'   => '',
+				'to_zip'     => '10115',
+				'to_city'    => 'Berlin',
+			),
+			'VAT'
+		);
+
+		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $id ), 'The VAT row was deleted.' );
+	}
+
+	/**
+	 * A row saved before the update for exactly the address and priority, under another
+	 * name than the one the lookup gives the tax (a merchant's own row, say), keeps its
+	 * rate for a 0% answer: only rows with the tax's own name get the old rule.
+	 */
+	public function test_old_row_with_another_name_keeps_its_rate_for_a_zero_rate_answer() {
+		$id = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'NY',
+				'tax_rate_name'     => 'Albany city surcharge',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate'          => 1.0,
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $id, '12207' );
+		WC_Tax::_update_tax_rate_cities( $id, 'ALBANY' );
+
+		$this->store_zero_rate(
+			array(
+				'to_country' => 'US',
+				'to_state'   => 'NY',
+				'to_zip'     => '12207',
+				'to_city'    => 'Albany',
+			),
+			'ALBANY ALBANY : City Tax'
+		);
+
+		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $id ), 'The row of another name was deleted.' );
 	}
 
 	/**

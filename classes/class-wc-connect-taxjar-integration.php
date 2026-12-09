@@ -3586,8 +3586,10 @@ class WC_Connect_TaxJar_Integration {
 	 * table taxes without one. A 0% answer is often about one order rather than the
 	 * address: clothing under $110 in New York, say. Stored, it would lower the rate
 	 * for every later order to the address, so a failed lookup would charge them no
-	 * tax. So a 0% rate adds no row and leaves an existing row as it is. A failed lookup
-	 * then charges the last rate above 0% stored for the address, or no tax when there
+	 * tax. So a 0% rate adds no row and leaves an existing row as it is, unless the row
+	 * was saved before this rule and not rewritten since: the first lookup that answers
+	 * such a row at 0% deletes it, once (see get_old_rule_rows()). A failed lookup then
+	 * charges the last rate above 0% stored for the address, or no tax when there
 	 * never was one. When a rate drops to 0% for everyone, as in a tax holiday, the row
 	 * keeps the old rate until a lookup answers above 0% again.
 	 *
@@ -3611,7 +3613,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0.0 !== (float) $rate ) {
 			$rate_id = (int) $this->create_or_update_tax_rate( $location, $rate, $tax_class, $freight_taxable, $priority, $rate_name );
 
-			if ( $this->gets_old_rule( $location, $rate_id, $rate_name ) ) {
+			if ( $this->gets_old_rule( $rate_id, $rate_name ) ) {
 				$this->old_rows_rewritten[ $rate_id ] = true;
 			}
 
@@ -3637,7 +3639,7 @@ class WC_Connect_TaxJar_Integration {
 
 		// Saved before this rule and never rewritten since: the old rule, once. The row is
 		// deleted at the end of the lookup, unless another line answers it above 0%.
-		if ( $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $location, $row_id, $rate_name ) ) {
+		if ( $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
 			$this->old_rows_answered_zero[ $row_id ] = true;
 
 			return array(
@@ -3681,18 +3683,10 @@ class WC_Connect_TaxJar_Integration {
 			return $this->old_rule_rows;
 		}
 
-		$stored = get_option( self::OLD_RULE_ROWS_OPTION, null );
+		$stored = $this->read_old_rule_rows_option();
 
-		if ( is_array( $stored ) && isset( $stored['max_id'] ) ) {
-			$done = array();
-			foreach ( (array) ( $stored['done'] ?? array() ) as $rate_id ) {
-				$done[ absint( $rate_id ) ] = true;
-			}
-
-			$this->old_rule_rows = array(
-				'max_id' => absint( $stored['max_id'] ),
-				'done'   => $done,
-			);
+		if ( null !== $stored ) {
+			$this->old_rule_rows = $stored;
 
 			return $this->old_rule_rows;
 		}
@@ -3708,7 +3702,7 @@ class WC_Connect_TaxJar_Integration {
 			'done'   => array(),
 		);
 
-		add_option(
+		$added = add_option(
 			self::OLD_RULE_ROWS_OPTION,
 			array(
 				'max_id' => $max_id,
@@ -3718,21 +3712,64 @@ class WC_Connect_TaxJar_Integration {
 			false
 		);
 
+		// Another request recorded it first: use its id, so both requests take the same rows for old ones.
+		if ( ! $added ) {
+			$this->old_rule_rows = $this->read_old_rule_rows_option( true ) ?? $this->old_rule_rows;
+		}
+
 		return $this->old_rule_rows;
+	}
+
+	/**
+	 * The stored record of the rows saved before the WOOTAX-416 rule, see get_old_rule_rows().
+	 *
+	 * A record that is not what this class writes takes no row for an old one, so the rule
+	 * deletes nothing: taking every row for an old one again could delete rows saved since.
+	 *
+	 * @param bool $fresh Read it from the database rather than the object cache, for the
+	 *                    rows another request has recorded since this one read it.
+	 * @return array{max_id: int, done: array<int, true>}|null Null when there is none yet.
+	 */
+	private function read_old_rule_rows_option( $fresh = false ) {
+		if ( $fresh ) {
+			wp_cache_delete( self::OLD_RULE_ROWS_OPTION, 'options' );
+		}
+
+		$stored = get_option( self::OLD_RULE_ROWS_OPTION, null );
+
+		if ( null === $stored ) {
+			return null;
+		}
+
+		if ( ! is_array( $stored ) || ! isset( $stored['max_id'] ) ) {
+			return array(
+				'max_id' => 0,
+				'done'   => array(),
+			);
+		}
+
+		$done = array();
+		foreach ( (array) ( $stored['done'] ?? array() ) as $rate_id ) {
+			$done[ absint( $rate_id ) ] = true;
+		}
+
+		return array(
+			'max_id' => absint( $stored['max_id'] ),
+			'done'   => $done,
+		);
 	}
 
 	/**
 	 * Whether a lookup gives a row the old rule, see get_old_rule_rows().
 	 *
-	 * Only a row saved before the rule and not rewritten since, written for a typed
-	 * address. VAT rows are shared by the whole country, so they are left to the new rule.
+	 * Only a row saved before the rule and not rewritten since. VAT rows are shared by
+	 * the whole country, so they are left to the new rule.
 	 *
-	 * @param array  $location  Location in the `to_*` shape, as written.
 	 * @param int    $rate_id   Id of the row.
 	 * @param string $rate_name Name of the tax written to the row.
 	 * @return bool
 	 */
-	private function gets_old_rule( array $location, $rate_id, $rate_name ) {
+	private function gets_old_rule( $rate_id, $rate_name ) {
 		if ( 'VAT' === $rate_name ) {
 			return false;
 		}
@@ -3750,6 +3787,10 @@ class WC_Connect_TaxJar_Integration {
 	 * above 0%: as before the rule, a row keeps the highest rate a line answered. An old
 	 * row written above 0% is recorded as done, so a later 0% answer leaves it as it is.
 	 * Orders keep the name and rate they were charged.
+	 *
+	 * The record is read again from the database just before it is saved, and the ids are
+	 * added to it, so a lookup running at the same time in another request does not lose
+	 * the ids it recorded.
 	 */
 	private function apply_old_rule_once() {
 		$rewritten = $this->old_rows_rewritten;
@@ -3771,7 +3812,8 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$rows                = $this->get_old_rule_rows();
-		$rows['done']       += $rewritten;
+		$stored              = $this->read_old_rule_rows_option( true );
+		$rows['done']        = ( null === $stored ? array() : $stored['done'] ) + $rows['done'] + $rewritten;
 		$this->old_rule_rows = $rows;
 
 		update_option(
