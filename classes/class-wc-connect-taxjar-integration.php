@@ -543,6 +543,15 @@ class WC_Connect_TaxJar_Integration {
 	private $old_rows_rewritten = array();
 
 	/**
+	 * Whether the line (or shipping) whose rates are being stored is taxed by the state, see
+	 * store_answered_rate(). Only such a line's 0% answers give rows saved before the
+	 * WOOTAX-416 rule the old rule.
+	 *
+	 * @var bool
+	 */
+	private $old_rule_line_taxed_by_state = false;
+
+	/**
 	 * WooCommerce's after-calculate-taxes hook for each order item type.
 	 */
 	private const ORDER_ITEM_TAX_HOOKS = array(
@@ -3493,6 +3502,8 @@ class WC_Connect_TaxJar_Integration {
 				$answered_rates = self::get_answered_rates( $line_item );
 				$this->seat_rows_by_tax( $location, $tax_class, $answered_rates, $to_country, $jurisdictions );
 
+				$this->old_rule_line_taxed_by_state = self::is_taxed_by_state( $answered_rates );
+
 				$priority = 1;
 				$rate_ids = array();
 				foreach ( $answered_rates as $tax_rate_name => $tax_rate ) {
@@ -3531,6 +3542,8 @@ class WC_Connect_TaxJar_Integration {
 			$_tax_rates = isset( $taxjar_taxes->breakdown->shipping ) ? self::get_answered_rates( $taxjar_taxes->breakdown->shipping ) : array();
 			$this->seat_rows_by_tax( $location, '', $_tax_rates, $to_country, $jurisdictions );
 
+			$this->old_rule_line_taxed_by_state = self::is_taxed_by_state( $_tax_rates );
+
 			$priority = 1;
 			$rate_ids = array();
 			foreach ( $_tax_rates as $tax_rate_name => $tax_rate ) {
@@ -3563,6 +3576,7 @@ class WC_Connect_TaxJar_Integration {
 				$taxes['rate_ids']['shipping'] = $rate_ids;
 			}
 
+			$this->old_rule_line_taxed_by_state = false;
 			$this->apply_old_rule_once();
 
 			foreach ( $written as $tax_class => $class_written ) {
@@ -3588,7 +3602,8 @@ class WC_Connect_TaxJar_Integration {
 	 * for every later order to the address, so a failed lookup would charge them no
 	 * tax. So a 0% rate adds no row and leaves an existing row as it is, unless the row
 	 * was saved before this rule and not rewritten since: the first lookup that answers
-	 * such a row at 0% deletes it, once (see get_old_rule_rows()). A failed lookup then
+	 * such a row at 0% for a line (or shipping) the state taxes deletes it, once (see
+	 * get_old_rule_rows()). A line the state exempts leaves it as it is. A failed lookup then
 	 * charges the last rate above 0% stored for the address, or no tax when there
 	 * never was one. When a rate drops to 0% for everyone, as in a tax holiday, the row
 	 * keeps the old rate until a lookup answers above 0% again.
@@ -3638,8 +3653,11 @@ class WC_Connect_TaxJar_Integration {
 		$row_id = (int) key( $row );
 
 		// Saved before this rule and never rewritten since: the old rule, once. The row is
-		// deleted at the end of the lookup, unless another line answers it above 0%.
-		if ( $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
+		// deleted at the end of the lookup, unless another line answers it above 0%. Only for
+		// a line the state taxes: a product exemption (clothing under $110 in New York, a
+		// non-taxable product) is set by the state, so a 0% answer for a line the state taxes
+		// is the address's rate for that tax, and one for a line it exempts says nothing about it.
+		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
 			$this->old_rows_answered_zero[ $row_id ] = true;
 
 			return array(
@@ -3668,8 +3686,9 @@ class WC_Connect_TaxJar_Integration {
 	 * table tells such a row from a real 4% City rate.
 	 *
 	 * So the rows saved before the rule get the old rule once (see apply_old_rule_once()):
-	 * the first lookup that answers for one deletes it for a 0% answer and rewrites it for
-	 * an answer above 0%. A row it rewrote follows the new rule from then on.
+	 * the first lookup that answers for one deletes it for a 0% answer to a line (or
+	 * shipping) the state taxes, and rewrites it for an answer above 0%. A row it rewrote
+	 * follows the new rule from then on.
 	 *
 	 * The highest rate id is recorded when the first lookup runs with this rule. Until
 	 * then no lookup has changed a row under it, so every row up to that id was saved
@@ -3781,11 +3800,22 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Whether TaxJar taxes a line (or shipping) at the state level, see store_answered_rate().
+	 *
+	 * @param array $answered_rates Rates of the line, by TaxJar key, see get_answered_rates().
+	 * @return bool
+	 */
+	private static function is_taxed_by_state( array $answered_rates ) {
+		return 0.0 < (float) ( $answered_rates['state_sales_tax_rate'] ?? 0 );
+	}
+
+	/**
 	 * Give the rows saved before the WOOTAX-416 rule the old rule, once, at the end of a lookup.
 	 *
-	 * An old row answered at 0% is deleted, unless another line of the lookup answered it
-	 * above 0%: as before the rule, a row keeps the highest rate a line answered. An old
-	 * row written above 0% is recorded as done, so a later 0% answer leaves it as it is.
+	 * An old row answered at 0% for a line the state taxes is deleted, unless another line
+	 * of the lookup answered it above 0%: as before the rule, a row keeps the highest rate a
+	 * line answered. An old row written above 0% is recorded as done, so a later 0% answer
+	 * leaves it as it is.
 	 * Orders keep the name and rate they were charged.
 	 *
 	 * The record is read again from the database just before it is saved, and the ids are
