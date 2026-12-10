@@ -1,0 +1,87 @@
+{
+	"source": "WOOTAX-289 attachment wc-services-taxes-2026-05-02.log: the WooCommerce Tax 3.6.1 debug log of the reporter's test store (Littleton, CO 80120), request and answer of one call logged at 2026-05-02T14:51:36+00:00. Unchanged except the line item id and the store's street, replaced by made-up ones.",
+	"note": "The customer's city (to_city) was Littleton, the store's city, in this recorded request; TaxJar resolved ZIP 80903 to Colorado Springs, El Paso County. A repro of 2026-05-05 (WOOTAX-289 comment) got the same 5.13% with 0% city tax.",
+	"request": {
+		"to_country": "US",
+		"to_state": "CO",
+		"to_zip": "80903",
+		"to_city": "Littleton",
+		"to_street": "Imaginary St",
+		"shipping": "0",
+		"plugin": "woo",
+		"nexus_addresses": [
+			{
+				"country": "US",
+				"zip": "80120",
+				"state": "CO",
+				"city": "Littleton",
+				"street": "100 Example St"
+			}
+		],
+		"line_items": [
+			{
+				"id": "line-1",
+				"quantity": 1,
+				"product_tax_code": "",
+				"unit_price": "50",
+				"discount": "0",
+				"tax_location": "shipping"
+			}
+		]
+	},
+	"answer": {
+		"tax": {
+			"rate": 0.0513,
+			"freight_taxable": false,
+			"tax_source": "destination",
+			"shipping": 0.0,
+			"jurisdictions": {
+				"state": "CO",
+				"city": "COLORADO SPRINGS",
+				"country": "US",
+				"county": "EL PASO"
+			},
+			"breakdown": {
+				"line_items": [
+					{
+						"id": "line-1",
+						"combined_tax_rate": 0.0513,
+						"taxable_amount": 50.0,
+						"tax_collectable": 2.57,
+						"special_district_amount": 0.5,
+						"special_tax_rate": 0.01,
+						"state_taxable_amount": 50.0,
+						"county_taxable_amount": 50.0,
+						"city_taxable_amount": 0.0,
+						"special_district_taxable_amount": 50.0,
+						"city_tax_rate": 0.0,
+						"county_tax_rate": 0.0123,
+						"city_amount": 0.0,
+						"county_amount": 0.62,
+						"state_amount": 1.45,
+						"state_sales_tax_rate": 0.029
+					}
+				],
+				"combined_tax_rate": 0.0513,
+				"taxable_amount": 50.0,
+				"tax_collectable": 2.57,
+				"special_tax_rate": 0.01,
+				"state_taxable_amount": 50.0,
+				"state_tax_collectable": 1.45,
+				"county_taxable_amount": 50.0,
+				"county_tax_collectable": 0.62,
+				"city_taxable_amount": 0.0,
+				"city_tax_collectable": 0.0,
+				"special_district_taxable_amount": 50.0,
+				"special_district_tax_collectable": 0.5,
+				"city_tax_rate": 0.0,
+				"county_tax_rate": 0.0123,
+				"state_tax_rate": 0.029
+			},
+			"has_nexus": true,
+			"amount_to_collect": 2.57,
+			"order_total_amount": 50.0,
+			"taxable_amount": 50.0
+		}
+	}
+}
