@@ -7,7 +7,7 @@ Requires Plugins: woocommerce
 Tested up to: 7.2
 WC requires at least: 11.2
 WC tested up to: 11.4
-Stable tag: 3.7.7
+Stable tag: 3.7.8
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,7 +74,7 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
-= 3.7.8 - 2026-xx-xx =
+= 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
 * Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
