@@ -37,7 +37,8 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	private $requests = array();
 
 	/**
-	 * What the fake address validation answers: 'match', 'not_found' or 'down'.
+	 * What the fake address validation answers: 'match', 'cortez' (one match in another
+	 * ZIP-5), 'not_found' or 'down'.
 	 *
 	 * @var string
 	 */
@@ -159,24 +160,34 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 				);
 			}
 
-			return self::response(
-				200,
-				array(
-					'addresses' => array(
-						array(
-							'zip'     => '81323-9733',
-							'street'  => '1000 Railroad Ave N',
-							'state'   => 'CO',
-							'country' => 'US',
-							'city'    => 'Dolores',
-						),
-					),
+			$match = 'cortez' === $this->validation
+				? array(
+					'zip'     => '81321-2924',
+					'street'  => '1000 Railroad Ave N',
+					'state'   => 'CO',
+					'country' => 'US',
+					'city'    => 'Cortez',
 				)
-			);
+				: array(
+					'zip'     => '81323-9733',
+					'street'  => '1000 Railroad Ave N',
+					'state'   => 'CO',
+					'country' => 'US',
+					'city'    => 'Dolores',
+				);
+
+			return self::response( 200, array( 'addresses' => array( $match ) ) );
 		}
 
-		// The tax lookup: 7.3% in town (the checked ZIP+4), 3.3% for anything else.
-		$rate  = '81323-9733' === $body['to_zip'] ? 0.073 : 0.033;
+		// The tax lookup: 7.3% in town (the checked ZIP+4), 6.8% in Cortez (ZIP 81321),
+		// 3.3% for anything else.
+		if ( '81323-9733' === $body['to_zip'] ) {
+			$rate = 0.073;
+		} elseif ( 0 === strpos( $body['to_zip'], '81321' ) ) {
+			$rate = 0.068;
+		} else {
+			$rate = 0.033;
+		}
 		$lines = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
 			$lines[] = array(
@@ -417,6 +428,34 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 
 		$this->assertCount( 1, $this->sent( 'validate' ) );
 		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox A match in another ZIP-5 is not used: the typed address is sent, and the typed ZIP's rate rows keep its own rate.
+	 */
+	public function test_match_in_other_zip5_sends_typed_address() {
+		// Cezary's mock on services#3126: 81323 Dolores answered with 81321 Cortez.
+		$this->validation = 'cortez';
+
+		$taxes = $this->look_up();
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$taxes_sent = $this->sent( 'taxes' );
+		$this->assertCount( 1, $taxes_sent );
+		$this->assertSame( '81323-2100', $taxes_sent[0]['to_zip'] );
+		$this->assertSame( 'Dolores', $taxes_sent[0]['to_city'] );
+		$this->assertEqualsWithDelta( 0.033, (float) $taxes['tax_rate'], 0.00001, 'not taxed at Cortez\'s rate' );
+
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CO',
+				'postcode'  => '81323-2100',
+				'city'      => 'DOLORES',
+				'tax_class' => '',
+			)
+		);
+		$this->assertEqualsWithDelta( 3.3, (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 0.0001, 'the rate rows of 81323 don\'t hold Cortez\'s rate' );
 	}
 
 	/**

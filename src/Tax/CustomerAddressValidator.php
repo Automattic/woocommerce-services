@@ -227,7 +227,7 @@ final class CustomerAddressValidator {
 		set_transient( self::CACHE_PREFIX . $fingerprint, $result, self::CACHE_TIME );
 		$this->results_in_request[ $fingerprint ] = $result;
 
-		$this->taxjar->_log( self::STATUS_VALIDATED === $classified['status'] ? 'Customer address checked: ' . wp_json_encode( $classified['address'] ) : 'Customer address check found no single match; using the address as typed.' );
+		$this->taxjar->_log( self::STATUS_VALIDATED === $classified['status'] ? 'Customer address checked: ' . wp_json_encode( $classified['address'] ) : 'Customer address check found no single match in the typed state and ZIP; using the address as typed.' );
 
 		return $result;
 	}
@@ -275,8 +275,12 @@ final class CustomerAddressValidator {
 	 * Turn a TaxJar response into a status and, when there is one, the checked address.
 	 *
 	 * The checked address is used only when TaxJar returns one address in the typed
-	 * state. Several different addresses are a guess, and another state would change
-	 * whether the store collects tax at all, so both keep the typed address.
+	 * state and with the typed 5-digit ZIP. Several different addresses are a guess, and
+	 * another state would change whether the store collects tax at all, so both keep the
+	 * typed address. Another ZIP-5 keeps the typed address too: the rate rows the plugin
+	 * saves are keyed on the typed ZIP, so they would hold another ZIP's rate, and the
+	 * customer is never shown the change. The check may correct the +4, the city and the
+	 * street, never the ZIP-5.
 	 *
 	 * @param Address         $address  Address that was checked.
 	 * @param array|\WP_Error $response Response from WC_Connect_API_Client::proxy_request().
@@ -341,6 +345,7 @@ final class CustomerAddressValidator {
 		if (
 			wc_strtoupper( $checked['state'] ) !== $address->state()
 			|| ! WC_Validation::is_postcode( $checked['zip'], 'US' )
+			|| self::zip5( $checked['zip'] ) !== self::zip5( $address->postcode() )
 			|| '' === $checked['city']
 			|| '' === $checked['street']
 		) {
@@ -353,6 +358,17 @@ final class CustomerAddressValidator {
 			'status'  => self::STATUS_VALIDATED,
 			'address' => $checked,
 		);
+	}
+
+	/**
+	 * The 5-digit ZIP of a US postcode, whatever its +4 looks like (`81323-2100`,
+	 * `81323 2100`, `813232100`).
+	 *
+	 * @param string $zip Postcode.
+	 * @return string
+	 */
+	private static function zip5( $zip ) {
+		return substr( preg_replace( '/[^0-9]/', '', (string) $zip ), 0, 5 );
 	}
 
 	/**

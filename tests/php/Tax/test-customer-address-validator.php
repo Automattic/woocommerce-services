@@ -252,6 +252,48 @@ class WP_Test_WCServices_Tax_Customer_Address_Validator extends WC_Unit_Test_Cas
 	}
 
 	/**
+	 * @testdox A match with another ZIP-5 is not used: the address is taxed as typed.
+	 */
+	public function test_match_with_other_zip5_is_no_match() {
+		// Cezary's mock on services#3126: 81323 Dolores answered with 81321 Cortez.
+		$cortez = array(
+			'zip'     => '81321-2924',
+			'street'  => '1000 Railroad Ave N',
+			'state'   => 'CO',
+			'country' => 'US',
+			'city'    => 'Cortez',
+		);
+
+		foreach ( array( '81323', '81323-2100', '813232100' ) as $typed_zip ) {
+			$result = CustomerAddressValidator::classify_response( $this->typed( $typed_zip ), $this->response( 200, array( 'addresses' => array( $cortez ) ) ) );
+
+			$this->assertSame( CustomerAddressValidator::STATUS_NO_MATCH, $result['status'], $typed_zip );
+			$this->assertNull( $result['address'], $typed_zip );
+		}
+	}
+
+	/**
+	 * @testdox A match with the typed ZIP-5 is used when it corrects the +4, the city or the street.
+	 */
+	public function test_match_with_same_zip5_corrects_plus4_city_and_street() {
+		$typed = array(
+			'invented +4'                => $this->typed( '81323-2100' ),
+			'+4 as WooCommerce saves it' => $this->typed( '813232100' ),
+			'misspelled city'            => $this->typed( '81323', 'Dolorez' ),
+			'short street'               => $this->typed( '81323', 'Dolores', '1000 Railroad Ave' ),
+		);
+
+		foreach ( $typed as $name => $address ) {
+			$result = CustomerAddressValidator::classify_response( $address, $this->response( 200, array( 'addresses' => array( self::in_town_match() ) ) ) );
+
+			$this->assertSame( CustomerAddressValidator::STATUS_VALIDATED, $result['status'], $name );
+			$this->assertSame( '81323-9733', $result['address']['zip'], $name );
+			$this->assertSame( 'Dolores', $result['address']['city'], $name );
+			$this->assertSame( '1000 Railroad Ave N', $result['address']['street'], $name );
+		}
+	}
+
+	/**
 	 * @testdox TaxJar's 404 and an empty list mean no match.
 	 */
 	public function test_not_found_and_empty_list_are_no_match() {
