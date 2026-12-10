@@ -74,6 +74,9 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
+= 3.7.9 - 2026-xx-xx =
+* Dev   - Update JavaScript dependencies to address audit findings in build and test tooling.
+
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
