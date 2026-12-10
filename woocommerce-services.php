@@ -790,6 +790,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			// Last, so a later filter that returns null cannot discard the refusal.
 			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
 
+			// Automated taxes turned on before the terms are accepted do not run yet, so the store's
+			// rates are backed up and cleared once the terms are accepted (the integration's init()).
+			if ( ! $tos_accepted ) {
+				add_action( 'add_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_added_before_tos' ), 10, 2 );
+				add_action( 'update_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_updated_before_tos' ), 10, 2 );
+			}
+
 			if ( WC_Connect_Nux::JETPACK_NOT_CONNECTED === $this->nux->get_jetpack_install_status() ) {
 				return;
 			}

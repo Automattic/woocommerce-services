@@ -467,6 +467,12 @@ class WC_Connect_TaxJar_Integration {
 	const SETUP_WIZARD_OPTION_NAME = 'woocommerce_setup_automated_taxes';
 
 	/**
+	 * WC_Connect_Options name of the note that automated taxes were turned on before the Terms
+	 * of Service were accepted, so the rates still need their backup.
+	 */
+	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
+
+	/**
 	 * Returned by lookup_order_taxes() when it failed because the order's address
 	 * cannot be sent to TaxJar, as opposed to TaxJar failing to answer.
 	 */
@@ -699,6 +705,8 @@ class WC_Connect_TaxJar_Integration {
 		// Settings values filter to handle the hardcoded settings
 		add_filter( 'woocommerce_admin_settings_sanitize_option', array( $this, 'sanitize_tax_option' ), 10, 2 );
 
+		$this->back_up_rates_turned_on_before_tos();
+
 		// Bow out if we're not wanted
 		if ( ! $this->is_enabled() ) {
 			return;
@@ -833,6 +841,10 @@ class WC_Connect_TaxJar_Integration {
 	public function is_enabled() {
 		// Migrate automated taxes selection from the setup wizard
 		if ( get_option( self::SETUP_WIZARD_OPTION_NAME ) ) {
+			// This turns automated taxes on, so back up and clear the rates as the settings page does.
+			if ( ! ( wc_tax_enabled() && 'yes' === get_option( self::OPTION_NAME ) ) ) {
+				$this->backup_existing_tax_rates();
+			}
 			update_option( self::OPTION_NAME, 'yes' );
 			delete_option( self::SETUP_WIZARD_OPTION_NAME );
 
@@ -985,20 +997,24 @@ class WC_Connect_TaxJar_Integration {
 	 * @return string new option value, based on the automated taxes state or $value
 	 */
 	public function sanitize_tax_option( $value, $option ) {
-    // phpcs:disable WordPress.Security.NonceVerification.Missing --- Security is taken care of by WooCommerce
-		if (
-			// skip unrecognized option format
-			! is_array( $option )
-			// skip if unexpected option format
-			|| ! isset( $option['id'] )
-			// skip if not enabled or not being enabled in the current request
-			|| ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' != $_POST[ self::OPTION_NAME ] ) ) {
+		// Skip an unrecognized or unexpected option format.
+		if ( ! is_array( $option ) || ! isset( $option['id'] ) ) {
 			return $value;
 		}
 
-		// the option is currently being enabled - backup the rates and flush the rates table
-		if ( ! $this->is_enabled() && self::OPTION_NAME === $option['id'] && 'yes' === $value ) {
-			$this->backup_existing_tax_rates();
+		// The option is being turned on: back up the rates and flush the rates table. This does not
+		// read $_POST: the settings page posts the option, but the REST settings API (WooCommerce's
+		// tax task) sends it as JSON, and both save it through here.
+		if ( self::OPTION_NAME === $option['id'] ) {
+			if ( 'yes' === $value && ! $this->is_enabled() ) {
+				$this->backup_existing_tax_rates();
+			}
+			return $value;
+		}
+
+    // phpcs:disable WordPress.Security.NonceVerification.Missing --- Security is taken care of by WooCommerce
+		// Skip if not enabled or not being enabled in the current request.
+		if ( ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' !== $_POST[ self::OPTION_NAME ] ) ) {
 			return $value;
 		}
 
@@ -4902,6 +4918,71 @@ class WC_Connect_TaxJar_Integration {
 		// Delete all tax rates
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+	}
+
+	/**
+	 * Remember that automated taxes were turned on before the Terms of Service were accepted.
+	 *
+	 * Until the terms are accepted the integration does not run, so the store keeps charging its
+	 * own tax rates and they are not backed up yet. init() backs them up and clears them once the
+	 * terms are accepted. Hooked to add_option_wc_connect_taxes_enabled while the terms are not
+	 * accepted.
+	 *
+	 * @internal
+	 *
+	 * @since 3.7.8
+	 *
+	 * @param string $option Option name.
+	 * @param mixed  $value  The value saved.
+	 */
+	public function remember_automated_taxes_added_before_tos( $option, $value ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Signature of the add_option_{$option} hook.
+		$this->remember_automated_taxes_changed_before_tos( false, $value );
+	}
+
+	/**
+	 * Remember that automated taxes were turned on before the Terms of Service were accepted,
+	 * or forget it when they are turned off again. Hooked to update_option_wc_connect_taxes_enabled
+	 * while the terms are not accepted.
+	 *
+	 * @internal
+	 *
+	 * @since 3.7.8
+	 *
+	 * @param mixed $old_value The value before.
+	 * @param mixed $value     The value saved.
+	 */
+	public function remember_automated_taxes_updated_before_tos( $old_value, $value ) {
+		$this->remember_automated_taxes_changed_before_tos( $old_value, $value );
+	}
+
+	/**
+	 * Keep the note that the rates still need a backup in step with the automated taxes option.
+	 *
+	 * @param mixed $old_value The value before.
+	 * @param mixed $value     The value saved.
+	 */
+	private function remember_automated_taxes_changed_before_tos( $old_value, $value ) {
+		if ( 'yes' !== $value ) {
+			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+		} elseif ( 'yes' !== $old_value ) {
+			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, true );
+		}
+	}
+
+	/**
+	 * Back up and clear the rates of a store that turned automated taxes on before the Terms of
+	 * Service were accepted, once, now that the integration runs.
+	 */
+	private function back_up_rates_turned_on_before_tos() {
+		if ( ! WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME ) ) {
+			return;
+		}
+
+		WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+
+		if ( 'yes' === get_option( self::OPTION_NAME ) ) {
+			$this->backup_existing_tax_rates();
+		}
 	}
 
 	/**
