@@ -1,4 +1,4 @@
-// Vendored from woocommerce/escargot-dev-environment tools/changelog-sweep/sweep.mjs at 7473416bca7870fa7dc9fbadeaa369546c9641b3.
+// Vendored from woocommerce/escargot-dev-environment tools/changelog-sweep/sweep.mjs at fb7916f80fdf4426c70126282d4c9f61e9390e54.
 // Do not edit here; change the source and copy it again (see .github/workflows/changelog-placement.yml).
 /**
  * Finds open PRs whose changelog entry would land inside an already-released
@@ -27,7 +27,7 @@ import { readFileSync, appendFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyTargeted, hasOverride } from './detect.mjs';
-import { LABEL, LABEL_COLOR, LABEL_DESCRIPTION, STATUS_CONTEXT, duplicateReports, planPr, statusFor } from './plan.mjs';
+import { DEFAULT_BOT_LOGIN, LABEL, LABEL_COLOR, LABEL_DESCRIPTION, STATUS_CONTEXT, duplicateReports, planPr, statusFor } from './plan.mjs';
 
 const HERE = dirname( fileURLToPath( import.meta.url ) );
 const ROOT = join( HERE, '..', '..' );
@@ -45,21 +45,49 @@ function tokenFor( owner ) {
 	return t;
 }
 
+/**
+ * GitHub answers a 502 or 503 now and then (the pilot lost a whole run to one
+ * 502 on 2026-11-10). Such an error, or a network error, is tried again after
+ * each of these waits before the PR is marked as an error. Every call the check
+ * makes is safe to repeat: a repeated status or label write changes nothing,
+ * and a repeated comment is deleted as a duplicate.
+ */
+export const retry = { delaysMs: [ 2000, 5000 ] };
+const RETRY_STATUSES = new Set( [ 500, 502, 503, 504 ] );
+const sleep = ( ms ) => new Promise( ( r ) => setTimeout( r, ms ) );
+
 async function api( repo, path, init = {} ) {
 	const owner = repo.split( '/' )[ 0 ];
 	const url = path.startsWith( 'https://' ) ? path : `https://api.github.com/repos/${ repo }${ path }`;
-	const res = await fetch( url, {
-		...init,
-		headers: {
-			accept: 'application/vnd.github+json',
-			authorization: `Bearer ${ tokenFor( owner ) }`,
-			'user-agent': 'escargot-changelog-sweep',
-			...( init.headers || {} ),
-		},
-	} );
-	if ( res.status === 404 ) return null;
-	if ( ! res.ok ) throw new Error( `${ res.status } ${ res.statusText } for ${ init.method || 'GET' } ${ url }` );
-	return res.status === 204 ? true : res.json();
+	const what = `${ init.method || 'GET' } ${ url }`;
+	for ( let attempt = 0; ; attempt++ ) {
+		const canRetry = attempt < retry.delaysMs.length;
+		let res;
+		try {
+			res = await fetch( url, {
+				...init,
+				headers: {
+					accept: 'application/vnd.github+json',
+					authorization: `Bearer ${ tokenFor( owner ) }`,
+					'user-agent': 'escargot-changelog-sweep',
+					...( init.headers || {} ),
+				},
+			} );
+		} catch ( e ) {
+			if ( canRetry ) {
+				await sleep( retry.delaysMs[ attempt ] );
+				continue;
+			}
+			throw new Error( `network error (${ e.message }) for ${ what }` );
+		}
+		if ( RETRY_STATUSES.has( res.status ) && canRetry ) {
+			await sleep( retry.delaysMs[ attempt ] );
+			continue;
+		}
+		if ( res.status === 404 ) return null;
+		if ( ! res.ok ) throw new Error( `${ res.status } ${ res.statusText } for ${ what }` );
+		return res.status === 204 ? true : res.json();
+	}
 }
 
 const send = ( repo, path, method, body ) => api( repo, path, { method, body: JSON.stringify( body ) } );
@@ -91,10 +119,19 @@ async function fileAt( repo, path, ref ) {
  * Merge base is available for every PR, including ones that conflict with the
  * base branch - unlike the test-merge commit, which GitHub does not compute for
  * conflicting PRs (nor does it publish refs/pull/N/merge for them).
+ *
+ * The same call gives the base branch tip. The check reads the base changelog
+ * at that commit, so it knows exactly which base its verdict is for.
  */
-async function mergeBaseSha( repo, baseRef, headSha ) {
+async function compareShas( repo, baseRef, headSha ) {
 	const cmp = await api( repo, `/compare/${ encodeURIComponent( baseRef ) }...${ headSha }` );
-	return cmp?.merge_base_commit?.sha || null;
+	return { mergeBase: cmp?.merge_base_commit?.sha || null, baseTip: cmp?.base_commit?.sha || null };
+}
+
+/** The base branch tip now, to tell whether it moved while a PR was checked. */
+async function branchTip( repo, ref ) {
+	const r = await api( repo, `/git/ref/heads/${ ref.split( '/' ).map( encodeURIComponent ).join( '/' ) }` );
+	return r?.object?.sha || null;
 }
 
 export function repoList() {
@@ -113,8 +150,9 @@ export function repoList() {
 
 /** Work out the PR's outcome. Reads only; never writes. */
 async function checkPr( repo, pr ) {
-	const mb = await mergeBaseSha( repo, pr.base.ref, pr.head.sha );
+	const { mergeBase: mb, baseTip } = await compareShas( repo, pr.base.ref, pr.head.sha );
 	if ( ! mb ) throw new Error( 'no merge base (fork deleted?)' );
+	const baseAt = baseTip || pr.base.ref;
 
 	const findings = [];
 	let amended = false;
@@ -126,25 +164,54 @@ async function checkPr( repo, pr ) {
 		const atMergeBase = await fileAt( repo, file, mb );
 		if ( atMergeBase === null ) continue;
 		const atHead = await fileAt( repo, file, pr.head.sha );
-		const currentBase = await fileAt( repo, file, pr.base.ref );
+		const currentBase = await fileAt( repo, file, baseAt );
 		if ( atHead === null || currentBase === null ) continue;
 		const result = classifyTargeted( atMergeBase, atHead, currentBase );
 		if ( result.verdict === 'misplaced' ) {
-			findings.push( {
-				file,
-				version: result.misplaced[ 0 ].version,
-				entries: result.misplaced.map( ( m ) => m.text ),
-			} );
+			// One finding per section, so each says why its entries are wrong.
+			const bySection = new Map();
+			for ( const m of result.misplaced ) {
+				const key = `${ m.reason }\0${ m.version }`;
+				if ( ! bySection.has( key ) ) {
+					bySection.set( key, { file, version: m.version, reason: m.reason, ...( m.latest ? { latest: m.latest } : {} ), entries: [] } );
+				}
+				bySection.get( key ).entries.push( m.text );
+			}
+			findings.push( ...bySection.values() );
 		} else if ( result.verdict === 'amend' ) {
 			amended = true;
 		}
 	}
 
+	let outcome = amended ? { kind: 'amend' } : { kind: 'ok' };
 	if ( findings.length ) {
 		const declared = hasOverride( { title: pr.title, body: pr.body || '', labels: ( pr.labels || [] ).map( ( l ) => l.name ) } );
-		return declared ? { kind: 'override' } : { kind: 'misplaced', findings };
+		outcome = declared ? { kind: 'override' } : { kind: 'misplaced', findings };
 	}
-	return amended ? { kind: 'amend' } : { kind: 'ok' };
+	return { outcome, baseTip };
+}
+
+// A verdict is for one PR head and one base tip. If either moved while the PR
+// was checked, the verdict may be stale: check again, up to this many times.
+const MAX_CHECKS = 3;
+
+/**
+ * The account our comments are posted as. A personal token (a local --write
+ * run) can read /user; the workflow's GITHUB_TOKEN cannot (403), and posts as
+ * github-actions[bot].
+ */
+async function botLoginFor( repo, ctx ) {
+	const owner = repo.split( '/' )[ 0 ];
+	if ( ! ctx.botLogins.has( owner ) ) {
+		let login = null;
+		try {
+			login = ( await api( repo, 'https://api.github.com/user' ) )?.login || null;
+		} catch ( e ) {
+			if ( ! /^40[13] /.test( e.message ) ) throw e;
+		}
+		ctx.botLogins.set( owner, login || DEFAULT_BOT_LOGIN );
+	}
+	return ctx.botLogins.get( owner );
 }
 
 /** Create the label once per repo, so adding it can never silently do nothing. */
@@ -170,19 +237,28 @@ async function setStatus( repo, sha, status, ctx ) {
 	} );
 }
 
-/** Carry out a plan from planPr(). Returns a short note of what changed. */
-async function applyPlan( repo, pr, plan, ctx ) {
-	const done = [];
+/**
+ * Delete every open report but the oldest (see duplicateReports()). Returns the
+ * comments that are left.
+ */
+async function removeDuplicateReports( repo, comments, botLogin, done ) {
+	const ids = duplicateReports( comments, botLogin );
+	for ( const id of ids ) {
+		// 404: another run deleted it first.
+		await api( repo, `/issues/comments/${ id }`, { method: 'DELETE' } );
+		done.push( 'duplicate comment removed' );
+	}
+	return comments.filter( ( c ) => ! ids.includes( c.id ) );
+}
+
+/** Carry out a plan from planPr(). Adds a short note of what changed to `done`. */
+async function applyPlan( repo, pr, plan, ctx, botLogin, done ) {
 	await setStatus( repo, pr.head.sha, plan.status, ctx );
 	if ( plan.comment?.op === 'create' ) {
 		await send( repo, `/issues/${ pr.number }/comments`, 'POST', { body: plan.comment.body } );
 		done.push( 'comment posted' );
 		// Another run may have posted the same report at the same time.
-		for ( const id of duplicateReports( await apiAll( repo, `/issues/${ pr.number }/comments` ) ) ) {
-			// 404: the other run deleted it first.
-			await api( repo, `/issues/comments/${ id }`, { method: 'DELETE' } );
-			done.push( 'duplicate comment removed' );
-		}
+		await removeDuplicateReports( repo, await apiAll( repo, `/issues/${ pr.number }/comments` ), botLogin, done );
 	} else if ( plan.comment?.op === 'update' ) {
 		await send( repo, `/issues/comments/${ plan.comment.id }`, 'PATCH', { body: plan.comment.body } );
 		done.push( 'comment updated' );
@@ -195,7 +271,6 @@ async function applyPlan( repo, pr, plan, ctx ) {
 		await api( repo, `/issues/${ pr.number }/labels/${ encodeURIComponent( LABEL ) }`, { method: 'DELETE' } );
 		done.push( 'label removed' );
 	}
-	return done;
 }
 
 async function sweepPr( repo, pr, ctx ) {
@@ -209,27 +284,58 @@ async function sweepPr( repo, pr, ctx ) {
 	}
 
 	let outcome;
-	try {
-		outcome = await checkPr( repo, pr );
-	} catch ( e ) {
-		outcome = { kind: 'error', message: e.message };
+	for ( let attempt = 1; ; attempt++ ) {
+		let baseTip = null;
+		try {
+			( { outcome, baseTip } = await checkPr( repo, pr ) );
+		} catch ( e ) {
+			outcome = { kind: 'error', message: e.message };
+		}
+		// Only a run that writes needs a fresh verdict; an error keeps what the PR has.
+		if ( ! ctx.write || outcome.kind === 'error' ) break;
+		// A push to the PR, or a release on the base, while we were reading would
+		// make this verdict stale. Writing it could overwrite a newer run's result.
+		let fresh;
+		let moved;
+		try {
+			fresh = await api( repo, `/pulls/${ pr.number }` );
+			if ( fresh?.state === 'open' ) {
+				moved = fresh.head.sha !== pr.head.sha || fresh.base.ref !== pr.base.ref || ( baseTip && ( await branchTip( repo, fresh.base.ref ) ) !== baseTip );
+			}
+		} catch ( e ) {
+			outcome = { kind: 'error', message: `recheck failed: ${ e.message }` };
+			break;
+		}
+		if ( ! fresh || fresh.state !== 'open' ) {
+			return { label, status: 'skipped', note: 'PR closed during the check' };
+		}
+		pr = fresh; // fresh labels for the plan, too
+		if ( ! moved ) break;
+		if ( attempt >= MAX_CHECKS ) {
+			return { label, status: 'skipped', note: `PR or base branch moved during ${ MAX_CHECKS } checks; the next run writes` };
+		}
 	}
 
 	const row = { label, status: outcome.kind, url: pr.html_url };
-	if ( outcome.kind === 'misplaced' ) row.note = outcome.findings.map( ( f ) => `${ f.file } → ${ f.version }` ).join( ', ' );
+	if ( outcome.kind === 'misplaced' ) row.note = outcome.findings.map( ( f ) => `${ f.file } → ${ f.version }${ f.reason && f.reason !== 'released' ? ` (${ f.reason })` : '' }` ).join( ', ' );
 	if ( outcome.kind === 'override' ) row.note = 'deliberate amendment declared';
 	if ( outcome.kind === 'error' ) row.note = outcome.message;
 
 	if ( ctx.write ) {
 		try {
-			const comments = outcome.kind === 'error' ? [] : await apiAll( repo, `/issues/${ pr.number }/comments` );
+			const done = [];
+			const botLogin = await botLoginFor( repo, ctx );
+			// A run cancelled between its post and its cleanup leaves two reports,
+			// and planPr() would only ever update the newer one. Clean up first.
+			const comments = outcome.kind === 'error' ? [] : await removeDuplicateReports( repo, await apiAll( repo, `/issues/${ pr.number }/comments` ), botLogin, done );
 			const plan = planPr( {
 				outcome,
 				labels: ( pr.labels || [] ).map( ( l ) => l.name ),
 				comments,
 				headSha: pr.head.sha,
+				botLogin,
 			} );
-			const done = await applyPlan( repo, pr, plan, ctx );
+			await applyPlan( repo, pr, plan, ctx, botLogin, done );
 			if ( done.length ) row.note = [ row.note, done.join( ', ' ) ].filter( Boolean ).join( '; ' );
 		} catch ( e ) {
 			// The verdict stands, but the PR does not show it - that is an error.
@@ -274,7 +380,7 @@ async function sweepRepo( repo, ctx ) {
  * @param {string}   [opts.runUrl] linked from the commit status
  */
 export async function run( { repos, pr = null, base = null, write = false, runUrl = null } ) {
-	const ctx = { pr, base, write, runUrl, labelReady: new Set() };
+	const ctx = { pr, base, write, runUrl, labelReady: new Set(), botLogins: new Map() };
 	const all = [];
 	for ( const repo of repos ) {
 		try {

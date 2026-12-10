@@ -60,7 +60,11 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 				'enabled'                    => true,
 			);
 
-			$result               = WC_Connect_Options::get_option( 'account_settings', $default );
+			$result = WC_Connect_Options::get_option( 'account_settings', $default );
+			// A stored value that is not an array cannot hold settings, so read it as nothing saved.
+			if ( ! is_array( $result ) ) {
+				$result = $default;
+			}
 			$result['paper_size'] = $this->get_preferred_paper_size();
 			$result               = array_merge( $default, $result );
 
@@ -80,11 +84,15 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 		}
 
 		/**
-		 * Updates connect account settings (e.g. payment method)
+		 * Updates connect account settings (e.g. payment method).
 		 *
-		 * @param array $settings
+		 * The given array replaces the saved account settings. The paper size is saved apart from
+		 * them, and only when `paper_size` is given.
 		 *
-		 * @return true
+		 * @param array $settings The account settings to save.
+		 *
+		 * @return bool True when the account settings were saved. False when they did not change,
+		 *              when the write failed, or when $settings is not an array.
 		 */
 		public function update_account_settings( $settings ) {
 			// simple validation for now.
@@ -93,9 +101,10 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 				return false;
 			}
 
-			$paper_size = $settings['paper_size'];
-			$this->set_preferred_paper_size( $paper_size );
-			unset( $settings['paper_size'] );
+			if ( array_key_exists( 'paper_size', $settings ) ) {
+				$this->set_preferred_paper_size( $settings['paper_size'] );
+				unset( $settings['paper_size'] );
+			}
 
 			return WC_Connect_Options::update_option( 'account_settings', $settings );
 		}
