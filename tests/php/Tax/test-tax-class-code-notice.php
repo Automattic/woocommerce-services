@@ -212,7 +212,7 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A listed code that isn't at the end of the name is named, with the name to rename it to.
+	 * @testdox A listed code that isn't at the end of the name is named, with the name of the class to add.
 	 */
 	public function test_listed_code_elsewhere_in_the_name_is_warned_with_a_new_name() {
 		$this->add_classes( '31000 Digital Goods', 'Software - 81162000a0000 - SaaS' );
@@ -236,6 +236,60 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 		$this->assertStringContainsString( '99999 Exempt contains TaxJar code 99999, but codes are only read from the end of the name. Add a tax class named Exempt 99999,', $html );
 		$this->assertStringContainsString( 'Exempt 99999 items contains TaxJar code 99999, but codes are only read from the end of the name. Add a tax class named Exempt items 99999,', $html );
 		$this->assertStringContainsString( '11111 Other contains TaxJar code 11111, but codes are only read from the end of the name. Add a tax class named Other 11111,', $html );
+	}
+
+	/**
+	 * @testdox When a class with the suggested name or its slug already exists, the products are moved to that class instead of a new one.
+	 */
+	public function test_an_existing_class_with_the_suggested_slug_gets_the_products() {
+		$this->add_classes( '99999 Exempt', 'Exempt - 99999', '31000 Digital Goods', 'Digital Goods 31000' );
+		$this->expect_one_categories_request();
+
+		$warnings = $this->notice()->get_warnings();
+
+		$this->assertEqualsCanonicalizing(
+			array(
+				'99999 Exempt contains TaxJar code 99999, but codes are only read from the end of the name. Move the products from 99999 Exempt to the tax class Exempt - 99999, then remove 99999 Exempt.',
+				'31000 Digital Goods contains TaxJar code 31000, but codes are only read from the end of the name. Move the products from 31000 Digital Goods to the tax class Digital Goods 31000, then remove 31000 Digital Goods.',
+			),
+			$warnings
+		);
+	}
+
+	/**
+	 * @testdox A class that ends in a listed code gets no notice, even with another code earlier in its name.
+	 */
+	public function test_a_listed_code_at_the_end_wins_over_one_in_the_middle() {
+		$this->add_classes( 'Clothing 31000 kids 20010' );
+		$this->expect_one_categories_request();
+
+		$this->assertSame( array(), $this->notice()->get_warnings() );
+	}
+
+	/**
+	 * @testdox A class with two listed codes before its end gets one warning, for the first code.
+	 */
+	public function test_two_codes_in_the_middle_get_one_warning() {
+		$this->add_classes( '31000 20010 Goods' );
+		$this->expect_one_categories_request();
+
+		$warnings = $this->notice()->get_warnings();
+
+		$this->assertCount( 1, $warnings );
+		$this->assertStringStartsWith( '31000 20010 Goods contains TaxJar code 31000,', $warnings[0] );
+	}
+
+	/**
+	 * @testdox A quote pair is moved with the code only when it sits right next to it, so quotes around two other words stay.
+	 */
+	public function test_quotes_around_other_words_stay() {
+		$this->add_classes( '"Kids" 20010 "Boys"', "Kids' 20010 's toys" );
+		$this->expect_one_categories_request();
+
+		$text = implode( "\n", $this->notice()->get_warnings() );
+
+		$this->assertStringContainsString( 'Add a tax class named "Kids" "Boys" 20010,', $text );
+		$this->assertStringContainsString( "Add a tax class named Kids' 's toys 20010,", $text );
 	}
 
 	/**
@@ -342,9 +396,20 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	 */
 	public function provide_unusable_answers() {
 		return array(
-			'server error'  => array( 500, array( 'error' => 'Internal Server Error' ) ),
-			'not JSON'      => array( 200, '<html>Bad gateway</html>' ),
-			'no categories' => array( 200, array( 'categories' => array() ) ),
+			'server error'   => array( 500, array( 'error' => 'Internal Server Error' ) ),
+			'not JSON'       => array( 200, '<html>Bad gateway</html>' ),
+			'no categories'  => array( 200, array( 'categories' => array() ) ),
+			'no usable code' => array(
+				200,
+				array(
+					'categories' => array(
+						'not a category',
+						array( 'name' => 'No code' ),
+						array( 'product_tax_code' => array( '31000' ) ),
+						array( 'product_tax_code' => 'not-a-code' ),
+					),
+				),
+			),
 		);
 	}
 
@@ -363,6 +428,61 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 		$this->assertSame( ProductTaxCodeList::get_shipped_codes(), $codes );
 		$this->assertContains( '81162000A0000', $codes );
 		$this->assertCount( 868, $codes );
+	}
+
+	/**
+	 * @testdox From TaxJar's answer only code-shaped product tax codes are kept, in upper case, once each and sorted.
+	 */
+	public function test_only_code_shaped_codes_are_kept_from_the_answer() {
+		$this->api_client->method( 'proxy_request' )->willReturn(
+			$this->response(
+				200,
+				array(
+					'categories' => array(
+						'not a category',
+						array( 'name' => 'No code' ),
+						array( 'product_tax_code' => array( '31000' ) ),
+						array( 'product_tax_code' => 'not-a-code' ),
+						array( 'product_tax_code' => ' 81162000a0000 ' ),
+						array( 'product_tax_code' => 40030 ),
+						array( 'product_tax_code' => '31000' ),
+						array( 'product_tax_code' => '31000' ),
+					),
+				)
+			)
+		);
+		$this->logger->expects( $this->never() )->method( 'log' );
+
+		$codes = ( new ProductTaxCodeList( $this->api_client, $this->logger ) )->get_codes();
+
+		$this->assertSame( array( '31000', '40030', '81162000A0000' ), $codes );
+		$this->assertSame( $codes, get_transient( ProductTaxCodeList::TRANSIENT ) );
+	}
+
+	/**
+	 * @testdox The fetch of TaxJar's list waits at most 5 seconds, and other requests keep their own time limit.
+	 */
+	public function test_the_fetch_waits_at_most_five_seconds() {
+		$server   = 'https://api.woocommerce.com/';
+		$timeouts = array();
+
+		$this->api_client->expects( $this->once() )
+			->method( 'proxy_request' )
+			->willReturnCallback(
+				function () use ( $server, &$timeouts ) {
+					$timeouts['categories'] = apply_filters( 'http_request_args', array( 'timeout' => 30 ), $server . ProductTaxCodeList::CATEGORIES_PATH )['timeout'];
+					$timeouts['other']      = apply_filters( 'http_request_args', array( 'timeout' => 30 ), $server . 'taxjar/v2/taxes' )['timeout'];
+
+					return $this->categories_response( self::LISTED );
+				}
+			);
+
+		( new ProductTaxCodeList( $this->api_client, $this->logger ) )->get_codes();
+
+		$this->assertSame( 5, $timeouts['categories'] );
+		$this->assertSame( 30, $timeouts['other'] );
+		$after = apply_filters( 'http_request_args', array( 'timeout' => 30 ), $server . ProductTaxCodeList::CATEGORIES_PATH );
+		$this->assertSame( 30, $after['timeout'], 'The 5 second limit is only for the fetch itself.' );
 	}
 
 	/**

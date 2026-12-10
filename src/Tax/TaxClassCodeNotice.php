@@ -104,8 +104,9 @@ final class TaxClassCodeNotice {
 	 * @return string[] Not escaped.
 	 */
 	public function get_warnings() {
+		$classes    = $this->get_tax_classes();
 		$candidates = array();
-		foreach ( $this->get_tax_classes() as $class ) {
+		foreach ( $classes as $class ) {
 			$segments = explode( '-', $class['slug'] );
 			$end_code = (string) call_user_func( $this->read_code, $class['slug'] );
 
@@ -150,21 +151,34 @@ final class TaxClassCodeNotice {
 					continue;
 				}
 
-				$new_name   = $this->suggest_name( $name, $code );
-				$warnings[] = null === $new_name
-					? sprintf(
+				$new_name = $this->suggest_name( $name, $code );
+				$existing = null === $new_name ? null : $this->find_class( $classes, $new_name );
+
+				if ( null === $new_name ) {
+					$warnings[] = sprintf(
 						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000". */
 						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Add a tax class whose name ends in %2$s, move the products from %1$s to it, then remove %1$s.', 'woocommerce-services' ),
 						$name,
 						$code
-					)
-					: sprintf(
+					);
+				} elseif ( null !== $existing ) {
+					// WooCommerce refuses a new class whose name or slug is taken, so point at the class that holds it.
+					$warnings[] = sprintf(
+						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000", 3: name of an existing tax class. */
+						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Move the products from %1$s to the tax class %3$s, then remove %1$s.', 'woocommerce-services' ),
+						$name,
+						$code,
+						$existing
+					);
+				} else {
+					$warnings[] = sprintf(
 						/* translators: 1: tax class name, 2: TaxJar product tax code, for example "31000", 3: suggested tax class name. */
 						__( '%1$s contains TaxJar code %2$s, but codes are only read from the end of the name. Add a tax class named %3$s, move the products from %1$s to it, then remove %1$s.', 'woocommerce-services' ),
 						$name,
 						$code,
 						$new_name
 					);
+				}
 				break;
 			}
 		}
@@ -184,6 +198,25 @@ final class TaxClassCodeNotice {
 	}
 
 	/**
+	 * The existing class WooCommerce would not let a new class named $name be added next to:
+	 * one with that name, or with the slug WooCommerce makes from it.
+	 *
+	 * @param array[] $classes The store's additional tax classes, each with 'name' and 'slug'.
+	 * @param string  $name    Name of the class to add.
+	 * @return string|null The existing class's name, or null when there is none.
+	 */
+	private function find_class( array $classes, $name ) {
+		$slug = sanitize_title( $name );
+		foreach ( $classes as $class ) {
+			if ( $class['name'] === $name || $class['slug'] === $slug ) {
+				return $class['name'];
+			}
+		}
+
+		return null;
+	}
+
+	/**
 	 * The class name with the code moved to its end: "31000 Digital Goods" becomes "Digital Goods 31000".
 	 *
 	 * @param string $name Tax class name.
@@ -194,17 +227,19 @@ final class TaxClassCodeNotice {
 		$token = '(?<![A-Za-z0-9])' . preg_quote( $code, '/' ) . '(?![A-Za-z0-9])';
 
 		// A code in brackets or quotes, such as "(31000)" or "'31000'", goes with them; otherwise the code and the separators before it.
+		// Brackets may have spaces inside. Quotes go only when they sit right next to the code: a closing and
+		// an opening quote look the same, so '"Kids" 20010 "Boys"' must not lose the quotes of the words around it.
 		$pairs   = array(
-			array( '(', ')' ),
-			array( '[', ']' ),
-			array( '"', '"' ),
-			array( "'", "'" ),
-			array( "\u{201C}", "\u{201D}" ),
-			array( "\u{2018}", "\u{2019}" ),
+			array( '(', ')', '\s*' ),
+			array( '[', ']', '\s*' ),
+			array( '"', '"', '' ),
+			array( "'", "'", '' ),
+			array( "\u{201C}", "\u{201D}", '' ),
+			array( "\u{2018}", "\u{2019}", '' ),
 		);
 		$wrapped = array();
-		foreach ( $pairs as list( $open, $close ) ) {
-			$wrapped[] = preg_quote( $open, '/' ) . '\s*' . $token . '\s*' . preg_quote( $close, '/' );
+		foreach ( $pairs as list( $open, $close, $space ) ) {
+			$wrapped[] = preg_quote( $open, '/' ) . $space . $token . $space . preg_quote( $close, '/' );
 		}
 
 		$rest = preg_replace( '/' . implode( '|', $wrapped ) . '/i', '', $name, 1, $count );
