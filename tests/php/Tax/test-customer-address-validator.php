@@ -395,6 +395,61 @@ class WP_Test_WCServices_Tax_Customer_Address_Validator extends WC_Unit_Test_Cas
 	}
 
 	/**
+	 * @testdox A 400 is an answer about the typed address: no match, stored for that address, and checks of other addresses go on.
+	 */
+	public function test_bad_request_is_no_match_and_does_not_pause() {
+		$this->api_client->expects( $this->exactly( 2 ) )
+			->method( 'proxy_request' )
+			->willReturn(
+				$this->response(
+					400,
+					array(
+						'error'  => 'Bad Request',
+						'detail' => 'zip 81323 is not used within state CO',
+						'status' => 400,
+					)
+				)
+			);
+		$this->logger->expects( $this->never() )->method( 'log' );
+
+		$result = $this->sut->check( $this->typed() );
+		$this->assertIsArray( $result );
+		$this->assertNull( $result['address'] );
+		$this->assertSame( $result, $this->sut->check( $this->typed() ), 'stored for the address' );
+
+		$this->assertIsArray( $this->sut->check( $this->typed( '81323', 'Dolores', '18680 Highway 145' ) ), 'another address is still checked' );
+		$this->assertFalse( get_transient( CustomerAddressValidator::PAUSE_TRANSIENT ) );
+	}
+
+	/**
+	 * @testdox The failure line written with logging off doesn't keep TaxJar's answer, which can repeat the address.
+	 */
+	public function test_failure_log_line_leaves_out_the_answer() {
+		$this->api_client->method( 'proxy_request' )->willReturn(
+			$this->response(
+				500,
+				array(
+					'error'  => 'Internal Server Error',
+					'detail' => 'Could not validate 1000 Railroad Ave N, Dolores, CO 81323',
+				)
+			)
+		);
+		$this->logger->expects( $this->once() )
+			->method( 'log' )
+			->with(
+				$this->logicalAnd(
+					$this->stringContains( 'Customer address check failed' ),
+					$this->stringContains( 'HTTP 500' ),
+					$this->logicalNot( $this->stringContains( 'Railroad' ) )
+				),
+				'WCS Tax',
+				true
+			);
+
+		$this->assertNull( $this->sut->check( $this->typed() ) );
+	}
+
+	/**
 	 * @testdox The check has a short time limit of its own.
 	 */
 	public function test_check_has_short_timeout() {

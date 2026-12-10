@@ -310,6 +310,28 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	}
 
 	/**
+	 * Forget what this request remembers, as in a later request: the integration's
+	 * validator, with its in-request results, and the orders created in this request.
+	 */
+	private function forget_request_memory() {
+		$validator = new ReflectionProperty( $this->integration, 'customer_address_validator' );
+		$validator->setAccessible( true );
+		$validator->setValue( $this->integration, null );
+
+		foreach ( array( 'orders_created_in_request', 'order_items_created_in_request' ) as $name ) {
+			$property = new ReflectionProperty( $this->integration, $name );
+			$property->setAccessible( true );
+			$property->setValue(
+				$this->integration,
+				array(
+					'objects' => array(),
+					'ids'     => array(),
+				)
+			);
+		}
+	}
+
+	/**
 	 * Store orders in the HPOS tables for this test; tear_down() restores the setting.
 	 */
 	private function use_hpos() {
@@ -454,14 +476,29 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	// -------------------------------------------------------------------------
 
 	/**
-	 * @testdox A new order keeps the address checked during its checkout, without another check.
+	 * The two checkout hooks: the classic checkout and the block (Store API) checkout.
+	 *
+	 * @return array[]
 	 */
-	public function test_checkout_order_keeps_checked_address() {
+	public function provide_checkout_hooks() {
+		return array(
+			'classic checkout' => array( 'woocommerce_checkout_order_created' ),
+			'block checkout'   => array( 'woocommerce_store_api_checkout_order_processed' ),
+		);
+	}
+
+	/**
+	 * @testdox A new order keeps the address checked during its checkout, without another check ($hook).
+	 * @dataProvider provide_checkout_hooks
+	 *
+	 * @param string $hook Checkout hook.
+	 */
+	public function test_checkout_order_keeps_checked_address( $hook ) {
 		$this->look_up();
 		$this->requests = array();
 
 		$order = $this->create_order();
-		do_action( 'woocommerce_checkout_order_created', $order );
+		do_action( $hook, $order );
 
 		$this->assertSame( array(), $this->requests, 'keeping it sends nothing' );
 		$saved = wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY );
@@ -530,6 +567,35 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	}
 
 	/**
+	 * @testdox An order edit that looks up the tax uses the address the order keeps, without a check, even after the shared cache is gone and with TaxJar's check down.
+	 */
+	public function test_order_edit_uses_kept_address() {
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%wcs_tax_addr_%' OR option_name LIKE '_transient%tj_tax_%'" );
+		wp_cache_flush();
+		$this->forget_request_memory();
+		$this->validation = 'down';
+		$this->requests   = array();
+
+		// A REST update or an edit on the order screen that retypes the street in capitals:
+		// the order's address changed, so TaxJar is asked (lookup_order_taxes()), but it is
+		// the same address for the check.
+		$order = wc_get_order( $order->get_id() );
+		$order->set_shipping_address_1( '1000 RAILROAD AVE N' );
+		$order->save();
+		$order->calculate_totals();
+
+		$this->assertCount( 0, $this->sent( 'validate' ) );
+		$this->assertCount( 1, $this->sent( 'taxes' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
+		$this->assertEqualsWithDelta( 7.3, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001 );
+	}
+
+	/**
 	 * @testdox A paid order's tax is locked: Recalculate neither checks its address nor looks it up.
 	 */
 	public function test_locked_order_is_not_checked() {
@@ -569,16 +635,36 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	}
 
 	/**
-	 * @testdox Erasing the order's personal data removes the address it keeps.
+	 * The personal data erasers: WooCommerce's for orders, and Subscriptions' for
+	 * subscriptions. Subscriptions copies order meta to the subscription, and its
+	 * eraser fires its own action.
+	 *
+	 * @return array[]
 	 */
-	public function test_personal_data_eraser_removes_kept_address() {
+	public function provide_erasers() {
+		return array(
+			'order'        => array( 'woocommerce_privacy_remove_order_personal_data' ),
+			'subscription' => array( 'woocommerce_privacy_remove_subscription_personal_data' ),
+		);
+	}
+
+	/**
+	 * @testdox Erasing the personal data removes the address the order keeps, and the cached check of that address ($action).
+	 * @dataProvider provide_erasers
+	 *
+	 * @param string $action Eraser action.
+	 */
+	public function test_personal_data_eraser_removes_kept_address( $action ) {
 		$this->look_up();
 		$order = $this->create_order();
 		do_action( 'woocommerce_checkout_order_created', $order );
-		$this->assertNotSame( '', wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
+		$kept = wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY );
+		$this->assertNotSame( '', $kept );
+		$this->assertNotFalse( get_transient( CustomerAddressValidator::CACHE_PREFIX . $kept['for'] ) );
 
-		do_action( 'woocommerce_privacy_remove_order_personal_data', wc_get_order( $order->get_id() ) );
+		do_action( $action, wc_get_order( $order->get_id() ) );
 
 		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
+		$this->assertFalse( get_transient( CustomerAddressValidator::CACHE_PREFIX . $kept['for'] ) );
 	}
 }

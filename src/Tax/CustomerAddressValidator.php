@@ -207,8 +207,12 @@ final class CustomerAddressValidator {
 		if ( self::STATUS_ERROR === $classified['status'] ) {
 			set_transient( self::PAUSE_TRANSIENT, time(), self::PAUSE_TIME );
 			// Forced, so it is written with logging off: the tax lookup goes on with the typed
-			// address and nothing else shows the check failed.
+			// address and nothing else shows the check failed. TaxJar's answer can repeat
+			// the address, so it is logged only when the merchant turned logging on.
 			$this->taxjar->logger->log( 'Customer address check failed; using the address as typed: ' . self::describe_response( $response ), 'WCS Tax', true );
+			if ( is_array( $response ) ) {
+				$this->taxjar->_log( 'Customer address check answer: ' . substr( (string) wp_remote_retrieve_body( $response ), 0, 300 ) );
+			}
 
 			return null;
 		}
@@ -299,6 +303,12 @@ final class CustomerAddressValidator {
 			// TaxJar's answer when it can't match the address. Any other 404 (the route
 			// missing on the Connect server) says nothing about the address.
 			return is_array( $body ) && isset( $body['detail'] ) && 'Resource can not be found' === $body['detail'] ? $no_match : $error;
+		}
+
+		if ( 400 === $code ) {
+			// An answer about this address, as the tax lookup takes a 400: a shopper's
+			// input must not pause the checks of every other shopper.
+			return $no_match;
 		}
 
 		if ( 200 !== $code || ! is_array( $body ) || ! isset( $body['addresses'] ) || ! is_array( $body['addresses'] ) ) {
@@ -399,7 +409,7 @@ final class CustomerAddressValidator {
 	}
 
 	/**
-	 * Short description of a failed response for the log.
+	 * Short description of a failed response for the log, without the body.
 	 *
 	 * @param array|\WP_Error $response Response.
 	 * @return string
@@ -413,6 +423,6 @@ final class CustomerAddressValidator {
 			return 'unexpected response type';
 		}
 
-		return 'HTTP ' . wp_remote_retrieve_response_code( $response ) . ': ' . substr( (string) wp_remote_retrieve_body( $response ), 0, 300 );
+		return 'HTTP ' . wp_remote_retrieve_response_code( $response );
 	}
 }

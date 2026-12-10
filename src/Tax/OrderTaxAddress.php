@@ -10,7 +10,8 @@
  * address is checked and the meta is replaced.
  *
  * The meta holds a customer address, so it is erased with the order's other
- * personal data.
+ * personal data. Subscriptions copies order meta to the subscription and its renewals;
+ * its eraser fires an action of its own, which erases the subscription's copy.
  *
  * @internal Not part of the public API; may change without notice.
  *
@@ -38,6 +39,7 @@ final class OrderTaxAddress {
 	 */
 	public static function init() {
 		add_action( 'woocommerce_privacy_remove_order_personal_data', array( self::class, 'erase' ), 10, 1 );
+		add_action( 'woocommerce_privacy_remove_subscription_personal_data', array( self::class, 'erase' ), 10, 1 );
 	}
 
 	/**
@@ -99,13 +101,24 @@ final class OrderTaxAddress {
 	}
 
 	/**
-	 * Remove the saved address when the order's personal data is erased.
+	 * Remove the saved address when the personal data of an order or a subscription is
+	 * erased, and the cached check of that address (CustomerAddressValidator), which
+	 * would otherwise keep it until it expires.
 	 *
-	 * @param mixed $order Order passed by WooCommerce's privacy eraser.
+	 * @param mixed $order Order or subscription passed by the privacy eraser.
 	 */
 	public static function erase( $order ) {
-		if ( ! $order instanceof WC_Order || '' === $order->get_meta( self::META_KEY, true, 'edit' ) ) {
+		if ( ! $order instanceof WC_Order ) {
 			return;
+		}
+
+		$saved = $order->get_meta( self::META_KEY, true, 'edit' );
+		if ( '' === $saved ) {
+			return;
+		}
+
+		if ( is_array( $saved ) && isset( $saved['for'] ) && is_string( $saved['for'] ) && '' !== $saved['for'] ) {
+			delete_transient( CustomerAddressValidator::CACHE_PREFIX . $saved['for'] );
 		}
 
 		$order->delete_meta_data( self::META_KEY );
