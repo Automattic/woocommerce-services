@@ -448,8 +448,8 @@ class WC_Connect_TaxJar_Integration {
 	 * The "Tax recalculated" note of the lookup that is answered then starts from it (see
 	 * apply_looked_up_order_taxes()). Holds the order's id and the tax, so a copy on
 	 * another order does not count. Removed with LOOKUP_UNANSWERED_META_KEY, and when a
-	 * note says what the order's recorded rates moved its tax to (see
-	 * restart_tax_before_saved_rates()).
+	 * note says what the order's recorded rates moved its tax to, or the tax a payment
+	 * went ahead with (see restart_tax_before_saved_rates()).
 	 */
 	private const TAX_BEFORE_SAVED_RATES_META_KEY = '_wc_connect_taxjar_tax_before_saved_rates';
 
@@ -7831,7 +7831,8 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Start the tax an order whose last lookup got no answer had before the store's saved
 	 * rates changed it from the tax it has now, once that tax is told: a lookup answered
-	 * it, or a note said what the recorded rates moved it to. Without this, the "Tax
+	 * it, a note said what the recorded rates moved it to, or a note said the payment went
+	 * ahead with it (see ask_again_before_payment()). Without this, the "Tax
 	 * recalculated" note of a later answer would start from the tax before that note and
 	 * contradict it. Clears TAX_BEFORE_SAVED_RATES_META_KEY, and sets the tax remembered
 	 * for this request (see $order_taxes_before_payment) to the order's tax, which a
@@ -7957,6 +7958,8 @@ class WC_Connect_TaxJar_Integration {
 					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
 				)
 			);
+			// The note told the tax: a later answer's "Tax recalculated" note starts from it.
+			$this->restart_tax_before_saved_rates( $order );
 			return false;
 		}
 
@@ -7989,6 +7992,10 @@ class WC_Connect_TaxJar_Integration {
 					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
 				)
 			);
+			// The note told the tax. An order paid by cheque or bank transfer is on hold
+			// with no payment date, so it is not locked, and its next edit asks again: the
+			// answer's "Tax recalculated" note starts from the tax this note told.
+			$this->restart_tax_before_saved_rates( $order );
 			return false;
 		}
 

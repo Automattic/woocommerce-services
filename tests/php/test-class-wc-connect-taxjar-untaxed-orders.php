@@ -2621,6 +2621,140 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A marked order at $0 tax that a saved rate taxed during the outage, then paid by cheque during the outage with the note of its current tax, gets no "Tax recalculated" note when a later edit's answer gives it that tax (Cezary).
+	 *
+	 * @dataProvider provide_how_a_saved_rate_taxes_a_marked_order_before_its_payment
+	 *
+	 * @param string $first How a saved rate taxes the order before the payment.
+	 */
+	public function test_answer_after_a_payment_during_the_outage_starts_from_the_paid_tax( $first ) {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+		if ( 'pay page' === $first ) {
+			$this->show_pay_page( $order );
+		} else {
+			$this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+		}
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		// The customer pays by cheque, still during the outage.
+		delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertStringContainsString( 'the payment went ahead with the order\'s current tax of $6.00.', $this->plain_notes( $order )[0] );
+		// A cheque leaves the order on hold with no payment date, so it is not locked.
+		$order->update_status( 'on-hold' );
+		$this->assertNull( $order->get_date_paid(), 'Not paid yet' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The order is not locked: the edit asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * How a saved rate taxes an order whose lookup got no answer, during the outage,
+	 * before its customer pays.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_saved_rate_taxes_a_marked_order_before_its_payment() {
+		return array(
+			'pay page'  => array( 'pay page' ),
+			'REST edit' => array( 'REST edit' ),
+		);
+	}
+
+	/**
+	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage gets no "Tax recalculated" note from $0 on Recalculate after its payment's note told its current tax.
+	 */
+	public function test_answer_after_a_payment_with_refunded_tax_starts_from_the_paid_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+		$this->refund_some_tax( $order );
+
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertCount( 1, $this->paid_with_refunded_tax_notes( $order ), 'The note' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The note told the tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->press_recalculate( $order );
+
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox An untaxed line (a gift card) added during the outage to a marked order at $0 tax that a saved rate taxed keeps the tax before the saved rate: no note told the tax, so the answer is noted from $0 (Cezary).
+	 */
+	public function test_untaxed_line_added_during_the_outage_keeps_the_tax_before_saved_rates() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$this->assertTrue( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		$gift_card = $this->create_product();
+		$gift_card->set_tax_status( 'none' );
+		$gift_card->save();
+		$this->start_new_request();
+		$order = $this->rest_update(
+			wc_get_order( $order->get_id() ),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $gift_card->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The gift card adds no tax' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'No note told the tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox An edit whose lookup is refused for the address does not keep the tax before the saved rates: the tax service answered (Cezary).
+	 */
+	public function test_refused_edit_lookup_keeps_no_tax_before_saved_rates() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->taxjar = 'zip_not_in_state';
+
+		$order = $this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'Nothing kept' );
+	}
+
+	/**
 	 * @testdox An order's first tax from a lookup gets no "Tax recalculated" note: it had no tax to recalculate.
 	 */
 	public function test_first_tax_of_a_new_order_is_not_noted_as_recalculated() {
