@@ -2130,6 +2130,48 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A set the merge tool made from rows saved before WOOTAX-416 keeps the oldest row's
+	 * id of each tax, so its rows count as saved before the update. They are shared by
+	 * every address in the set, so the once-only rule for those rows (D-6) leaves them to
+	 * the new rule: a lookup that answers the set's City tax at 0% for one order, a product
+	 * exempt from it, keeps the set's City row, and the table still charges 7.3% in town.
+	 */
+	public function test_merge_tool_a_merged_set_keeps_its_rows_for_a_zero_rate_answer() {
+		foreach ( array(
+			'City'        => array( 1, 4.0 ),
+			'Special'     => array( 3, 0.4 ),
+			'State Sales' => array( 4, 2.9 ),
+		) as $tax => $row ) {
+			$this->insert_typed_row( 'CO', 'MONTEZUMA DOLORES : ' . $tax . ' Tax', $row[0], $row[1], '81323', 'DOLORES' );
+		}
+
+		$this->save_rates_by_tax_area();
+		$this->merge( false );
+		$merged = $this->rows();
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'        => 4.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( 'MONTEZUMA DOLORES' )
+		);
+
+		$exempt_from_city          = self::dolores_in_town();
+		$exempt_from_city['rates'] = array_merge(
+			$exempt_from_city['rates'],
+			array(
+				'combined_tax_rate' => 0.033,
+				'city_tax_rate'     => 0.0,
+			)
+		);
+		$this->look_up( $exempt_from_city, '81323', 'Dolores' );
+
+		$this->assertSame( $merged, $this->rows(), 'A 0% answer changed the merged set.' );
+		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ) );
+	}
+
+	/**
 	 * The merge tool changes nothing when the backup fails.
 	 */
 	public function test_merge_tool_changes_nothing_without_a_backup() {

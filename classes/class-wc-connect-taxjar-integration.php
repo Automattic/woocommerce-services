@@ -3720,7 +3720,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0.0 !== (float) $rate ) {
 			$rate_id = (int) $this->create_or_update_tax_rate( $location, $rate, $tax_class, $freight_taxable, $priority, $rate_name );
 
-			if ( $this->gets_old_rule( $rate_id, $rate_name ) ) {
+			if ( $this->gets_old_rule( $location, $rate_id, $rate_name ) ) {
 				$this->old_rows_rewritten[ $rate_id ] = true;
 			}
 
@@ -3749,7 +3749,7 @@ class WC_Connect_TaxJar_Integration {
 		// a line the state taxes: a product exemption (clothing under $110 in New York, a
 		// non-taxable product) is set by the state, so a 0% answer for a line the state taxes
 		// is the address's rate for that tax, and one for a line it exempts says nothing about it.
-		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
+		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $location, $row_id, $rate_name ) ) {
 			$this->old_rows_answered_zero[ $row_id ] = true;
 
 			return array(
@@ -3873,15 +3873,20 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether a lookup gives a row the old rule, see get_old_rule_rows().
 	 *
-	 * Only a row saved before the rule and not rewritten since. VAT rows are shared by
-	 * the whole country, so they are left to the new rule.
+	 * Only a row saved before the rule and not rewritten since, written for a typed
+	 * address. Rows saved by tax area are shared by every address in the set, and VAT
+	 * rows by the whole country, so they are left to the new rule. The merge tool keeps
+	 * the oldest row of each tax in a set, so a merged set's rows count as saved before
+	 * the rule: without the tax area case, one order's 0% answer would delete a row the
+	 * whole set is taxed from.
 	 *
+	 * @param array  $location  Location in the `to_*` shape, as written.
 	 * @param int    $rate_id   Id of the row.
 	 * @param string $rate_name Name of the tax written to the row.
 	 * @return bool
 	 */
-	private function gets_old_rule( $rate_id, $rate_name ) {
-		if ( 'VAT' === $rate_name ) {
+	private function gets_old_rule( array $location, $rate_id, $rate_name ) {
+		if ( 'VAT' === $rate_name || isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
 			return false;
 		}
 
