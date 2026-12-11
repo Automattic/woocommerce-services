@@ -227,8 +227,9 @@ final class TaxClassCodeNotice {
 		$token = '(?<![A-Za-z0-9])' . preg_quote( $code, '/' ) . '(?![A-Za-z0-9])';
 
 		// A code in brackets or quotes, such as "(31000)" or "'31000'", goes with them; otherwise the code and the separators before it.
-		// Brackets may have spaces inside. Quotes go only when they sit right next to the code: a closing and
-		// an opening quote look the same, so '"Kids" 20010 "Boys"' must not lose the quotes of the words around it.
+		// Brackets may have spaces inside. A closing and an opening quote look the same, so '"Kids" 20010 "Boys"'
+		// must not lose the quotes of the words around it: quotes go when they sit right next to the code, or,
+		// with spaces inside, when no letter or digit touches them from outside, as in 'Kids " 20010 " & co'.
 		$pairs   = array(
 			array( '(', ')', '\s*' ),
 			array( '[', ']', '\s*' ),
@@ -240,6 +241,9 @@ final class TaxClassCodeNotice {
 		$wrapped = array();
 		foreach ( $pairs as list( $open, $close, $space ) ) {
 			$wrapped[] = preg_quote( $open, '/' ) . $space . $token . $space . preg_quote( $close, '/' );
+			if ( '' === $space ) {
+				$wrapped[] = '(?<![A-Za-z0-9])' . preg_quote( $open, '/' ) . '\s*' . $token . '\s*' . preg_quote( $close, '/' ) . '(?![A-Za-z0-9])';
+			}
 		}
 
 		$rest = preg_replace( '/' . implode( '|', $wrapped ) . '/i', '', $name, 1, $count );

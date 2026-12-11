@@ -257,6 +257,22 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A class with the suggested name gets the products even when its slug was made under another site language.
+	 */
+	public function test_an_existing_class_with_the_suggested_name_and_another_slug_gets_the_products() {
+		// A German site saves "Bücher 31000" as buecher-31000; sanitize_title() here makes bucher-31000, so only the name matches.
+		WC_Tax::create_tax_class( 'Bücher 31000', 'buecher-31000' );
+		$this->created_classes[] = 'Bücher 31000';
+		$this->add_classes( '31000 Bücher' );
+		$this->expect_one_categories_request();
+
+		$this->assertSame(
+			array( '31000 Bücher contains TaxJar code 31000, but codes are only read from the end of the name. Move the products from 31000 Bücher to the tax class Bücher 31000, then remove 31000 Bücher.' ),
+			$this->notice()->get_warnings()
+		);
+	}
+
+	/**
 	 * @testdox A class that ends in a listed code gets no notice, even with another code earlier in its name.
 	 */
 	public function test_a_listed_code_at_the_end_wins_over_one_in_the_middle() {
@@ -297,6 +313,22 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	 */
 	public function test_a_code_in_quotes_is_moved_with_its_quotes() {
 		$this->add_classes( 'Kids "20010" & co', "Toys '20010' kids", 'Shoes “20010” kids' );
+		$this->expect_one_categories_request();
+
+		$warnings = $this->notice()->get_warnings();
+
+		$this->assertCount( 3, $warnings );
+		$text = implode( "\n", $warnings );
+		$this->assertStringContainsString( 'Add a tax class named Kids & co 20010,', $text );
+		$this->assertStringContainsString( 'Add a tax class named Toys kids 20010,', $text );
+		$this->assertStringContainsString( 'Add a tax class named Shoes kids 20010,', $text );
+	}
+
+	/**
+	 * @testdox A code in quotes with spaces inside is moved with its quotes too.
+	 */
+	public function test_a_code_in_quotes_with_spaces_inside_is_moved_with_its_quotes() {
+		$this->add_classes( 'Kids " 20010 " & co', "Toys ' 20010 ' kids", 'Shoes “ 20010 ” kids' );
 		$this->expect_one_categories_request();
 
 		$warnings = $this->notice()->get_warnings();
