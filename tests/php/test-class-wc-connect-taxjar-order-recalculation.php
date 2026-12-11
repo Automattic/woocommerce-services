@@ -2836,11 +2836,12 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	/**
 	 * Add a new discount fee to an order over REST.
 	 *
-	 * @param int    $order_id Order id.
-	 * @param string $total    Fee total, below $0.
+	 * @param int    $order_id   Order id.
+	 * @param string $total      Fee total, below $0.
+	 * @param string $tax_status Optional: the fee's tax status. Default taxable.
 	 * @return array{order: WC_Order, fee: int}
 	 */
-	private function add_negative_fee( $order_id, $total ) {
+	private function add_negative_fee( $order_id, $total, $tax_status = 'taxable' ) {
 		$order = $this->rest_update_beside_core_fee_warning(
 			$order_id,
 			array(
@@ -2848,7 +2849,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 					array(
 						'name'       => 'Discount',
 						'total'      => $total,
-						'tax_status' => 'taxable',
+						'tax_status' => $tax_status,
 						'tax_class'  => '',
 					),
 				),
@@ -6112,21 +6113,22 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Add a taxable discount fee to an order the way the order screen does, then press
+	 * Add a discount fee to an order the way the order screen does, then press
 	 * Recalculate. WooCommerce's own split warns when no line is in the shipping's class,
 	 * or in a fee's.
 	 *
-	 * @param WC_Order            $order     Order.
-	 * @param string              $total     Fee total, below $0.
-	 * @param WC_Order_Item_Fee[] $more_fees Optional: fees added after the discount.
+	 * @param WC_Order            $order      Order.
+	 * @param string              $total      Fee total, below $0.
+	 * @param WC_Order_Item_Fee[] $more_fees  Optional: fees added after the discount.
+	 * @param string              $tax_status Optional: the discount fee's tax status. Default taxable.
 	 * @return array{order: WC_Order, fee: int}
 	 */
-	private function recalculate_with_new_negative_fee( WC_Order $order, $total, array $more_fees = array() ) {
+	private function recalculate_with_new_negative_fee( WC_Order $order, $total, array $more_fees = array(), $tax_status = 'taxable' ) {
 		$order = wc_get_order( $order->get_id() );
 		$fee   = new WC_Order_Item_Fee();
 		$fee->set_name( 'Discount' );
 		$fee->set_total( $total );
-		$fee->set_tax_status( 'taxable' );
+		$fee->set_tax_status( $tax_status );
 		$fee->set_tax_class( '' );
 		$order->add_item( $fee );
 		foreach ( $more_fees as $more_fee ) {
@@ -7127,6 +7129,292 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$this->assert_discount_fee_result( 'Recalculate without the split', $core, array( $this->rate_id => -0.40 ), 0.40, 0.0, 20.40 );
 
 		$this->assertSame( $this->tax_service_requests - $before, $with, 'the split adds no TaxJar request' );
+	}
+
+	// -------------------------------------------------------------------------
+	// WOOTAX-444: a discount fee that is not taxable takes off the charged tax
+	// as a taxable one does, on the REST/app edit and on Recalculate alike.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Build the placed, unpaid order of WOOTAX-444 at Denver:
+	 *
+	 *   Product T (Standard)   $20.00  tax 0.80 (4%)
+	 *   Product U              $10.00  not taxable, no tax
+	 *   ---------------------------------------------------
+	 *   cart tax 0.80, no shipping, total 30.80
+	 *
+	 * @return array{order: WC_Order, taxed: int, untaxed: int}
+	 */
+	private function create_placed_order_with_untaxed_product() {
+		$untaxed = $this->create_product( '10' );
+		$untaxed->set_tax_status( 'none' );
+		$untaxed->save();
+
+		$order = wc_create_order();
+		foreach ( array( 'billing', 'shipping' ) as $type ) {
+			$order->{"set_{$type}_country"}( 'US' );
+			$order->{"set_{$type}_state"}( 'CO' );
+			$order->{"set_{$type}_postcode"}( '80202' );
+			$order->{"set_{$type}_city"}( 'Denver' );
+		}
+
+		$taxed_id   = $order->add_product( $this->create_product( '20' ), 1 );
+		$untaxed_id = $order->add_product( $untaxed, 1 );
+		$order->get_item( $taxed_id, false )->set_taxes(
+			array(
+				'total'    => array( $this->rate_id => '0.8' ),
+				'subtotal' => array( $this->rate_id => '0.8' ),
+			)
+		);
+
+		$tax_line = new WC_Order_Item_Tax();
+		$tax_line->set_rate_id( $this->rate_id );
+		$tax_line->set_rate_code( 'US-CO-CO TAX-1' );
+		$tax_line->set_label( 'CO Tax' );
+		$tax_line->set_rate_percent( 4.0 );
+		$tax_line->set_compound( false );
+		$tax_line->set_tax_total( 0.8 );
+		$tax_line->set_shipping_tax_total( 0 );
+		$order->add_item( $tax_line );
+
+		$order->set_cart_tax( 0.8 );
+		$order->set_total( 30.8 );
+		$order->set_status( 'on-hold' );
+		$order->save();
+		$this->forget_created_in_request();
+
+		return array(
+			'order'   => $order,
+			'taxed'   => $taxed_id,
+			'untaxed' => $untaxed_id,
+		);
+	}
+
+	/**
+	 * @testdox WOOTAX-444: a $20 line at 4%, a $10 product that is not taxable and a -$10 discount fee that is not taxable give the same total over REST and on Recalculate: the fee takes off -10 x 0.80 / 30 = -0.266667, $20.53.
+	 */
+	public function test_not_taxable_discount_fee_gives_the_same_total_on_rest_and_recalculate() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+
+		// Trunk gave the fee no tax over REST (cart tax 0.80, $20.80) and split it on
+		// Recalculate ($20.53).
+		$before = $this->tax_service_requests;
+		$rest   = $this->add_negative_fee( $this->create_placed_order_with_untaxed_product()['order']->get_id(), '-10.00', 'none' );
+		$this->assertSame( $before, $this->tax_service_requests, 'the REST edit asks TaxJar nothing' );
+		$this->assertSame( 'none', $rest['order']->get_item( $rest['fee'] )->get_tax_status(), 'REST: the fee stays not taxable' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_with_untaxed_product()['order'], '-10.00', array(), 'none' );
+		$this->assertSame( 'none', $recalc['order']->get_item( $recalc['fee'] )->get_tax_status(), 'Recalculate: the fee stays not taxable' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444 beside untaxed shipping: a discount fee that is not taxable takes nothing off the shipping's share, as a taxable one does (WOOTAX-471): -0.266667, $20.53, over REST and on Recalculate.
+	 */
+	public function test_not_taxable_discount_fee_takes_off_only_charged_tax_beside_untaxed_shipping() {
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$make = function () {
+			return $this->create_placed_order_with_shipping(
+				array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+				array(),
+				array( array( $this->rate_id, 4.0 ) )
+			);
+		};
+
+		// Trunk gave the fee no tax over REST ($20.80) and WooCommerce's -10 x 4% = -0.40
+		// on Recalculate ($20.40).
+		$before = $this->tax_service_requests;
+		$rest   = $this->add_negative_fee( $make()['order']->get_id(), '-10.00', 'none' );
+		$this->assertSame( $before, $this->tax_service_requests, 'the REST edit asks TaxJar nothing' );
+		$this->assert_discount_fee_result( 'REST', $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+
+		$this->start_new_request();
+		$recalc = $this->recalculate_with_new_negative_fee( $make()['order'], '-10.00', array(), 'none' );
+		$this->assert_discount_fee_result( 'Recalculate', $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: a REST edit that adds a product beside a discount fee that is not taxable, left as it was, splits the fee again from the items' new tax.
+	 */
+	public function test_rest_edit_beside_unchanged_not_taxable_discount_fee_splits_it_again() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+		$created = $this->add_negative_fee( $this->create_placed_order_with_untaxed_product()['order']->get_id(), '-10.00', 'none' );
+		$this->start_new_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '10' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		// The new $10 line takes the order's 4%: 0.40. The fee is shared over 20 + 10 + 10
+		// = 40, charged 0.80 + 0.40 = 1.20: -10 x 1.20 / 40 = -0.30.
+		// Cart tax 1.20 - 0.30 = 0.90; total 40 - 10 + 0.90 = 30.90.
+		$this->assertSame( 'none', $order->get_item( $created['fee'] )->get_tax_status(), 'the fee stays not taxable' );
+		$this->assert_discount_fee_result(
+			'REST',
+			array(
+				'order' => $order,
+				'fee'   => $created['fee'],
+			),
+			array( $this->rate_id => -0.30 ),
+			0.90,
+			0.0,
+			30.90
+		);
+	}
+
+	/**
+	 * @testdox WOOTAX-444: a taxable discount fee made not taxable over REST keeps taking off the charged tax.
+	 */
+	public function test_discount_fee_made_not_taxable_keeps_its_split() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+		$created = $this->add_negative_fee( $this->create_placed_order_with_untaxed_product()['order']->get_id(), '-10.00' );
+		$this->assert_discount_fee_result( 'taxable', $created, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+		$this->start_new_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'         => $created['fee'],
+						'tax_status' => 'none',
+					),
+				),
+			)
+		);
+
+		// Trunk took the fee's tax away: cart tax 0.80, $20.80.
+		$this->assertSame( 'none', $order->get_item( $created['fee'] )->get_tax_status() );
+		$this->assert_discount_fee_result(
+			'not taxable',
+			array(
+				'order' => $order,
+				'fee'   => $created['fee'],
+			),
+			array( $this->rate_id => -0.266667 ),
+			0.53,
+			0.0,
+			20.53
+		);
+	}
+
+	/**
+	 * @testdox WOOTAX-444: an unpaid order placed with a discount fee that is not taxable and saved with no tax on it gets the fee split on its next REST edit.
+	 */
+	public function test_placed_not_taxable_discount_fee_is_split_on_the_next_rest_edit() {
+		// A $10 at 6% (0.60), Z $20 not taxable, a -$10 fee that is not taxable with no tax.
+		$fixture = $this->create_placed_order_with_untaxed_line( 'none', true );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 2,
+						'total'    => '20.00',
+						'subtotal' => '20.00',
+					),
+				),
+			)
+		);
+
+		// A is now $20 at 6%: 1.20. The fee is shared over 20 + 20 = 40: -10 x 1.20 / 40 = -0.30.
+		// Cart tax 1.20 - 0.30 = 0.90; total 20 + 20 - 10 + 0.90 = 30.90.
+		$this->assertEqualsWithDelta( array( $this->rate_id => -0.30 ), $this->item_taxes_by_rate( $order, $fixture['fee'] ), 0.000001, 'fee taxes' );
+		$this->assertEqualsWithDelta( 0.90, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 30.90, (float) $order->get_total(), 0.001, 'total' );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: on a paid order, a discount fee that is not taxable is left as it was, and the order keeps the tax it was charged, over REST and on Recalculate.
+	 */
+	public function test_not_taxable_discount_fee_on_paid_order_is_left_alone() {
+		// REST: the order was charged 0.60 on A, the fee took nothing off.
+		$fixture = $this->create_placed_order_with_untaxed_line( 'none', true );
+		$this->pay_order( $fixture['order'] );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'    => $fixture['fee'],
+						'total' => '-15.00',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( array(), $this->item_taxes_by_rate( $order, $fixture['fee'] ), 'REST: the fee keeps no tax' );
+		$this->assertEqualsWithDelta( 0.60, (float) $order->get_cart_tax(), 0.001, 'REST: the paid order keeps the tax it was charged' );
+
+		// Recalculate: WooCommerce's split of a new fee is not split again.
+		$this->start_new_request();
+		WC_Tax::_update_tax_rate(
+			$this->rate_id,
+			array(
+				'tax_rate'          => '4.0000',
+				'tax_rate_shipping' => 0,
+			)
+		);
+		$paid = $this->pay_order(
+			$this->create_placed_order_with_shipping(
+				array( array( '20', '', array( $this->rate_id => '0.8' ) ) ),
+				array(),
+				array( array( $this->rate_id, 4.0 ) )
+			)['order']
+		);
+
+		$watch  = $this->watch_discount_fee_split();
+		$recalc = $this->recalculate_with_new_negative_fee( $paid, '-10.00', array(), 'none' );
+		$this->stop_watching_discount_fee_split( $watch );
+
+		$this->assertEqualsWithDelta( $watch['core'], $watch['final'], 0.000001, 'Recalculate: the fee is not split again' );
+		$this->assertEqualsWithDelta( 0.80, (float) $recalc['order']->get_cart_tax(), 0.001, 'Recalculate: the paid order keeps the tax it was charged' );
+		$this->assertEqualsWithDelta( 0.0, (float) $recalc['order']->get_shipping_tax(), 0.001, 'Recalculate: shipping tax' );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: splitting a discount fee that is not taxable asks TaxJar no more than a taxable one, over REST and on Recalculate.
+	 */
+	public function test_not_taxable_discount_fee_split_adds_no_taxjar_request() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '4.0000' ) );
+
+		$requests = array();
+		foreach ( array( 'taxable', 'none' ) as $tax_status ) {
+			$this->start_new_request();
+			$before = $this->tax_service_requests;
+			$rest   = $this->add_negative_fee( $this->create_placed_order_with_untaxed_product()['order']->get_id(), '-10.00', $tax_status );
+			$this->assert_discount_fee_result( "REST {$tax_status}", $rest, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+			$requests[ $tax_status ]['rest'] = $this->tax_service_requests - $before;
+
+			$this->start_new_request();
+			$before = $this->tax_service_requests;
+			$recalc = $this->recalculate_with_new_negative_fee( $this->create_placed_order_with_untaxed_product()['order'], '-10.00', array(), $tax_status );
+			$this->assert_discount_fee_result( "Recalculate {$tax_status}", $recalc, array( $this->rate_id => -0.266667 ), 0.53, 0.0, 20.53 );
+			$requests[ $tax_status ]['recalculate'] = $this->tax_service_requests - $before;
+		}
+
+		$this->assertSame( 0, $requests['none']['rest'], 'the REST edit asks TaxJar nothing' );
+		$this->assertSame( $requests['taxable'], $requests['none'], 'a fee that is not taxable asks TaxJar what a taxable one does' );
 	}
 
 	/**
