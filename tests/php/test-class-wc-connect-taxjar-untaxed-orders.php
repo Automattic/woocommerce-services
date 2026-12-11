@@ -2675,9 +2675,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage gets no "Tax recalculated" note from $0 on Recalculate after its payment's note told its current tax.
+	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage no longer keeps the tax before the saved rate once its payment's note told its current tax, and Recalculate still answers it.
 	 */
-	public function test_answer_after_a_payment_with_refunded_tax_starts_from_the_paid_tax() {
+	public function test_payment_note_with_refunded_tax_restarts_the_tax_before_saved_rates() {
 		$order = $this->order_placed_during_an_outage( false );
 		$this->save_colorado_rate();
 		$this->show_pay_page( $order );
@@ -2695,6 +2695,48 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->taxjar = 'answer';
 		$order        = $this->press_recalculate( $order );
 
+		// Recalculate adds no "Tax recalculated" note here before or after the fix, so the
+		// note is tested where a merchant sees it: after the refund is deleted (below).
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage, paid by cheque during the outage with the note of its current tax, gets no "Tax recalculated" note when the refund is deleted and a later REST edit's answer gives it that tax (Cezary).
+	 */
+	public function test_answer_after_a_deleted_refund_starts_from_the_paid_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+		$this->refund_some_tax( $order );
+
+		// The customer pays by cheque, still during the outage.
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertStringContainsString( 'the payment went ahead with the order\'s current tax of $6.00.', $this->paid_with_refunded_tax_notes( $order )[0] ?? '' );
+		// A cheque leaves the order on hold with no payment date, so it is not locked.
+		$order->update_status( 'on-hold' );
+		$this->assertNull( $order->get_date_paid(), 'Not paid yet' );
+
+		// The merchant deletes the refund on the order screen, as WC_AJAX::delete_refund() does.
+		$refunds = $order->get_refunds();
+		$this->assertCount( 1, $refunds, 'One refund' );
+		$refund_id = $refunds[0]->get_id();
+		$refunds[0]->delete( true );
+		do_action( 'woocommerce_refund_deleted', $refund_id, $order->get_id() );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( array(), $order->get_refunds(), 'The refund is gone' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'No refunded tax and not locked: the edit asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
 		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
 		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
 	}
