@@ -7,7 +7,7 @@ Requires Plugins: woocommerce
 Tested up to: 7.2
 WC requires at least: 11.2
 WC tested up to: 11.4
-Stable tag: 3.7.7
+Stable tag: 3.7.8
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,10 +74,15 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
-= 3.7.8 - 2026-xx-xx =
+= 3.7.9 - 2026-xx-xx =
+* Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
+* Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of the tax rates.
+
+= 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
-* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
 * Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
 * Fix   - Tax shipping as the tax service answered for the order, even where a tax rate's Shipping box is ticked; an unticked box still keeps that rate off shipping.
 * Fix   - Keep the tax of a paid or shipped order when the order is edited, and add a note on what changed.
@@ -89,7 +94,6 @@ This plugin relies on the following external services:
 * Fix   - Save each tax rate under its own tax's name, so a tax is not charged twice from the saved rates.
 * Fix   - Stop an exempt order from saving 0% tax rates for its address.
 * Fix   - Correct, once per address, saved tax rates that hold another tax's rate, which could charge a tax twice.
-* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of the tax rates.
 * Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.

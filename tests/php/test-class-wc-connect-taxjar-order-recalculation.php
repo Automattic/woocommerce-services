@@ -329,6 +329,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The note an edit of an order that is not locked gets in these tests: it asks
+	 * TaxJar, and the store here has no ZIP code, so nothing is sent and the order's
+	 * recorded rates are used. See WOOTAX-470.
+	 */
+	private const STORE_ADDRESS_NOTE = 'Tax could not be calculated for this order, because the store address has no country or has a ZIP code that is not valid. Check the store address in WooCommerce > Settings > General, then the tax on this order.';
+
+	/**
 	 * Notes this plugin wrote about a tax change.
 	 *
 	 * @param WC_Order $order Order.
@@ -456,7 +463,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001 );
 		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['b'] ), 0.001 );
 		$this->assert_order_tax( $order, 1.20, 0.30, 46.50 );
-		$this->assertSame( array(), $this->tax_notes( $order ), 'the tax did not change' );
+		$this->assertSame( array( self::STORE_ADDRESS_NOTE ), $this->tax_notes( $order ), 'the tax did not change: only the note that TaxJar could not be asked' );
 	}
 
 	/**
@@ -564,7 +571,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			$this->assertEqualsWithDelta( (float) $amount, (float) $order->get_total(), 0.001, "order total at quantity $quantity" );
 		}
 
-		$this->assertSame( array(), $this->tax_notes( $order ), 'the tax did not change' );
+		$this->assertSame( array( self::STORE_ADDRESS_NOTE, self::STORE_ADDRESS_NOTE ), $this->tax_notes( $order ), 'the tax did not change: only the note that TaxJar could not be asked, once per edit' );
 	}
 
 	/**
@@ -1966,7 +1973,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$items = $order->get_items();
 		$this->assertEqualsWithDelta( 1.80, $this->item_tax( $order, key( $items ) ), 0.001 );
 		$this->assert_order_tax( $order, 1.80, 0.30, 37.10 );
-		$this->assertSame( array(), $this->tax_notes( $order ), 'no note: the tax did not change and nothing was left untaxed' );
+		$this->assertSame( array( self::STORE_ADDRESS_NOTE ), $this->tax_notes( $order ), 'the tax did not change and nothing was left untaxed: only the note that TaxJar could not be asked' );
 	}
 
 	/**
@@ -2873,10 +2880,16 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 			array( array( $std, 8.0 ), array( $reduced, 4.0 ) ),
 			array( 'US', 'NY', '12207', 'Albany' )
 		);
+		// A store in New York, so the edit's lookup is sent; TaxJar doesn't answer here,
+		// so the recorded rates are used. A store in another state would get "no nexus".
+		update_option( 'woocommerce_default_country', 'US:NY' );
+		update_option( 'woocommerce_store_city', 'Albany' );
+		update_option( 'woocommerce_store_postcode', '12207' );
 
 		$added = $this->add_negative_fee( $fixture['order']->get_id(), '-30.00' );
 		$order = $added['order'];
 
+		$this->assertSame( 1, $this->tax_service_requests, 'TaxJar is asked' );
 		// The order costs $160: the gadget's class takes 100/160 of the fee, the jeans'
 		// 50/160 and the shipping 10/160, at the Standard rate as WooCommerce taxes it.
 		// Standard: -(18.75 + 1.875) x 8% = -1.65. Reduced rate: -9.375 x 4% = -0.375.
@@ -3452,7 +3465,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$this->assertCount( 2, $order->get_shipping_methods() );
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001 );
 		$this->assertEqualsWithDelta( 46.80, (float) $order->get_total(), 0.001 );
-		$this->assertSame( array(), $this->tax_notes( $order ), 'no note: the order never taxed shipping' );
+		$this->assertSame( array( self::STORE_ADDRESS_NOTE ), $this->tax_notes( $order ), 'the order never taxed shipping: only the note that TaxJar could not be asked' );
 	}
 
 	/**
@@ -3482,7 +3495,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Recalculation extends WC_Unit_Test_Case {
 		$this->assertCount( 1, $order->get_shipping_methods() );
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001 );
 		$this->assertEqualsWithDelta( 36.80, (float) $order->get_total(), 0.001 );
-		$this->assertSame( array(), $this->tax_notes( $order ), 'no note: the order never taxed shipping' );
+		$this->assertSame( array( self::STORE_ADDRESS_NOTE ), $this->tax_notes( $order ), 'the order never taxed shipping: only the note that TaxJar could not be asked' );
 	}
 
 	/**

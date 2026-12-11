@@ -285,10 +285,36 @@ function wc_services_e2e_tax_stub_validate_response( array $body ) {
 }
 
 /**
+ * Build a `categories` response from the plugin's shipped copy of TaxJar's list.
+ *
+ * The Tax settings screen fetches the list when a tax class name holds a code
+ * (ProductTaxCodeList). Answering with the shipped copy gives the same warnings
+ * as a failed fetch would, without the failure being logged.
+ *
+ * @return array
+ */
+function wc_services_e2e_tax_stub_categories_response() {
+	$codes = class_exists( '\Automattic\WCServices\Tax\ProductTaxCodeList' )
+		? \Automattic\WCServices\Tax\ProductTaxCodeList::get_shipped_codes()
+		: array();
+
+	$categories = array();
+	foreach ( $codes as $code ) {
+		$categories[] = array(
+			'name'             => 'E2E category ' . $code,
+			'product_tax_code' => $code,
+			'description'      => 'Served by the WooCommerce Tax E2E stub.',
+		);
+	}
+
+	return array( 'categories' => $categories );
+}
+
+/**
  * Answer requests to the Connect server while armed.
  *
  * Only URLs under WOOCOMMERCE_CONNECT_SERVER_URL are considered. Of those, the
- * two TaxJar endpoints the tax path calls get canned answers; every other one
+ * three TaxJar endpoints the tax path calls get canned answers; every other one
  * fails with a WP_Error rather than falling through to the live server, which
  * would be a slow timeout inside a `network: false` QIT container and a real
  * request with a fake signature everywhere else.
@@ -321,6 +347,9 @@ function wc_services_e2e_tax_stub_pre_http_request( $preempt, $parsed_args, $url
 	} elseif ( 'taxjar/v2/addresses/validate' === $path ) {
 		wc_services_e2e_tax_stub_record_request( $path, $body );
 		$response = wc_services_e2e_tax_stub_validate_response( $body );
+	} elseif ( 'taxjar/v2/categories' === $path ) {
+		wc_services_e2e_tax_stub_record_request( $path, $body );
+		$response = wc_services_e2e_tax_stub_categories_response();
 	} else {
 		return new WP_Error(
 			'wc_services_e2e_tax_stub_unmatched_url',
