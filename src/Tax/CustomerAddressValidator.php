@@ -145,9 +145,9 @@ final class CustomerAddressValidator {
 		 * validation before it looks up the tax.
 		 *
 		 * The checked address is used for the tax lookup only. Return false to send the
-		 * address as typed, as before 3.7.8.
+		 * address as typed, as before 3.7.9.
 		 *
-		 * @since 3.7.8
+		 * @since 3.7.9
 		 *
 		 * @param bool    $check   Whether to check the address. Default true.
 		 * @param Address $address The address as typed.

@@ -59,6 +59,13 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	private $hpos_option = null;
 
 	/**
+	 * The HPOS sync setting before use_posts_with_sync() changed it, or null when it did not.
+	 *
+	 * @var mixed
+	 */
+	private $sync_option = null;
+
+	/**
 	 * Load the integration's dependencies.
 	 */
 	public static function set_up_before_class() {
@@ -121,6 +128,11 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		if ( null !== $this->hpos_option ) {
 			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $this->hpos_option );
 			$this->hpos_option = null;
+		}
+
+		if ( null !== $this->sync_option ) {
+			update_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, $this->sync_option );
+			$this->sync_option = null;
 		}
 
 		foreach ( array( 'woocommerce_calc_taxes', 'woocommerce_tax_based_on', 'woocommerce_store_address', 'woocommerce_store_city', 'woocommerce_store_postcode', WC_Connect_TaxJar_Integration::OPTION_NAME ) as $option ) {
@@ -363,6 +375,50 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 
 		update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, 'yes' );
 		$this->assertTrue( OrderUtil::custom_orders_table_usage_is_enabled() );
+	}
+
+	/**
+	 * Store orders in the posts tables with HPOS sync on, so each order save copies the
+	 * order to the HPOS tables, for this test; tear_down() restores the settings.
+	 */
+	private function use_posts_with_sync() {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+		if ( ! $synchronizer->check_orders_table_exists() ) {
+			$synchronizer->create_database_tables();
+		}
+
+		$this->sync_option = get_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, false );
+		update_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, 'yes' );
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, 'no' );
+		}
+
+		$this->assertFalse( OrderUtil::custom_orders_table_usage_is_enabled() );
+		$this->assertTrue( $synchronizer->data_sync_is_enabled() );
+	}
+
+	/**
+	 * The kept address rows of an order in the HPOS meta table.
+	 *
+	 * @param int $order_id Order ID.
+	 * @return string[] Meta values.
+	 */
+	private function hpos_meta_rows( $order_id ) {
+		global $wpdb;
+
+		return $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT meta_value FROM {$wpdb->prefix}wc_orders_meta WHERE order_id = %d AND meta_key = %s",
+				$order_id,
+				OrderTaxAddress::META_KEY
+			)
+		);
 	}
 
 	// -------------------------------------------------------------------------
@@ -705,5 +761,31 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 
 		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
 		$this->assertFalse( get_transient( CustomerAddressValidator::CACHE_PREFIX . $kept['for'] ) );
+	}
+
+	/**
+	 * @testdox On posts storage with HPOS sync on, erasing the personal data removes the kept address from the posts and the HPOS tables ($action).
+	 * @dataProvider provide_erasers
+	 *
+	 * @param string $action Eraser action.
+	 */
+	public function test_personal_data_eraser_removes_kept_address_from_synced_hpos_copy( $action ) {
+		$this->use_posts_with_sync();
+
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+		// A later save of the order, such as its payment, copies the kept address to the HPOS tables.
+		wc_get_order( $order->get_id() )->save();
+		$this->assertNotSame( '', get_post_meta( $order->get_id(), OrderTaxAddress::META_KEY, true ) );
+		$this->assertCount( 1, $this->hpos_meta_rows( $order->get_id() ), 'the HPOS copy holds the kept address' );
+
+		// As the erasers do: they save the erased order, then fire the action.
+		$erased = wc_get_order( $order->get_id() );
+		$erased->save();
+		do_action( $action, $erased );
+
+		$this->assertSame( '', get_post_meta( $order->get_id(), OrderTaxAddress::META_KEY, true ), 'posts copy' );
+		$this->assertSame( array(), $this->hpos_meta_rows( $order->get_id() ), 'HPOS copy' );
 	}
 }

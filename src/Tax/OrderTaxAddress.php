@@ -122,6 +122,9 @@ final class OrderTaxAddress {
 		}
 
 		$order->delete_meta_data( self::META_KEY );
-		$order->save_meta_data();
+		// A full save, not save_meta_data(): on posts storage with HPOS sync on, only the
+		// order's save copies the delete to the HPOS tables. The eraser has saved the
+		// order before this action, so the save hooks have run for it already.
+		$order->save();
 	}
 }

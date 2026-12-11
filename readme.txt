@@ -74,10 +74,13 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
+= 3.7.9 - 2026-xx-xx =
+* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
+* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
+
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
-* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
 * Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
 * Fix   - Tax shipping as the tax service answered for the order, even where a tax rate's Shipping box is ticked; an unticked box still keeps that rate off shipping.
 * Fix   - Keep the tax of a paid or shipped order when the order is edited, and add a note on what changed.
@@ -104,7 +107,6 @@ This plugin relies on the following external services:
 * Fix   - Try to connect to WordPress.com again each time Connect is clicked, instead of repeating an old error.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
 * Fix   - Use the store's street for the tax estimate WooCommerce 11.4 shows before the shopper enters an address.
-* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
