@@ -77,6 +77,8 @@ This plugin relies on the following external services:
 = 3.7.9 - 2026-xx-xx =
 * Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
 * Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
+* Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
 
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
