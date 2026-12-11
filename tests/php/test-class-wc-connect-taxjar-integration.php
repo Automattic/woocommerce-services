@@ -5641,7 +5641,11 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 			'to_zip'       => '49841',
 			'to_city'      => 'Gwinn',
 		);
-		$row_id   = (int) $this->integration->create_or_update_tax_rate( $location, 6.0, '', 0, 4, 'MI STATE TAX' );
+
+		// A row saved since the update: the first lookup after it records the rows saved
+		// before (see WP_Test_WC_Connect_TaxJar_Rate_Row_Names::test_rows_saved_before_the_update_get_the_old_rule_once()).
+		$this->invoke_protected_method( 'get_old_rule_rows', array() );
+		$row_id = (int) $this->integration->create_or_update_tax_rate( $location, 6.0, '', 0, 4, 'MI STATE TAX' );
 
 		$this->assertSame(
 			array(

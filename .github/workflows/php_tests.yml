@@ -52,6 +52,10 @@ jobs:
       matrix:
         wp-version: ${{ fromJSON(needs.find_latest_versions.outputs.wp-versions) }}
         wc-version: ${{ fromJSON(needs.find_latest_versions.outputs.wc-versions) }}
+        # Exercise the native options-route administrator fallback before 11.1.1.
+        include:
+          - wp-version: ${{ fromJSON(needs.find_latest_versions.outputs.wp-versions)[0] }}
+            wc-version: '11.1.0'
     steps:
       - name: Install SVN if not already installed
         run: |
