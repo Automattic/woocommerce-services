@@ -5,6 +5,8 @@ use Automattic\WCServices\Tax\Address;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
 use Automattic\WCServices\Tax\ProductTaxCodeList;
+use Automattic\WCServices\Tax\TaxAreaLookup;
+use Automattic\WCServices\Tax\TaxAreaRates;
 use Automattic\WCServices\Tax\TaxClassCodeNotice;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Utilities\NumberUtil;
@@ -672,6 +674,34 @@ class WC_Connect_TaxJar_Integration {
 	private $old_rule_line_taxed_by_state = false;
 
 	/**
+	 * Location key that carries the tax area label a lookup saves its rates at. Set by
+	 * with_tax_area() only, read by get_rate_table_address().
+	 */
+	private const TAX_AREA_LOCATION_KEY = 'tax_area';
+
+	/**
+	 * Where typed addresses are matched to their tax area. Built on first use.
+	 *
+	 * @var TaxAreaLookup|null
+	 */
+	private $tax_area_lookup = null;
+
+	/**
+	 * The store address and nexus the current lookup is made from, see get_lookup_origin().
+	 *
+	 * @var string
+	 */
+	private $lookup_origin = '';
+
+	/**
+	 * Whether add_tax_area_rates() is reading the rate table, so it does not run again
+	 * for its own reads.
+	 *
+	 * @var bool
+	 */
+	private $adding_tax_area_rates = false;
+
+	/**
 	 * WooCommerce's after-calculate-taxes hook for each order item type.
 	 */
 	private const ORDER_ITEM_TAX_HOOKS = array(
@@ -805,7 +835,7 @@ class WC_Connect_TaxJar_Integration {
 	 * Switching the locale reloads every loaded text domain, so it happens only when the
 	 * request is not in the site's language, and once per request.
 	 *
-	 * @return array{tax: string, nullified: string}
+	 * @return array{tax: string, nullified: string, alternate: string}
 	 */
 	private static function get_rate_name_words() {
 		$site_locale = get_locale();
@@ -821,6 +851,8 @@ class WC_Connect_TaxJar_Integration {
 			'tax'       => __( 'Tax', 'woocommerce-services' ),
 			/* translators: Name of a 0% tax rate added when automated taxes replace a store's manual rate for one town. */
 			'nullified' => __( 'Manual Rate Nullified (Automated Taxes)', 'woocommerce-services' ),
+			/* translators: Marks a second set of automated tax rates for one tax area, in the City column, as in "MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)". */
+			'alternate' => __( 'Alternate', 'woocommerce-services' ),
 		);
 
 		if ( $switched ) {
@@ -965,6 +997,13 @@ class WC_Connect_TaxJar_Integration {
 		add_filter( 'woocommerce_customer_taxable_address', array( $this, 'append_base_address_to_customer_taxable_address' ), 10, 1 );
 
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
+		// Rates saved by tax area (off by default, see is_saving_rates_by_tax_area()): an
+		// address the table taxes gets the rows of the tax area it was matched to.
+		add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
+		add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
+		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+			WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+		}
 		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this, 'override_cart_item_tax_rates' ), 10, 3 );
 		add_action( 'woocommerce_checkout_create_order_line_item', array( $this, 'remember_order_item_cart_item_key' ), 10, 2 );
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'override_order_item_taxes' ), 10, 2 );
@@ -3402,6 +3441,80 @@ class WC_Connect_TaxJar_Integration {
 			)
 		);
 
+		$body = $this->apply_nexus_address( $body, $store_address );
+
+		// What the saved tax areas depend on, see with_tax_area().
+		$this->lookup_origin = self::get_lookup_origin( $body );
+
+		$address_parts = $this->get_address_parts( $body );
+
+		// Require from_country.
+		if ( empty( $address_parts['from_country'] ) ) {
+			$this->_log( 'From country is missing. Aborting.' );
+			return false;
+		}
+
+		// US cross-state: no nexus means no tax applies. Return empty taxes (not false)
+		// so that calculate_taxes_by_location() can continue with other groups.
+		if ( 'US' === $address_parts['from_country'] && 'US' === $address_parts['to_country'] && $address_parts['from_state'] !== $address_parts['to_state'] ) {
+			$this->_log( 'US from_state and to_state are different. No tax applies.' );
+			return $taxes;
+		}
+
+		// Either `amount` or `line_items` parameters are required to perform tax calculations.
+		if ( empty( $line_items ) ) {
+			$body['amount'] = 0.01;
+		} else {
+			// Line items arrive keyed by cart item key / order item ID; TaxJar expects a
+			// JSON array, and a string-keyed PHP array would encode as an object.
+			$body['line_items'] = array_values( $line_items );
+		}
+
+		$response = $this->smartcalcs_cache_request( wp_json_encode( $body ), $from_state );
+
+		// if no response, no need to keep going - bail early.
+		if ( ! isset( $response ) || ! $response ) {
+			$this->_log( 'Received: none.' );
+
+			// False is an answer about the address (400, 404) or a request our own
+			// validation stopped. Anything else means the tax service did not answer.
+			if ( false !== $response ) {
+				++$this->unanswered_lookups;
+			}
+
+			return false;
+		}
+
+		// Log the response.
+		$this->_log( 'Received: ' . $response['body'] );
+
+		// Decode Response.
+		$taxjar_response = json_decode( $response['body'] );
+		// Bail on a malformed response: maybe_override_taxjar_tax() and
+		// get_itemized_tax_rates() both access `tax` as an object.
+		if ( empty( $taxjar_response->tax ) || ! is_object( $taxjar_response->tax ) ) {
+			++$this->unanswered_lookups;
+
+			return false;
+		}
+
+		$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $body );
+		$taxes        = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
+
+		return $taxes;
+	} // End calculate_tax().
+
+
+	/**
+	 * Send the store's nexus address in a TaxJar request body, as the
+	 * woocommerce_taxjar_nexus_address filter returns it.
+	 *
+	 * @param array   $body          Request body with the store address in its `from_*` fields.
+	 * @param Address $store_address The store address.
+	 * @return array The body, with `nexus_addresses` in place of the `from_*` fields when the
+	 *               filter gives a valid nexus address.
+	 */
+	private function apply_nexus_address( array $body, Address $store_address ) {
 		$nexus_address = $store_address->to_nexus_array();
 
 		/**
@@ -3468,64 +3581,39 @@ class WC_Connect_TaxJar_Integration {
 			$body['nexus_addresses'] = array( $nexus_address );
 		}
 
-		$address_parts = $this->get_address_parts( $body );
+		return $body;
+	}
 
-		// Require from_country.
-		if ( empty( $address_parts['from_country'] ) ) {
-			$this->_log( 'From country is missing. Aborting.' );
-			return false;
-		}
-
-		// US cross-state: no nexus means no tax applies. Return empty taxes (not false)
-		// so that calculate_taxes_by_location() can continue with other groups.
-		if ( 'US' === $address_parts['from_country'] && 'US' === $address_parts['to_country'] && $address_parts['from_state'] !== $address_parts['to_state'] ) {
-			$this->_log( 'US from_state and to_state are different. No tax applies.' );
-			return $taxes;
-		}
-
-		// Either `amount` or `line_items` parameters are required to perform tax calculations.
-		if ( empty( $line_items ) ) {
-			$body['amount'] = 0.01;
-		} else {
-			// Line items arrive keyed by cart item key / order item ID; TaxJar expects a
-			// JSON array, and a string-keyed PHP array would encode as an object.
-			$body['line_items'] = array_values( $line_items );
-		}
-
-		$response = $this->smartcalcs_cache_request( wp_json_encode( $body ), $from_state );
-
-		// if no response, no need to keep going - bail early.
-		if ( ! isset( $response ) || ! $response ) {
-			$this->_log( 'Received: none.' );
-
-			// False is an answer about the address (400, 404) or a request our own
-			// validation stopped. Anything else means the tax service did not answer.
-			if ( false !== $response ) {
-				++$this->unanswered_lookups;
+	/**
+	 * What identifies the origin of a lookup: the store address and nexus sent to TaxJar.
+	 *
+	 * In states taxed at the store's location TaxJar answers with the store's tax area, so
+	 * a typed address's tax area holds only while this stays the same (see TaxAreaLookup).
+	 *
+	 * @param array $body Request body.
+	 * @return string
+	 */
+	private static function get_lookup_origin( array $body ) {
+		$origin = array();
+		foreach ( array( 'from_country', 'from_state', 'from_zip', 'from_city', 'from_street', 'nexus_addresses' ) as $key ) {
+			if ( isset( $body[ $key ] ) ) {
+				$origin[ $key ] = $body[ $key ];
 			}
-
-			return false;
 		}
 
-		// Log the response.
-		$this->_log( 'Received: ' . $response['body'] );
+		return (string) wp_json_encode( $origin );
+	}
 
-		// Decode Response.
-		$taxjar_response = json_decode( $response['body'] );
-		// Bail on a malformed response: maybe_override_taxjar_tax() and
-		// get_itemized_tax_rates() both access `tax` as an object.
-		if ( empty( $taxjar_response->tax ) || ! is_object( $taxjar_response->tax ) ) {
-			++$this->unanswered_lookups;
+	/**
+	 * The origin of a lookup made now, see get_lookup_origin().
+	 *
+	 * @return string
+	 */
+	private function get_current_lookup_origin() {
+		$store_address = Address::from_store_settings( $this->get_store_settings() );
 
-			return false;
-		}
-
-		$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $body );
-		$taxes        = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
-
-		return $taxes;
-	} // End calculate_tax().
-
+		return self::get_lookup_origin( $this->apply_nexus_address( $store_address->to_taxjar_body( 'from_' ), $store_address ) );
+	}
 
 	/**
 	 * Project the address out of a request body, for validation and the nexus gate.
@@ -3606,6 +3694,10 @@ class WC_Connect_TaxJar_Integration {
 				'to_zip'       => $to_zip,
 				'to_city'      => $to_city,
 			);
+
+			// Saved by tax area, when that is on: the rows are limited to the area's variant
+			// instead of the typed postcode and city.
+			$location = $this->with_tax_area( $location, (string) $to_country, $jurisdictions, $taxes, $taxjar_taxes );
 
 			// Priorities written per tax class, for shadow_unscoped_rates_above_components().
 			$written = array();
@@ -3774,7 +3866,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0.0 !== (float) $rate ) {
 			$rate_id = (int) $this->create_or_update_tax_rate( $location, $rate, $tax_class, $freight_taxable, $priority, $rate_name );
 
-			if ( $this->gets_old_rule( $rate_id, $rate_name ) ) {
+			if ( $this->gets_old_rule( $location, $rate_id, $rate_name ) ) {
 				$this->old_rows_rewritten[ $rate_id ] = true;
 			}
 
@@ -3803,7 +3895,7 @@ class WC_Connect_TaxJar_Integration {
 		// a line the state taxes: a product exemption (clothing under $110 in New York, a
 		// non-taxable product) is set by the state, so a 0% answer for a line the state taxes
 		// is the address's rate for that tax, and one for a line it exempts says nothing about it.
-		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
+		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $location, $row_id, $rate_name ) ) {
 			$this->old_rows_answered_zero[ $row_id ] = true;
 
 			return array(
@@ -3927,15 +4019,20 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether a lookup gives a row the old rule, see get_old_rule_rows().
 	 *
-	 * Only a row saved before the rule and not rewritten since. VAT rows are shared by
-	 * the whole country, so they are left to the new rule.
+	 * Only a row saved before the rule and not rewritten since, written for a typed
+	 * address. Rows saved by tax area are shared by every address in the set, and VAT
+	 * rows by the whole country, so they are left to the new rule. The merge tool keeps
+	 * the oldest row of each tax in a set, so a merged set's rows count as saved before
+	 * the rule: without the tax area case, one order's 0% answer would delete a row the
+	 * whole set is taxed from.
 	 *
+	 * @param array  $location  Location in the `to_*` shape, as written.
 	 * @param int    $rate_id   Id of the row.
 	 * @param string $rate_name Name of the tax written to the row.
 	 * @return bool
 	 */
-	private function gets_old_rule( $rate_id, $rate_name ) {
-		if ( 'VAT' === $rate_name ) {
+	private function gets_old_rule( array $location, $rate_id, $rate_name ) {
+		if ( 'VAT' === $rate_name || isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
 			return false;
 		}
 
@@ -4196,7 +4293,8 @@ class WC_Connect_TaxJar_Integration {
 			return null;
 		}
 
-		$address = $this->get_rate_table_address( $location, false );
+		// The address the answer is about, as typed, also when its rows are the tax area's.
+		$address = $this->get_rate_table_address( self::without_tax_area( $location ), false );
 
 		return array(
 			'address' => array( $address->country(), $address->state(), $address->postcode(), $address->city() ),
@@ -4224,7 +4322,9 @@ class WC_Connect_TaxJar_Integration {
 	 * @return int[]
 	 */
 	private function get_priorities_unticked_for_shipping( array $location ) {
-		$address = $this->get_rate_table_address( $location, false );
+		// What the table uses for the typed address: with rates saved by tax area, the
+		// area's rows come in through add_tax_area_rates().
+		$address = $this->get_rate_table_address( self::without_tax_area( $location ), false );
 		$matched = WC_Tax::find_rates( $address->to_find_rates_args( '' ) );
 
 		$unticked = array();
@@ -4568,7 +4668,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param Address $address   Address, as written.
 	 * @param string  $tax_class Tax class.
 	 *
-	 * @return array[] Rows, oldest first, with `tax_rate_id`, `tax_rate_name`, `tax_rate_priority`, `tax_rate` and `tax_rate_shipping`.
+	 * @return array[] Rows, oldest first, with `tax_rate_id`, `tax_rate_name`, `tax_rate_priority`, `tax_rate`, `tax_rate_shipping` and `tax_rate_compound`.
 	 */
 	private function get_rates_scoped_to_address( Address $address, $tax_class ) {
 		global $wpdb;
@@ -4588,7 +4688,7 @@ class WC_Connect_TaxJar_Integration {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$results = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate_priority, rates.tax_rate, rates.tax_rate_shipping, locations.location_type, locations.location_code
+				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate_priority, rates.tax_rate, rates.tax_rate_shipping, rates.tax_rate_compound, locations.location_type, locations.location_code
 				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
 				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS anchor ON anchor.tax_rate_id = rates.tax_rate_id
 				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON locations.tax_rate_id = rates.tax_rate_id
@@ -4615,6 +4715,7 @@ class WC_Connect_TaxJar_Integration {
 				'tax_rate_priority' => (int) $result['tax_rate_priority'],
 				'tax_rate'          => (string) $result['tax_rate'],
 				'tax_rate_shipping' => (int) $result['tax_rate_shipping'],
+				'tax_rate_compound' => (int) $result['tax_rate_compound'],
 			);
 
 			$locations[ $rate_id ][ $result['location_type'] ][] = (string) $result['location_code'];
@@ -4875,6 +4976,10 @@ class WC_Connect_TaxJar_Integration {
 	 * becoming the literal "Array": create_or_update_tax_rate() is public and takes
 	 * the location it is handed. VAT rows are country-wide, so they carry no state.
 	 *
+	 * A location a lookup saves by tax area (see with_tax_area()) gives the area's variant
+	 * as the city and no postcode, so every helper that finds an address's own rows finds
+	 * the area's.
+	 *
 	 * @param array $location Location in the `to_*` shape.
 	 * @param bool  $is_vat   Whether the row is a VAT row.
 	 *
@@ -4884,6 +4989,17 @@ class WC_Connect_TaxJar_Integration {
 		$field = static function ( $value ) {
 			return is_scalar( $value ) ? (string) $value : '';
 		};
+
+		// Saved by tax area (see with_tax_area()): the area's variant is the only location.
+		if ( ! $is_vat && isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) && '' !== $field( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
+			return Address::from_options(
+				array(
+					'to_country' => $field( $location['to_country'] ?? '' ),
+					'to_state'   => $field( $location['to_state'] ?? '' ),
+					'to_city'    => $field( $location[ self::TAX_AREA_LOCATION_KEY ] ),
+				)
+			);
+		}
 
 		return Address::from_options(
 			array(
@@ -4895,6 +5011,453 @@ class WC_Connect_TaxJar_Integration {
 				'to_city'    => $field( $location['to_city'] ?? '' ),
 			)
 		);
+	}
+
+	/**
+	 * Whether lookups save their rates by tax area (WOOTAX-314). Off by default.
+	 *
+	 * @return bool
+	 */
+	private function is_saving_rates_by_tax_area() {
+		/**
+		 * Filters whether automated taxes save the rates TaxJar answers by tax area.
+		 *
+		 * Off (the default): a lookup saves its rates in rows limited to the postcode (with
+		 * its +4 digits) and the city the customer typed, so every ZIP+4 and spelling in a
+		 * town gets its own set of rows, and WooCommerce Analytics shows the town once per
+		 * set.
+		 *
+		 * On: a lookup in the US saves its rates in one set of rows per tax area TaxJar
+		 * answers with (county and city, such as "MONTEZUMA DOLORES" in the rows' City
+		 * column, no postcode), and a second set for the area ("MONTEZUMA DOLORES
+		 * (ALTERNATE: STATE SALES TAX + SPECIAL TAX)", named after the taxes it was saved
+		 * with) only where TaxJar answers different City or Special taxes for some of its
+		 * addresses. Each
+		 * address a lookup answered is matched to its set, and the rate table taxes it
+		 * from that set when TaxJar does not answer. An address never looked up gets no
+		 * saved rate, as before. Rows saved before stay until they are merged with the
+		 * "Merge automated tax rates by tax area" tool in WooCommerce > Status > Tools or
+		 * `wp wc-services merge-tax-area-rates`. Run it at the start of a filing period, so
+		 * no report for the period shows a place on two lines. Its CSV backup restores the
+		 * rates with WooCommerce > Settings > Tax > Import CSV.
+		 *
+		 * What a successful lookup charges does not change.
+		 *
+		 * @since 3.7.8
+		 *
+		 * @param bool $by_tax_area Whether rates are saved by tax area. Default false.
+		 */
+		return true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+	}
+
+	/**
+	 * A location as typed, without the tax area with_tax_area() added.
+	 *
+	 * @param array $location Location in the `to_*` shape.
+	 * @return array
+	 */
+	private static function without_tax_area( array $location ) {
+		unset( $location[ self::TAX_AREA_LOCATION_KEY ] );
+
+		return $location;
+	}
+
+	/**
+	 * Save a lookup's rates at its tax area, when rates are saved by tax area.
+	 *
+	 * The area is the county and city TaxJar answered with, as in the rows' names. A tax
+	 * area can hold more than one set of taxes (Dolores, CO: in town the town's tax
+	 * applies, outside town it does not, both in ZIP 81323), so the rates go to the area's
+	 * variant with the same taxes, see TaxAreaRates::choose(). The typed address is
+	 * matched to that variant (see TaxAreaLookup), and the rate table taxes it from there
+	 * when TaxJar does not answer (see add_tax_area_rates()).
+	 *
+	 * Nothing changes outside the US, when the answer names no tax area, or when saving by
+	 * tax area is off: the rows stay limited to the typed postcode and city.
+	 *
+	 * @param array  $location      Location in the `to_*` shape, as typed.
+	 * @param string $to_country    Destination country.
+	 * @param array  $jurisdictions County and city names from the answer.
+	 * @param array  $taxes         The lookup's result so far, with the answer's line items.
+	 * @param object $taxjar_taxes  TaxJar's answer.
+	 * @return array The location, with the tax area's variant to save at when there is one.
+	 */
+	private function with_tax_area( array $location, $to_country, array $jurisdictions, array $taxes, $taxjar_taxes ) {
+		if ( 'US' !== $to_country || ! $this->is_saving_rates_by_tax_area() ) {
+			return $location;
+		}
+
+		$area = trim( trim( (string) ( $jurisdictions['county'] ?? '' ) ) . ' ' . trim( (string) ( $jurisdictions['city'] ?? '' ) ) );
+		if ( '' === $area || '' === TaxAreaRates::location( $area ) ) {
+			return $location;
+		}
+
+		$typed  = $this->get_rate_table_address( $location, false );
+		$lookup = $this->get_tax_area_lookup();
+		$lookup->sync_origin( $this->lookup_origin );
+
+		$current = $lookup->get( $typed );
+		$taxes   = $this->get_answered_taxes( $taxes, $taxjar_taxes );
+		$rates   = $this->get_tax_area_rates();
+		$label   = $rates->choose(
+			$rates->variants( $typed->country(), $typed->state_compact(), $area ),
+			$area,
+			$taxes,
+			null !== $current && $current['area'] === $area ? $current['label'] : null
+		);
+
+		// An answer with no tax above 0% saves nothing, so it does not move the address.
+		if ( array() !== $taxes ) {
+			$lookup->set( $typed, $area, $label );
+		}
+
+		$this->_log( ':: Saving Rates At Tax Area ' . $label . ' ::' );
+
+		$location[ self::TAX_AREA_LOCATION_KEY ] = $label;
+
+		return $location;
+	}
+
+	/**
+	 * The US taxes an answer has above 0%, on any line that is saved or on shipping.
+	 *
+	 * @param array  $taxes        The lookup's result so far, with the answer's line items.
+	 * @param object $taxjar_taxes TaxJar's answer.
+	 * @return string[] TaxJar keys, see TaxAreaRates::TAXES.
+	 */
+	private function get_answered_taxes( array $taxes, $taxjar_taxes ) {
+		$lines = array();
+		foreach ( $taxes['line_items'] ?? array() as $line_item_key => $line_item ) {
+			// Not saved, see get_itemized_tax_rates().
+			if ( ! isset( $this->non_taxable_line_items[ $line_item_key ] ) ) {
+				$lines[] = $line_item;
+			}
+		}
+		if ( isset( $taxjar_taxes->breakdown->shipping ) ) {
+			$lines[] = $taxjar_taxes->breakdown->shipping;
+		}
+
+		$answered = array();
+		foreach ( $lines as $line ) {
+			foreach ( self::get_answered_rates( $line ) as $key => $rate ) {
+				if ( in_array( $key, TaxAreaRates::TAXES, true ) && is_numeric( $rate ) && 0.0 < (float) $rate ) {
+					$answered[ $key ] = true;
+				}
+			}
+		}
+
+		return array_keys( $answered );
+	}
+
+	/**
+	 * Where typed addresses are matched to their tax area.
+	 *
+	 * @return TaxAreaLookup
+	 */
+	private function get_tax_area_lookup() {
+		if ( null === $this->tax_area_lookup ) {
+			$this->tax_area_lookup = new TaxAreaLookup();
+		}
+
+		return $this->tax_area_lookup;
+	}
+
+	/**
+	 * The tax areas' rows, with the names a lookup gives them.
+	 *
+	 * @return TaxAreaRates
+	 */
+	private function get_tax_area_rates() {
+		return new TaxAreaRates(
+			static function ( $key, $area ) {
+				return self::generate_itemized_tax_rate_name( (string) $key, 'US', array( 'county' => (string) $area ) );
+			},
+			static function ( $area ) {
+				return self::generate_nullified_rate_name( 'US', array( 'county' => (string) $area ) );
+			},
+			$this->get_tax_area_lookup(),
+			array( 'WC_Connect_Functions', 'backup_existing_tax_rates' ),
+			function () {
+				return $this->get_current_lookup_origin();
+			},
+			function ( $state, $area, $label, $tax_class, $priorities, $dry_run ) {
+				return $this->shadow_unscoped_rates_above_components(
+					array(
+						'to_country'                => 'US',
+						'to_state'                  => (string) $state,
+						self::TAX_AREA_LOCATION_KEY => (string) $label,
+					),
+					(string) $tax_class,
+					array_map( 'intval', (array) $priorities ),
+					array( 'county' => (string) $area ),
+					(bool) $dry_run
+				);
+			},
+			static function () {
+				return self::get_rate_name_words()['alternate'];
+			}
+		);
+	}
+
+	/**
+	 * Use the rows of an address's tax area where the rate table taxes it.
+	 *
+	 * With rates saved by tax area, the rows are limited to the area's variant, not to the
+	 * address the customer typed. So wherever WooCommerce reads the rate table for a typed
+	 * address (an order taxed when TaxJar does not answer, a REST or POS order, a fee,
+	 * shipping, price display and coupons), an address a lookup matched to a variant (see
+	 * TaxAreaLookup) gets that variant's rows. At each priority the variant has a row,
+	 * its row is used, as the row limited to the typed postcode and city was. Every other
+	 * row WooCommerce matched stays: a merchant's state-wide rate, or one limited to a ZIP
+	 * list, a wildcard or a city, at the other priorities.
+	 *
+	 * The location is not changed: the address WooCommerce taxes, and the one sent to
+	 * TaxJar, stay as typed. An address no lookup matched keeps what WooCommerce matched.
+	 *
+	 * @internal Hooked to woocommerce_find_rates.
+	 *
+	 * @param mixed $matched_tax_rates Rates WooCommerce matched, by rate id.
+	 * @param mixed $args              The location and tax class they were matched for.
+	 * @return mixed
+	 */
+	public function add_tax_area_rates( $matched_tax_rates, $args = array() ) {
+		if ( $this->adding_tax_area_rates || ! is_array( $matched_tax_rates ) || ! is_array( $args ) || ! $this->is_saving_rates_by_tax_area() ) {
+			return $matched_tax_rates;
+		}
+
+		$field   = static function ( $key ) use ( $args ) {
+			return isset( $args[ $key ] ) && is_scalar( $args[ $key ] ) ? (string) $args[ $key ] : '';
+		};
+		$address = Address::from_taxable_tuple( array( $field( 'country' ), $field( 'state' ), $field( 'postcode' ), $field( 'city' ) ) );
+
+		if ( 'US' !== $address->country() ) {
+			return $matched_tax_rates;
+		}
+
+		$this->adding_tax_area_rates = true;
+		try {
+			$entry = $this->get_tax_area_lookup()->get( $address );
+			if ( null === $entry ) {
+				return $matched_tax_rates;
+			}
+
+			$area_rows = $this->get_tax_area_rows( $address, $entry['label'], $field( 'tax_class' ) );
+			if ( empty( $area_rows ) ) {
+				return $matched_tax_rates;
+			}
+
+			$by_priority = array();
+			foreach ( $this->get_tax_rate_priorities( array_keys( $matched_tax_rates ) ) as $rate_id => $priority ) {
+				if ( ! isset( $area_rows[ $priority ] ) ) {
+					$by_priority[ $priority ] = array( $rate_id => $matched_tax_rates[ $rate_id ] );
+				}
+			}
+			foreach ( $area_rows as $priority => $row ) {
+				$by_priority[ $priority ] = $row;
+			}
+			ksort( $by_priority );
+
+			$rates = array();
+			foreach ( $by_priority as $row ) {
+				$rates += $row;
+			}
+
+			return $rates;
+		} finally {
+			$this->adding_tax_area_rates = false;
+		}
+	}
+
+	/**
+	 * A tax area variant's rows in a tax class, one per priority, as `WC_Tax::find_rates()` gives them.
+	 *
+	 * @param Address $address   The typed address, for its country and state.
+	 * @param string  $label     The variant's label.
+	 * @param string  $tax_class Tax class.
+	 * @return array<int, array> Priority => array( rate id => rate ).
+	 */
+	private function get_tax_area_rows( Address $address, $label, $tax_class ) {
+		$cache_key = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_tax_area_rows_' . md5( implode( '|', array( $address->country(), $address->state_compact(), $label, sanitize_title( $tax_class ) ) ) );
+		$rows      = wp_cache_get( $cache_key, 'taxes' );
+
+		if ( is_array( $rows ) ) {
+			return $rows;
+		}
+
+		$area = Address::from_options(
+			array(
+				'to_country' => $address->country(),
+				'to_state'   => $address->state(),
+				'to_city'    => $label,
+			)
+		);
+
+		$rows = array();
+		foreach ( $this->get_rates_scoped_to_address( $area, $tax_class ) as $row ) {
+			// The oldest row at a priority, as WooCommerce picks between equal rows.
+			if ( isset( $rows[ $row['tax_rate_priority'] ] ) ) {
+				continue;
+			}
+
+			$rows[ $row['tax_rate_priority'] ] = array(
+				$row['tax_rate_id'] => array(
+					'rate'     => (float) $row['tax_rate'],
+					'label'    => $row['tax_rate_name'],
+					'shipping' => $row['tax_rate_shipping'] ? 'yes' : 'no',
+					'compound' => ! empty( $row['tax_rate_compound'] ) ? 'yes' : 'no',
+				),
+			);
+		}
+
+		wp_cache_set( $cache_key, $rows, 'taxes' );
+
+		return $rows;
+	}
+
+	/**
+	 * The priorities of rate rows.
+	 *
+	 * @param int[] $rate_ids Rate ids.
+	 * @return array<int, int> Rate id => priority, in the order given.
+	 */
+	private function get_tax_rate_priorities( array $rate_ids ) {
+		global $wpdb;
+
+		$rate_ids = array_values( array_filter( array_map( 'absint', $rate_ids ) ) );
+		if ( empty( $rate_ids ) ) {
+			return array();
+		}
+
+		$cache_key  = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_tax_rate_priorities_' . md5( implode( ',', $rate_ids ) );
+		$priorities = wp_cache_get( $cache_key, 'taxes' );
+
+		if ( ! is_array( $priorities ) ) {
+			$placeholders = implode( ',', array_fill( 0, count( $rate_ids ), '%d' ) );
+
+			// WooCommerce has no API for several rows' priorities. Cached above, by the taxes cache prefix.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+			$results = $wpdb->get_results( $wpdb->prepare( "SELECT tax_rate_id, tax_rate_priority FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_id IN ( {$placeholders} )", $rate_ids ), ARRAY_A );
+
+			$priorities = array();
+			foreach ( is_array( $results ) ? $results : array() as $result ) {
+				$priorities[ (int) $result['tax_rate_id'] ] = (int) $result['tax_rate_priority'];
+			}
+
+			wp_cache_set( $cache_key, $priorities, 'taxes' );
+		}
+
+		$ordered = array();
+		foreach ( $rate_ids as $rate_id ) {
+			if ( isset( $priorities[ $rate_id ] ) ) {
+				$ordered[ $rate_id ] = $priorities[ $rate_id ];
+			}
+		}
+
+		return $ordered;
+	}
+
+	/**
+	 * Add the tools that merge saved rates by tax area to WooCommerce > Status > Tools.
+	 *
+	 * Only while rates are saved by tax area: merged rows would otherwise be saved again
+	 * per typed address by the next lookups.
+	 *
+	 * @internal Hooked to woocommerce_debug_tools.
+	 *
+	 * @param mixed $tools Tools.
+	 * @return mixed
+	 */
+	public function add_tax_area_tools( $tools ) {
+		if ( ! is_array( $tools ) || ! $this->is_saving_rates_by_tax_area() ) {
+			return $tools;
+		}
+
+		$tools['wc_connect_preview_tax_area_merge'] = array(
+			'name'     => __( 'Preview merging automated tax rates by tax area', 'woocommerce-services' ),
+			'button'   => __( 'Preview merge', 'woocommerce-services' ),
+			'desc'     => __( 'Lists how the automated tax rates saved for each postcode and city would be merged into one set per tax area. Nothing is changed.', 'woocommerce-services' ),
+			'callback' => array( $this, 'preview_tax_area_merge' ),
+		);
+
+		$tools['wc_connect_merge_tax_area_rates'] = array(
+			'name'     => __( 'Merge automated tax rates by tax area', 'woocommerce-services' ),
+			'button'   => __( 'Merge tax rates', 'woocommerce-services' ),
+			'desc'     => sprintf(
+				'<strong class="red">%1$s</strong> %2$s',
+				__( 'Note:', 'woocommerce-services' ),
+				__( 'Merges the automated tax rates saved for each postcode and city into one set per tax area, and deletes the rest. Run it at the start of a filing period, so that no tax report for the period lists a place on two lines. A CSV backup of all tax rates is saved first. To undo the merge, delete all tax rates and import the backup with Import CSV in WooCommerce > Settings > Tax. Rates you renamed or limited to other places are left as they are. Orders keep the taxes they were charged. Run the preview first.', 'woocommerce-services' )
+			),
+			'callback' => array( $this, 'merge_tax_area_rates' ),
+		);
+
+		return $tools;
+	}
+
+	/**
+	 * What merging saved rates by tax area would do. Changes nothing.
+	 *
+	 * @internal Callback of the WooCommerce > Status > Tools tool.
+	 *
+	 * @return string
+	 */
+	public function preview_tax_area_merge() {
+		return TaxAreaRates::format_report( $this->get_tax_area_rates()->merge( true ), 20, ' | ' );
+	}
+
+	/**
+	 * Merge saved rates by tax area.
+	 *
+	 * @internal Callback of the WooCommerce > Status > Tools tool.
+	 *
+	 * @return string
+	 */
+	public function merge_tax_area_rates() {
+		if ( ! $this->is_saving_rates_by_tax_area() ) {
+			return __( 'Nothing was changed: automated tax rates are not saved by tax area.', 'woocommerce-services' );
+		}
+
+		return TaxAreaRates::format_report( $this->get_tax_area_rates()->merge( false ), 20, ' | ' );
+	}
+
+	/**
+	 * Merge the automated tax rates saved for each postcode and city into one set per tax area.
+	 *
+	 * Run it at the start of a filing period, so that no tax report for the period lists a
+	 * place on two lines. Writes a CSV backup of all tax rates first, and changes nothing if
+	 * that fails. To undo the merge, delete all tax rates and import the backup with Import
+	 * CSV in WooCommerce > Settings > Tax. Rates renamed or limited to other places are left
+	 * as they are. Orders keep the taxes they were charged. Works only while the
+	 * wc_services_save_tax_rates_by_tax_area filter is on.
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--dry-run]
+	 * : List what would be merged, and change nothing.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp wc-services merge-tax-area-rates --dry-run
+	 *     wp wc-services merge-tax-area-rates
+	 *
+	 * @internal WP-CLI command.
+	 *
+	 * @param array $args       Positional arguments, none.
+	 * @param array $assoc_args Options.
+	 */
+	public function run_tax_area_merge_command( $args, $assoc_args ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- WP-CLI passes both.
+		if ( ! $this->is_saving_rates_by_tax_area() ) {
+			WP_CLI::error( 'Automated tax rates are not saved by tax area. Turn on the wc_services_save_tax_rates_by_tax_area filter first.' );
+		}
+
+		$report = $this->get_tax_area_rates()->merge( ! empty( $assoc_args['dry-run'] ) );
+
+		WP_CLI::log( TaxAreaRates::format_report( $report ) );
+
+		if ( false === $report['backed_up'] ) {
+			WP_CLI::error( 'Nothing was changed.' );
+		}
+
+		WP_CLI::success( $report['dry_run'] ? 'Dry run done.' : 'Merged.' );
 	}
 
 	/**
@@ -4927,17 +5490,23 @@ class WC_Connect_TaxJar_Integration {
 	 * which would update a row at that priority limited to exactly the address, such as
 	 * a merchant's own.
 	 *
+	 * The merge tool runs this for each set it merged (see TaxAreaRates::merge()), with the
+	 * set's priorities as the components.
+	 *
 	 * @param array  $location      Location in the `to_*` shape, as written.
 	 * @param string $tax_class     Tax class the components were written in.
 	 * @param int[]  $priorities    Priorities the components were written at.
 	 * @param array  $jurisdictions County and city names, for the row name.
+	 * @param bool   $dry_run       Only find the priorities, add nothing.
+	 * @return int[] The priorities a 0% row was added at, or would be in a dry run.
 	 */
-	private function shadow_unscoped_rates_above_components( $location, $tax_class, array $priorities, array $jurisdictions ) {
+	private function shadow_unscoped_rates_above_components( $location, $tax_class, array $priorities, array $jurisdictions, $dry_run = false ) {
 		$address   = $this->get_rate_table_address( $location, false );
 		$locations = $address->to_rate_table_locations();
+		$added     = array();
 
 		if ( '' === $locations['postcode'] && '' === $locations['city'] ) {
-			return;
+			return $added;
 		}
 
 		$matched = WC_Tax::find_rates( $address->to_find_rates_args( $tax_class ) );
@@ -4946,6 +5515,11 @@ class WC_Connect_TaxJar_Integration {
 			$row = WC_Tax::_get_tax_rate( $rate_id );
 
 			if ( ! $row || in_array( (int) $row['tax_rate_priority'], $priorities, true ) || $this->tax_rate_has_locations( $rate_id ) ) {
+				continue;
+			}
+
+			$added[] = (int) $row['tax_rate_priority'];
+			if ( $dry_run ) {
 				continue;
 			}
 
@@ -4967,6 +5541,8 @@ class WC_Connect_TaxJar_Integration {
 			WC_Tax::_update_tax_rate_postcodes( $shadow_id, $locations['postcode'] );
 			WC_Tax::_update_tax_rate_cities( $shadow_id, $locations['city'] );
 		}
+
+		return $added;
 	}
 
 	/**

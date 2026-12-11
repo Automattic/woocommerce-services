@@ -76,7 +76,9 @@ This plugin relies on the following external services:
 
 = 3.7.9 - 2026-xx-xx =
 * Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
 * Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of the tax rates.
 
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
