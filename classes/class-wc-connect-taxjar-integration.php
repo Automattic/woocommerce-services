@@ -4,6 +4,7 @@ use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\Address;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
+use Automattic\WCServices\Tax\SubscriptionTaxLineCorrection;
 use Automattic\WCServices\Tax\ProductTaxCodeList;
 use Automattic\WCServices\Tax\TaxClassCodeNotice;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
@@ -681,6 +682,12 @@ class WC_Connect_TaxJar_Integration {
 	);
 
 	/**
+	 * The taxes in TaxJar's answers a lookup writes a rate row for, as TaxJar names them
+	 * without "_tax_rate". See generate_itemized_tax_rate_name().
+	 */
+	private const LOOKUP_RATE_COMPONENTS = array( 'city', 'county', 'special', 'state_sales', 'state', 'country', 'gst', 'pst', 'qst' );
+
+	/**
 	 * WCS TaxJar integration constructor.
 	 *
 	 * @param WC_Connect_API_Client     $api_client          TaxJar API client.
@@ -997,6 +1004,17 @@ class WC_Connect_TaxJar_Integration {
 		// A subscription records its own recurring cart's lookup, not the main cart's.
 		add_action( 'woocommerce_checkout_create_subscription', Closure::fromCallable( array( $this, 'record_subscription_lookup_at_checkout' ) ), 10, 4 );
 		add_filter( 'wcs_renewal_order_created', Closure::fromCallable( array( $this, 'look_up_renewal_of_unanswered_subscription' ) ), 10, 2 );
+		// Take the $0 tax lines earlier lookups left on a subscription off it before it
+		// renews, so its renewal orders don't copy them. Guarded like the store address
+		// check above.
+		if ( class_exists( SubscriptionTaxLineCorrection::class ) ) {
+			( new SubscriptionTaxLineCorrection(
+				Closure::fromCallable( array( $this, 'is_lookup_tax_line' ) ),
+				Closure::fromCallable( array( $this, 'subscription_awaits_lookup' ) ),
+				Closure::fromCallable( array( $this, 'record_no_tax_charged_on_corrected_subscription' ) ),
+				Closure::fromCallable( array( $this, 'log_failure' ) )
+			) )->init();
+		}
 
 		add_filter( 'woocommerce_rate_label', array( $this, 'cleanup_tax_label' ) );
 		add_filter( 'woocommerce_cart_tax_totals', array( $this, 'aggregate_tax_totals' ), 10, 2 );
@@ -4738,7 +4756,7 @@ class WC_Connect_TaxJar_Integration {
 		// The exact names a lookup gives the components TaxJar returns here. A component
 		// missing from the list only leaves its row in place once it stops being returned.
 		$names = array();
-		foreach ( array( 'city', 'county', 'special', 'state_sales', 'state', 'country', 'gst', 'pst', 'qst' ) as $component ) {
+		foreach ( self::LOOKUP_RATE_COMPONENTS as $component ) {
 			$name = self::generate_itemized_tax_rate_name( $component . '_tax_rate', $address->country(), $jurisdictions );
 
 			// VAT rows are country-wide, never an address's own.
@@ -10046,6 +10064,147 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $renewal_order;
+	}
+
+	/**
+	 * Whether a subscription's tax line is of a rate row a TaxJar lookup wrote. See
+	 * SubscriptionTaxLineCorrection.
+	 *
+	 * Nothing stores which rows a lookup wrote, so a row is known by its name, as
+	 * remove_stale_components() knows it: a lookup gives each tax TaxJar answers a name
+	 * such as "NEW YORK NEW YORK : State Tax", and the 0% row beside a merchant's
+	 * state-wide rate a name that ends with "Manual Rate Nullified (Automated Taxes)".
+	 * When the row is still in the table it also has to be limited to a postcode or
+	 * city, as the rows a lookup writes are: a merchant's state-wide row named
+	 * "State Tax" is theirs. A lookup can delete a row its answers no longer name (see
+	 * remove_stale_components()); the tax line's own label is read then.
+	 *
+	 * "VAT" is never taken as a lookup's: a merchant's own VAT rows have that name too,
+	 * and a merchant's 0% rate can be a legal 0% rate, such as UK zero-rated food.
+	 *
+	 * @param mixed $tax_line A tax line of a subscription.
+	 * @return bool
+	 */
+	private function is_lookup_tax_line( $tax_line ) {
+		if ( ! $tax_line instanceof WC_Order_Item_Tax ) {
+			return false;
+		}
+
+		$row = WC_Tax::_get_tax_rate( $tax_line->get_rate_id() );
+		if ( is_array( $row ) ) {
+			return self::is_lookup_rate_name( (string) $row['tax_rate_name'] ) && $this->rate_row_is_limited_to_places( (int) $row['tax_rate_id'] );
+		}
+
+		return self::is_lookup_rate_name( (string) $tax_line->get_label() );
+	}
+
+	/**
+	 * Whether a rate row's name is one a lookup gives the rows it writes, in the site's
+	 * language or in English. See is_lookup_tax_line().
+	 *
+	 * The name was saved in the language of the request that wrote the row before rows
+	 * were named in the site's language (see get_rate_name_words()), so English, the
+	 * language most of those requests ran in, is taken too. Case does not matter: rows
+	 * outside the US are named in upper case.
+	 *
+	 * @param string $name Rate row name, or a tax line's label.
+	 * @return bool
+	 */
+	private static function is_lookup_rate_name( $name ) {
+		$words = self::get_rate_name_words();
+
+		foreach ( array_unique( array( $words['nullified'], 'Manual Rate Nullified (Automated Taxes)' ) ) as $label ) {
+			if ( '' !== $label && substr( $name, -strlen( $label ) ) === $label ) {
+				return true;
+			}
+		}
+
+		// A US row's name starts with its county and city: "NEW YORK NEW YORK : State Tax".
+		$parts = explode( ' : ', $name );
+		$tax   = trim( (string) end( $parts ) );
+
+		foreach ( self::LOOKUP_RATE_COMPONENTS as $component ) {
+			foreach ( array_unique( array( $words['tax'], 'Tax' ) ) as $word ) {
+				if ( 0 === strcasecmp( $tax, ucwords( str_replace( '_', ' ', $component ) ) . ' ' . $word ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a rate row is limited to a postcode or a city, as the rows a lookup writes are.
+	 *
+	 * @param int $rate_id Rate row id.
+	 * @return bool
+	 */
+	private function rate_row_is_limited_to_places( $rate_id ) {
+		global $wpdb;
+
+		// WooCommerce has no API that reads a row's locations. Not cached: a lookup in the
+		// same request can change them.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$places = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(*) FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id = %d AND location_type IN ( 'postcode', 'city' )",
+				$rate_id
+			)
+		);
+
+		return 0 < (int) $places;
+	}
+
+	/**
+	 * Whether the tax service did not answer a subscription's last lookup, so that its
+	 * renewal asks TaxJar for it (see look_up_renewal_of_unanswered_subscription()).
+	 * SubscriptionTaxLineCorrection leaves such a subscription alone.
+	 *
+	 * @param mixed $subscription The subscription.
+	 * @return bool
+	 */
+	private function subscription_awaits_lookup( $subscription ) {
+		return $subscription instanceof WC_Order && $this->order_records_unanswered_lookup( $subscription );
+	}
+
+	/**
+	 * Record "no tax charged" on a subscription SubscriptionTaxLineCorrection left with no
+	 * tax lines, and on the renewal order being created from it.
+	 *
+	 * Its $0 tax lines said the same: on a recalculation that changes nothing, they kept
+	 * it at no tax where the store's saved rates would tax it. The renewal order copied
+	 * the subscription's meta before its items, so it gets the record here too. An edit
+	 * that changes what the tax is based on still asks TaxJar, as on any order that is
+	 * not locked (see order_needs_tax_lookup()).
+	 *
+	 * Not when the tax service did not answer the subscription's last lookup: its tax is
+	 * not known (see subscription_awaits_lookup()).
+	 *
+	 * @param mixed $subscription The subscription.
+	 * @param mixed $renewal      The renewal order being created, or null.
+	 */
+	private function record_no_tax_charged_on_corrected_subscription( $subscription, $renewal = null ) {
+		if ( ! $subscription instanceof WC_Order || $subscription->get_taxes() || $this->order_records_unanswered_lookup( $subscription ) ) {
+			return;
+		}
+
+		$subscription->update_meta_data( self::NO_TAX_CHARGED_META_KEY, 'yes' );
+		$subscription->save_meta_data();
+
+		if ( $renewal instanceof WC_Order && $renewal->get_id() && ! $renewal->get_taxes() ) {
+			$renewal->update_meta_data( self::NO_TAX_CHARGED_META_KEY, 'yes' );
+			$renewal->save_meta_data();
+		}
+	}
+
+	/**
+	 * Log a failure, whether or not logging is on.
+	 *
+	 * @param mixed $message Message.
+	 */
+	private function log_failure( $message ) {
+		$this->logger->log( is_scalar( $message ) ? (string) $message : wp_json_encode( $message ), 'WCS Tax', true );
 	}
 
 	/**
