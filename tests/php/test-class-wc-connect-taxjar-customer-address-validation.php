@@ -1,0 +1,791 @@
+<?php
+/**
+ * Tests for the customer address check before a TaxJar lookup (WOOTAX-315).
+ *
+ * @package WooCommerce\Tests
+ */
+
+use Automattic\WCServices\Tax\CustomerAddressValidator;
+use Automattic\WCServices\Tax\OrderTaxAddress;
+use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
+use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use Automattic\WooCommerce\Utilities\OrderUtil;
+
+/**
+ * Class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation
+ *
+ * The store is in Denver, CO. The customer types 1000 Railroad Ave N, Dolores, CO with
+ * an invented ZIP+4, 81323-2100. TaxJar's address validation knows the address as
+ * 81323-9733, which is in town (WOOTAX-315's measurements). The tax lookup must send
+ * the checked address; the order, and the rate rows WooCommerce looks up, keep the
+ * typed one.
+ */
+class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test_Case {
+
+	/**
+	 * Integration under test.
+	 *
+	 * @var WC_Connect_TaxJar_Integration
+	 */
+	private $integration;
+
+	/**
+	 * Requests sent to the fake proxy: path and decoded body.
+	 *
+	 * @var array[]
+	 */
+	private $requests = array();
+
+	/**
+	 * What the fake address validation answers: 'match', 'cortez' (one match in another
+	 * ZIP-5), 'not_found' or 'down'.
+	 *
+	 * @var string
+	 */
+	private $validation = 'match';
+
+	/**
+	 * Product used for the lines.
+	 *
+	 * @var WC_Product
+	 */
+	private $product;
+
+	/**
+	 * The HPOS setting before use_hpos() changed it, or null when it did not.
+	 *
+	 * @var mixed
+	 */
+	private $hpos_option = null;
+
+	/**
+	 * The HPOS sync setting before use_posts_with_sync() changed it, or null when it did not.
+	 *
+	 * @var mixed
+	 */
+	private $sync_option = null;
+
+	/**
+	 * Load the integration's dependencies.
+	 */
+	public static function set_up_before_class() {
+		parent::set_up_before_class();
+		require_once __DIR__ . '/../../classes/class-wc-connect-taxjar-integration.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-api-client.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-logger.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-tracks.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-custom-surcharge.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-functions.php';
+	}
+
+	/**
+	 * Enable automated taxes against a fake TaxJar, with the customer address check on.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		// The suite turns the check off (tests/php/bootstrap.php); these tests are about it.
+		remove_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_tax_based_on', 'shipping' );
+		update_option( 'woocommerce_default_country', 'US:CO' );
+		update_option( 'woocommerce_store_address', '1437 Bannock St' );
+		update_option( 'woocommerce_store_city', 'Denver' );
+		update_option( 'woocommerce_store_postcode', '80202' );
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
+		WC()->customer->set_is_vat_exempt( false );
+
+		$this->requests   = array();
+		$this->validation = 'match';
+
+		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
+		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_proxy' ) );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$tracks = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
+
+		$this->integration = new WC_Connect_TaxJar_Integration( $api_client, $logger, 'https://example.com', $tracks );
+		$this->integration->init();
+
+		$this->product = WC_Helper_Product::create_simple_product();
+		$this->product->set_regular_price( 100 );
+		$this->product->save();
+	}
+
+	/**
+	 * Remove the fixture rows, caches and options.
+	 */
+	public function tear_down() {
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%tj_tax_%' OR option_name LIKE '_transient%wcs_tax_addr_%'" );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+		wp_cache_flush();
+
+		$this->product->delete( true );
+
+		if ( null !== $this->hpos_option ) {
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $this->hpos_option );
+			$this->hpos_option = null;
+		}
+
+		if ( null !== $this->sync_option ) {
+			update_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, $this->sync_option );
+			$this->sync_option = null;
+		}
+
+		foreach ( array( 'woocommerce_calc_taxes', 'woocommerce_tax_based_on', 'woocommerce_store_address', 'woocommerce_store_city', 'woocommerce_store_postcode', WC_Connect_TaxJar_Integration::OPTION_NAME ) as $option ) {
+			delete_option( $option );
+		}
+
+		parent::tear_down();
+	}
+
+	/**
+	 * Fake Connect proxy: address validation and tax lookups.
+	 *
+	 * @param string $path Proxy path.
+	 * @param array  $args Request args.
+	 * @return array|WP_Error
+	 */
+	public function fake_proxy( $path, $args ) {
+		$body             = json_decode( $args['body'], true );
+		$this->requests[] = array(
+			'path' => $path,
+			'body' => $body,
+		);
+
+		if ( 'taxjar/v2/addresses/validate' === $path ) {
+			if ( 'down' === $this->validation ) {
+				return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+			}
+
+			if ( 'not_found' === $this->validation ) {
+				return self::response(
+					404,
+					array(
+						'detail' => 'Resource can not be found',
+						'status' => 404,
+						'error'  => 'Not Found',
+					)
+				);
+			}
+
+			$match = 'cortez' === $this->validation
+				? array(
+					'zip'     => '81321-2924',
+					'street'  => '1000 Railroad Ave N',
+					'state'   => 'CO',
+					'country' => 'US',
+					'city'    => 'Cortez',
+				)
+				: array(
+					'zip'     => '81323-9733',
+					'street'  => '1000 Railroad Ave N',
+					'state'   => 'CO',
+					'country' => 'US',
+					'city'    => 'Dolores',
+				);
+
+			return self::response( 200, array( 'addresses' => array( $match ) ) );
+		}
+
+		// The tax lookup: 7.3% in town (the checked ZIP+4), 6.8% in Cortez (ZIP 81321),
+		// 3.3% for anything else.
+		if ( '81323-9733' === $body['to_zip'] ) {
+			$rate = 0.073;
+		} elseif ( 0 === strpos( $body['to_zip'], '81321' ) ) {
+			$rate = 0.068;
+		} else {
+			$rate = 0.033;
+		}
+		$lines = array();
+		foreach ( $body['line_items'] ?? array() as $line_item ) {
+			$lines[] = array(
+				'id'                   => $line_item['id'],
+				'taxable_amount'       => (float) $line_item['unit_price'],
+				'combined_tax_rate'    => $rate,
+				'state_sales_tax_rate' => $rate,
+			);
+		}
+
+		return self::response(
+			200,
+			array(
+				'tax' => array(
+					'rate'            => $rate,
+					'has_nexus'       => true,
+					'freight_taxable' => false,
+					'jurisdictions'   => array(
+						'country' => 'US',
+						'state'   => 'CO',
+						'county'  => 'MONTEZUMA',
+						'city'    => 'DOLORES',
+					),
+					'breakdown'       => array( 'line_items' => $lines ),
+				),
+			)
+		);
+	}
+
+	/**
+	 * A response shaped like WC_Connect_API_Client::proxy_request()'s.
+	 *
+	 * @param int   $code HTTP status.
+	 * @param array $body Body.
+	 * @return array
+	 */
+	private static function response( $code, array $body ) {
+		return array(
+			'response' => array( 'code' => $code ),
+			'body'     => wp_json_encode( $body ),
+		);
+	}
+
+	/**
+	 * Requests sent to one proxy path.
+	 *
+	 * @param string $endpoint 'validate' or 'taxes'.
+	 * @return array[] Decoded bodies.
+	 */
+	private function sent( $endpoint ) {
+		$path = 'validate' === $endpoint ? 'taxjar/v2/addresses/validate' : 'taxjar/v2/taxes';
+
+		return array_values( wp_list_pluck( wp_list_filter( $this->requests, array( 'path' => $path ) ), 'body' ) );
+	}
+
+	/**
+	 * Look up the tax on the product at an address, as checkout does.
+	 *
+	 * @param array $overrides Address fields to change, in calculate_tax()'s to_* shape.
+	 * @return array|false calculate_tax() result.
+	 */
+	private function look_up( array $overrides = array() ) {
+		return $this->integration->calculate_tax(
+			array_merge(
+				array(
+					'to_country'      => 'US',
+					'to_state'        => 'CO',
+					'to_zip'          => '81323-2100',
+					'to_city'         => 'Dolores',
+					'to_street'       => '1000 Railroad Ave N',
+					'shipping_amount' => 0,
+					'line_items'      => array(
+						array(
+							'id'               => $this->product->get_id() . '-abc-0',
+							'quantity'         => 1,
+							'product_tax_code' => '',
+							'unit_price'       => 100.0,
+							'discount'         => 0,
+						),
+					),
+				),
+				$overrides
+			)
+		);
+	}
+
+	/**
+	 * An unpaid order to the typed address, with the product.
+	 *
+	 * @param string $street Street of both addresses.
+	 * @return WC_Order
+	 */
+	private function create_order( $street = '1000 Railroad Ave N' ) {
+		$address = array(
+			'country'   => 'US',
+			'state'     => 'CO',
+			'postcode'  => '81323-2100',
+			'city'      => 'Dolores',
+			'address_1' => $street,
+		);
+
+		$order = wc_create_order( array( 'status' => 'on-hold' ) );
+		$order->set_address( $address, 'billing' );
+		$order->set_address( $address, 'shipping' );
+		$order->add_product( $this->product, 1 );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * Press Recalculate on the order screen for an order, with its saved address posted.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function recalculate( WC_Order $order ) {
+		$saved = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test fixture; saved and restored.
+		$_POST = array(
+			'country'  => $order->get_shipping_country(),
+			'state'    => $order->get_shipping_state(),
+			'postcode' => $order->get_shipping_postcode(),
+			'city'     => $order->get_shipping_city(),
+			'street'   => $order->get_shipping_address_1(),
+		);
+
+		try {
+			$this->integration->calculate_backend_totals( $order->get_id() );
+		} finally {
+			$_POST = $saved;
+		}
+	}
+
+	/**
+	 * Forget what this request remembers, as in a later request: the integration's
+	 * validator, with its in-request results, and the orders created in this request.
+	 */
+	private function forget_request_memory() {
+		$validator = new ReflectionProperty( $this->integration, 'customer_address_validator' );
+		$validator->setAccessible( true );
+		$validator->setValue( $this->integration, null );
+
+		foreach ( array( 'orders_created_in_request', 'order_items_created_in_request' ) as $name ) {
+			$property = new ReflectionProperty( $this->integration, $name );
+			$property->setAccessible( true );
+			$property->setValue(
+				$this->integration,
+				array(
+					'objects' => array(),
+					'ids'     => array(),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Store orders in the HPOS tables for this test; tear_down() restores the setting.
+	 */
+	private function use_hpos() {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			return;
+		}
+
+		$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+
+		$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+		if ( ! $synchronizer->check_orders_table_exists() ) {
+			$synchronizer->create_database_tables();
+		}
+
+		update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, 'yes' );
+		$this->assertTrue( OrderUtil::custom_orders_table_usage_is_enabled() );
+	}
+
+	/**
+	 * Store orders in the posts tables with HPOS sync on, so each order save copies the
+	 * order to the HPOS tables, for this test; tear_down() restores the settings.
+	 */
+	private function use_posts_with_sync() {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+		if ( ! $synchronizer->check_orders_table_exists() ) {
+			$synchronizer->create_database_tables();
+		}
+
+		$this->sync_option = get_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, false );
+		update_option( DataSynchronizer::ORDERS_DATA_SYNC_ENABLED_OPTION, 'yes' );
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, 'no' );
+		}
+
+		$this->assertFalse( OrderUtil::custom_orders_table_usage_is_enabled() );
+		$this->assertTrue( $synchronizer->data_sync_is_enabled() );
+	}
+
+	/**
+	 * The kept address rows of an order in the HPOS meta table.
+	 *
+	 * @param int $order_id Order ID.
+	 * @return string[] Meta values.
+	 */
+	private function hpos_meta_rows( $order_id ) {
+		global $wpdb;
+
+		return $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT meta_value FROM {$wpdb->prefix}wc_orders_meta WHERE order_id = %d AND meta_key = %s",
+				$order_id,
+				OrderTaxAddress::META_KEY
+			)
+		);
+	}
+
+	// -------------------------------------------------------------------------
+	// Checkout lookups
+	// -------------------------------------------------------------------------
+
+	/**
+	 * @testdox The tax lookup sends the address TaxJar's address validation checked, and is taxed in town.
+	 */
+	public function test_lookup_sends_checked_address() {
+		$taxes = $this->look_up();
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-2100', $this->sent( 'validate' )[0]['zip'], 'the typed address is checked' );
+
+		$taxes_sent = $this->sent( 'taxes' );
+		$this->assertCount( 1, $taxes_sent );
+		$this->assertSame( '81323-9733', $taxes_sent[0]['to_zip'] );
+		$this->assertSame( 'Dolores', $taxes_sent[0]['to_city'] );
+		$this->assertSame( '1000 Railroad Ave N', $taxes_sent[0]['to_street'] );
+		$this->assertSame( 'CO', $taxes_sent[0]['to_state'] );
+		$this->assertEqualsWithDelta( 0.073, (float) $taxes['tax_rate'], 0.00001 );
+	}
+
+	/**
+	 * @testdox The rate rows stay under the typed address, where WooCommerce looks them up.
+	 */
+	public function test_rate_rows_stay_on_typed_address() {
+		$this->look_up();
+
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CO',
+				'postcode'  => '81323-2100',
+				'city'      => 'DOLORES',
+				'tax_class' => '',
+			)
+		);
+
+		$this->assertNotEmpty( $rates );
+		$this->assertEqualsWithDelta( 7.3, (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 0.0001 );
+	}
+
+	/**
+	 * @testdox A cart totalled again sends the address to validation only once.
+	 */
+	public function test_address_is_checked_once() {
+		$this->look_up();
+		$this->look_up();
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox With no match, the typed address is sent, as before.
+	 */
+	public function test_no_match_sends_typed_address() {
+		$this->validation = 'not_found';
+
+		$this->look_up();
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox A match in another ZIP-5 is not used: the typed address is sent, and the typed ZIP's rate rows keep its own rate.
+	 */
+	public function test_match_in_other_zip5_sends_typed_address() {
+		// Cezary's mock on services#3126: 81323 Dolores answered with 81321 Cortez.
+		$this->validation = 'cortez';
+
+		$taxes = $this->look_up();
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$taxes_sent = $this->sent( 'taxes' );
+		$this->assertCount( 1, $taxes_sent );
+		$this->assertSame( '81323-2100', $taxes_sent[0]['to_zip'] );
+		$this->assertSame( 'Dolores', $taxes_sent[0]['to_city'] );
+		$this->assertEqualsWithDelta( 0.033, (float) $taxes['tax_rate'], 0.00001, 'not taxed at Cortez\'s rate' );
+
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CO',
+				'postcode'  => '81323-2100',
+				'city'      => 'DOLORES',
+				'tax_class' => '',
+			)
+		);
+		$this->assertEqualsWithDelta( 3.3, (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 0.0001, 'the rate rows of 81323 don\'t hold Cortez\'s rate' );
+	}
+
+	/**
+	 * @testdox When the check fails, the lookup still runs with the typed address, and later lookups don't wait on another check.
+	 */
+	public function test_failed_check_never_blocks_lookup() {
+		$this->validation = 'down';
+
+		$taxes = $this->look_up();
+		$this->look_up( array( 'to_street' => '18680 Highway 145' ) );
+
+		$this->assertIsArray( $taxes );
+		$this->assertCount( 1, $this->sent( 'validate' ), 'checks pause after a failure' );
+		$this->assertCount( 2, $this->sent( 'taxes' ) );
+		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox An address in a state without nexus is neither checked nor looked up.
+	 */
+	public function test_out_of_state_address_is_not_checked() {
+		$this->look_up(
+			array(
+				'to_state' => 'UT',
+				'to_zip'   => '84101',
+				'to_city'  => 'Salt Lake City',
+			)
+		);
+
+		$this->assertSame( array(), $this->requests );
+	}
+
+	/**
+	 * @testdox An address without a street, like the cart's shipping estimate, is looked up as typed without a check.
+	 */
+	public function test_address_without_street_is_not_checked() {
+		$this->look_up( array( 'to_street' => '' ) );
+
+		$this->assertCount( 0, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox The filter turns the check off.
+	 */
+	public function test_filter_turns_check_off() {
+		add_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+
+		$this->look_up();
+
+		$this->assertCount( 0, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	// -------------------------------------------------------------------------
+	// Orders
+	// -------------------------------------------------------------------------
+
+	/**
+	 * The two checkout hooks: the classic checkout and the block (Store API) checkout.
+	 *
+	 * @return array[]
+	 */
+	public function provide_checkout_hooks() {
+		return array(
+			'classic checkout' => array( 'woocommerce_checkout_order_created' ),
+			'block checkout'   => array( 'woocommerce_store_api_checkout_order_processed' ),
+		);
+	}
+
+	/**
+	 * @testdox A new order keeps the address checked during its checkout, without another check ($hook).
+	 * @dataProvider provide_checkout_hooks
+	 *
+	 * @param string $hook Checkout hook.
+	 */
+	public function test_checkout_order_keeps_checked_address( $hook ) {
+		$this->look_up();
+		$this->requests = array();
+
+		$order = $this->create_order();
+		do_action( $hook, $order );
+
+		$this->assertSame( array(), $this->requests, 'keeping it sends nothing' );
+		$saved = wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY );
+		$this->assertSame( '81323-9733', $saved['address']['zip'] );
+		$this->assertSame( '81323-2100', wc_get_order( $order->get_id() )->get_shipping_postcode(), 'the order keeps the typed address' );
+	}
+
+	/**
+	 * @testdox A new order whose address was not checked at checkout keeps nothing and sends nothing.
+	 */
+	public function test_checkout_order_without_check_keeps_nothing() {
+		$order = $this->create_order();
+		do_action( 'woocommerce_store_api_checkout_order_processed', $order );
+
+		$this->assertSame( array(), $this->requests );
+		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
+	}
+
+	/**
+	 * @testdox Recalculate uses the address the order keeps, without a check, even after the shared cache is gone.
+	 */
+	public function test_recalculate_uses_kept_address() {
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%wcs_tax_addr_%' OR option_name LIKE '_transient%tj_tax_%'" );
+		wp_cache_flush();
+		$this->validation = 'down';
+		$this->requests   = array();
+
+		// As in a later request: nothing remembered in memory.
+		$tracks     = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
+		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
+		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_proxy' ) );
+		$logger            = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$this->integration = new WC_Connect_TaxJar_Integration( $api_client, $logger, 'https://example.com', $tracks );
+
+		$this->recalculate( wc_get_order( $order->get_id() ) );
+
+		$this->assertCount( 0, $this->sent( 'validate' ) );
+		$this->assertCount( 1, $this->sent( 'taxes' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox Recalculate after the order's address changed checks the new address and replaces what the order keeps.
+	 */
+	public function test_recalculate_after_address_change_checks_again() {
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+		$this->requests = array();
+
+		$order = wc_get_order( $order->get_id() );
+		$order->set_shipping_address_1( '1000 Railroad Avenue North' );
+		$order->save();
+
+		$this->recalculate( $order );
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$this->assertSame( '1000 Railroad Avenue North', $this->sent( 'validate' )[0]['street'] );
+		$saved = wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY );
+		$this->assertSame( CustomerAddressValidator::fingerprint( Automattic\WCServices\Tax\Address::from_order( $order, 'shipping' ) ), $saved['for'] );
+	}
+
+	/**
+	 * @testdox An order edit that looks up the tax uses the address the order keeps, without a check, even after the shared cache is gone and with TaxJar's check down.
+	 */
+	public function test_order_edit_uses_kept_address() {
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%wcs_tax_addr_%' OR option_name LIKE '_transient%tj_tax_%'" );
+		wp_cache_flush();
+		$this->forget_request_memory();
+		$this->validation = 'down';
+		$this->requests   = array();
+
+		// A REST update or an edit on the order screen that retypes the street in capitals:
+		// the order's address changed, so TaxJar is asked (lookup_order_taxes()), but it is
+		// the same address for the check.
+		$order = wc_get_order( $order->get_id() );
+		$order->set_shipping_address_1( '1000 RAILROAD AVE N' );
+		$order->save();
+		$order->calculate_totals();
+
+		$this->assertCount( 0, $this->sent( 'validate' ) );
+		$this->assertCount( 1, $this->sent( 'taxes' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
+		$this->assertEqualsWithDelta( 7.3, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox A paid order's tax is locked: Recalculate neither checks its address nor looks it up.
+	 */
+	public function test_locked_order_is_not_checked() {
+		$order = $this->create_order();
+		$order->set_date_paid( time() );
+		$order->save();
+
+		$this->recalculate( $order );
+
+		$this->assertSame( array(), $this->requests );
+	}
+
+	/**
+	 * @testdox With HPOS, keeping the checked address on a saved order saves only the meta: the order's save hooks don't run.
+	 */
+	public function test_keeping_checked_address_saves_only_meta_with_hpos() {
+		$this->use_hpos();
+
+		$order = $this->create_order();
+		// HPOS adds its whole-order save only when the order was not modified this second.
+		$order->set_date_modified( time() - HOUR_IN_SECONDS );
+		$order->save();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( 'Automattic\\WooCommerce\\Internal\\DataStores\\Orders\\OrdersTableDataStore', $order->get_data_store()->get_current_class_name() );
+
+		$result = array(
+			'for'        => CustomerAddressValidator::fingerprint( Automattic\WCServices\Tax\Address::from_order( $order, 'shipping' ) ),
+			'address'    => null,
+			'checked_at' => time(),
+		);
+		$saves  = did_action( 'woocommerce_update_order' );
+
+		OrderTaxAddress::save( $order, $result );
+
+		$this->assertSame( $saves, did_action( 'woocommerce_update_order' ) );
+		$this->assertSame( $result, wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
+	}
+
+	/**
+	 * The personal data erasers: WooCommerce's for orders, and Subscriptions' for
+	 * subscriptions. Subscriptions copies order meta to the subscription, and its
+	 * eraser fires its own action.
+	 *
+	 * @return array[]
+	 */
+	public function provide_erasers() {
+		return array(
+			'order'        => array( 'woocommerce_privacy_remove_order_personal_data' ),
+			'subscription' => array( 'woocommerce_privacy_remove_subscription_personal_data' ),
+		);
+	}
+
+	/**
+	 * @testdox Erasing the personal data removes the address the order keeps, and the cached check of that address ($action).
+	 * @dataProvider provide_erasers
+	 *
+	 * @param string $action Eraser action.
+	 */
+	public function test_personal_data_eraser_removes_kept_address( $action ) {
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+		$kept = wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY );
+		$this->assertNotSame( '', $kept );
+		$this->assertNotFalse( get_transient( CustomerAddressValidator::CACHE_PREFIX . $kept['for'] ) );
+
+		do_action( $action, wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( OrderTaxAddress::META_KEY ) );
+		$this->assertFalse( get_transient( CustomerAddressValidator::CACHE_PREFIX . $kept['for'] ) );
+	}
+
+	/**
+	 * @testdox On posts storage with HPOS sync on, erasing the personal data removes the kept address from the posts and the HPOS tables ($action).
+	 * @dataProvider provide_erasers
+	 *
+	 * @param string $action Eraser action.
+	 */
+	public function test_personal_data_eraser_removes_kept_address_from_synced_hpos_copy( $action ) {
+		$this->use_posts_with_sync();
+
+		$this->look_up();
+		$order = $this->create_order();
+		do_action( 'woocommerce_checkout_order_created', $order );
+		// A later save of the order, such as its payment, copies the kept address to the HPOS tables.
+		wc_get_order( $order->get_id() )->save();
+		$this->assertNotSame( '', get_post_meta( $order->get_id(), OrderTaxAddress::META_KEY, true ) );
+		$this->assertCount( 1, $this->hpos_meta_rows( $order->get_id() ), 'the HPOS copy holds the kept address' );
+
+		// As the erasers do: they save the erased order, then fire the action.
+		$erased = wc_get_order( $order->get_id() );
+		$erased->save();
+		do_action( $action, $erased );
+
+		$this->assertSame( '', get_post_meta( $order->get_id(), OrderTaxAddress::META_KEY, true ), 'posts copy' );
+		$this->assertSame( array(), $this->hpos_meta_rows( $order->get_id() ), 'HPOS copy' );
+	}
+}

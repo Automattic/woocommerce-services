@@ -74,6 +74,10 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
+= 3.7.9 - 2026-xx-xx =
+* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
+* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
+
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
