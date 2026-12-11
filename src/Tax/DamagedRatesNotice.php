@@ -1,0 +1,346 @@
+<?php
+/**
+ * Warns store managers about tax rate rows that an earlier tax lookup may have damaged.
+ *
+ * From 3.2.0 until 3.7.1 (WOOTAX-342), a lookup could reuse a merchant's rate that covers a whole
+ * state for one town: it renamed the row after the town's taxes ("WAYNE DETROIT : City
+ * Tax") and set its rate, often to 0%, but left it covering the whole state. Such a row
+ * still taxes every order from that state the rate table decides, which is every order
+ * the tax service does not answer for. That fix stopped new damage. It did not repair
+ * rows already damaged, and the merchant's old rate cannot be read from them.
+ *
+ * So this only tells the merchant, on the Tax settings screen, and sends them to support.
+ * It changes no rate. A row is flagged only when all of these hold: its rate is 0%, it
+ * has no ZIP code or city, it is named the way a lookup names a US tax (county and city,
+ * " : ", the tax), and it is at a priority a lookup writes (1 to 4). A merchant's own 0%
+ * row fails the name test.
+ *
+ * The result is stored, and checked again when a rate row changes or after a day. The
+ * check reads the rate table only: it makes no tax lookups.
+ *
+ * @internal Not part of the public API; may change without notice.
+ *
+ * @package Automattic/WCServices
+ */
+
+namespace Automattic\WCServices\Tax;
+
+use WC_Tax;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Admin notice for tax rate rows that look damaged by an earlier tax lookup.
+ */
+final class DamagedRatesNotice {
+
+	/**
+	 * Option that holds the stored result and the dismissed rows, site-scoped.
+	 */
+	const OPTION_NAME = 'wc_connect_taxes_damaged_rates';
+
+	/**
+	 * Admin-post action that dismisses the notice for the rows it lists.
+	 */
+	const DISMISS_ACTION = 'wc_connect_dismiss_damaged_rates';
+
+	/**
+	 * How long a stored result is used before the rows are checked again, in seconds.
+	 *
+	 * Rate row changes check again at once. This catches changes made without WooCommerce's
+	 * functions, such as an import straight into the database.
+	 */
+	const RECHECK_AFTER = DAY_IN_SECONDS;
+
+	/**
+	 * How many rows the notice lists.
+	 */
+	const LISTED_ROWS = 10;
+
+	/**
+	 * The priorities a lookup writes a US tax at: City 1, County 2, Special 3, State 4.
+	 */
+	const LOOKUP_PRIORITIES = array( 1, 2, 3, 4 );
+
+	/**
+	 * Where support is contacted.
+	 */
+	const SUPPORT_URL = 'https://woocommerce.com/my-account/contact-support/';
+
+	/**
+	 * Register hooks.
+	 */
+	public function init() {
+		add_action( 'admin_notices', array( $this, 'render' ) );
+		add_action( 'admin_post_' . self::DISMISS_ACTION, array( $this, 'handle_dismiss' ) );
+
+		add_action( 'woocommerce_tax_rate_added', array( $this, 'forget' ) );
+		add_action( 'woocommerce_tax_rate_updated', array( $this, 'forget' ) );
+		add_action( 'woocommerce_tax_rate_deleted', array( $this, 'forget' ) );
+		// The rate table on the Tax settings screen saves a ZIP code or city change with no
+		// tax rate hook. This runs before WooCommerce's handler, which ends the request.
+		add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', array( $this, 'forget' ), 1 );
+	}
+
+	/**
+	 * The rows that look damaged, oldest first, from the stored result when it is current.
+	 *
+	 * @return array[] Each with id, name, country, state, class and priority.
+	 */
+	public function get_damaged_rows() {
+		$stored = $this->get_stored();
+
+		if ( null !== $stored['rows'] && $stored['checked_at'] > time() - self::RECHECK_AFTER ) {
+			return $stored['rows'];
+		}
+
+		$stored['rows']       = self::find_damaged_rows();
+		$stored['checked_at'] = time();
+
+		update_option( self::OPTION_NAME, $stored, false );
+
+		return $stored['rows'];
+	}
+
+	/**
+	 * Read the rate table for rows that look damaged. Not stored.
+	 *
+	 * @return array[] Each with id, name, country, state, class and priority.
+	 */
+	public static function find_damaged_rows() {
+		global $wpdb;
+
+		// WooCommerce has no API that finds rows without locations. Run only when the stored
+		// result is out of date, see get_damaged_rows().
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read only; the result is stored in an option.
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate_country, rates.tax_rate_state, rates.tax_rate_class, rates.tax_rate_priority, rates.tax_rate
+				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
+				WHERE rates.tax_rate_country IN ( 'US', '' )
+				AND rates.tax_rate_priority BETWEEN %d AND %d
+				AND rates.tax_rate_name LIKE %s
+				AND NOT EXISTS ( SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS locations WHERE locations.tax_rate_id = rates.tax_rate_id )
+				ORDER BY rates.tax_rate_id",
+				min( self::LOOKUP_PRIORITIES ),
+				max( self::LOOKUP_PRIORITIES ),
+				'%' . $wpdb->esc_like( ' : ' ) . '%'
+			),
+			ARRAY_A
+		);
+
+		$rows = array();
+		foreach ( is_array( $results ) ? $results : array() as $result ) {
+			if ( 0.0 !== (float) $result['tax_rate'] || ! self::is_lookup_name( (string) $result['tax_rate_name'] ) ) {
+				continue;
+			}
+
+			$rows[] = array(
+				'id'       => (int) $result['tax_rate_id'],
+				'name'     => (string) $result['tax_rate_name'],
+				'country'  => (string) $result['tax_rate_country'],
+				'state'    => (string) $result['tax_rate_state'],
+				'class'    => (string) $result['tax_rate_class'],
+				'priority' => (int) $result['tax_rate_priority'],
+			);
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Is this the name a lookup gives a US tax's row?
+	 *
+	 * "<COUNTY> <CITY> : <Tax> <word>", where Tax is City, County, Special or State Sales
+	 * (never translated) and the last word is "Tax" in the site's language. Before WOOTAX-274
+	 * County Tax had only the county before " : ", which this also matches. Rows named
+	 * before 3.2.0, or State Sales Tax rows from before WOOTAX-274, have no county or city
+	 * and are not matched: a merchant could have named a row that way.
+	 *
+	 * @param string $name Row name.
+	 * @return bool
+	 */
+	private static function is_lookup_name( $name ) {
+		return 1 === preg_match( '/^\S.* : (City|County|Special|State Sales) \S+$/u', $name );
+	}
+
+	/**
+	 * Drop the stored result, so the rows are checked again when next needed.
+	 *
+	 * Dismissed rows stay dismissed. Writes only when there is a result to drop: lookups
+	 * change rate rows on many orders.
+	 */
+	public function forget() {
+		$stored = $this->get_stored();
+
+		if ( null === $stored['rows'] ) {
+			return;
+		}
+
+		$stored['rows'] = null;
+		update_option( self::OPTION_NAME, $stored, false );
+	}
+
+	/**
+	 * Hide the notice for the rows it lists now. A row flagged later shows it again.
+	 */
+	public function dismiss() {
+		$ids                 = array_map( 'intval', wp_list_pluck( $this->get_damaged_rows(), 'id' ) );
+		$stored              = $this->get_stored(); // After the check, which can store a new result.
+		$stored['dismissed'] = array_values( array_unique( array_merge( $stored['dismissed'], $ids ) ) );
+
+		update_option( self::OPTION_NAME, $stored, false );
+	}
+
+	/**
+	 * Print the notice on the Tax settings screen, if a row that is not dismissed looks damaged.
+	 */
+	public function render() {
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! $this->is_tax_settings_screen() ) {
+			return;
+		}
+
+		$rows      = $this->get_damaged_rows();
+		$dismissed = $this->get_stored()['dismissed'];
+		$new_rows  = array_filter(
+			$rows,
+			function ( $row ) use ( $dismissed ) {
+				return ! in_array( $row['id'], $dismissed, true );
+			}
+		);
+
+		if ( array() === $new_rows ) {
+			return;
+		}
+
+		$listed = array_slice( $rows, 0, self::LISTED_ROWS );
+		$more   = count( $rows ) - count( $listed );
+
+		$dismiss_url = wp_nonce_url( add_query_arg( 'action', self::DISMISS_ACTION, admin_url( 'admin-post.php' ) ), self::DISMISS_ACTION );
+		?>
+		<div class="notice notice-warning wc-connect-damaged-rates-notice" style="position: relative; padding-right: 48px;">
+			<a href="<?php echo esc_url( $dismiss_url ); ?>" style="text-decoration: none;" class="notice-dismiss" title="<?php esc_attr_e( 'Dismiss this notice', 'woocommerce-services' ); ?>"><span class="screen-reader-text"><?php esc_html_e( 'Dismiss this notice.', 'woocommerce-services' ); ?></span></a>
+			<p>
+				<strong><?php esc_html_e( 'Some of your tax rates may have been changed by an earlier tax lookup.', 'woocommerce-services' ); ?></strong>
+				<?php esc_html_e( 'Each of these covers a whole state, is set to 0% and is named after one town:', 'woocommerce-services' ); ?>
+			</p>
+			<ul style="list-style: disc; padding-left: 2em;">
+				<?php foreach ( $listed as $row ) : ?>
+					<li><?php echo esc_html( $this->describe( $row ) ); ?></li>
+				<?php endforeach; ?>
+				<?php if ( $more > 0 ) : ?>
+					<li>
+						<?php
+						/* translators: %d: number of tax rates not listed. */
+						echo esc_html( sprintf( _n( 'And %d more.', 'And %d more.', $more, 'woocommerce-services' ), $more ) );
+						?>
+					</li>
+				<?php endif; ?>
+			</ul>
+			<p><?php esc_html_e( 'When the sales tax service does not answer, these rates can leave orders from the places they cover with no tax.', 'woocommerce-services' ); ?></p>
+			<p>
+				<?php esc_html_e( 'Contact WooCommerce support before you delete or change them.', 'woocommerce-services' ); ?>
+				<?php esc_html_e( 'The rate you had before cannot be read from them, and support can help you put the right rate back.', 'woocommerce-services' ); ?>
+				<a href="<?php echo esc_url( self::SUPPORT_URL ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Contact WooCommerce support', 'woocommerce-services' ); ?></a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Dismiss the notice, then return to the page the store manager came from.
+	 */
+	public function handle_dismiss() {
+		$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+
+		if ( wp_verify_nonce( $nonce, self::DISMISS_ACTION ) && current_user_can( 'manage_woocommerce' ) ) {
+			$this->dismiss();
+		}
+
+		wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url( 'admin.php?page=wc-settings&tab=tax' ) );
+		exit;
+	}
+
+	/**
+	 * One row, as the notice lists it: "Rate ID 718: WAYNE DETROIT : City Tax (MI, Standard rates)".
+	 *
+	 * @param array $row A row from get_damaged_rows().
+	 * @return string Not escaped.
+	 */
+	private function describe( array $row ) {
+		if ( '' !== $row['state'] ) {
+			$place = $row['state'];
+		} elseif ( '' !== $row['country'] ) {
+			/* translators: %s: country code, for example "US". */
+			$place = sprintf( __( 'every %s state', 'woocommerce-services' ), $row['country'] );
+		} else {
+			$place = __( 'every country', 'woocommerce-services' );
+		}
+
+		return sprintf(
+			/* translators: 1: tax rate ID, 2: tax rate name, 3: state, 4: tax class, for example "Standard rates". */
+			__( 'Rate ID %1$d: %2$s (%3$s, %4$s)', 'woocommerce-services' ),
+			$row['id'],
+			$row['name'],
+			$place,
+			$this->class_label( $row['class'] )
+		);
+	}
+
+	/**
+	 * The tax class's section name on the Tax settings screen, such as "Standard rates".
+	 *
+	 * @param string $slug Tax class slug; empty for Standard.
+	 * @return string
+	 */
+	private function class_label( $slug ) {
+		if ( '' === $slug ) {
+			return __( 'Standard rates', 'woocommerce-services' );
+		}
+
+		$name = $slug;
+		if ( method_exists( WC_Tax::class, 'get_tax_class_by' ) ) {
+			$class = WC_Tax::get_tax_class_by( 'slug', $slug );
+			if ( is_array( $class ) && ! empty( $class['name'] ) ) {
+				$name = (string) $class['name'];
+			}
+		}
+
+		/* translators: %s: tax class name, for example "Reduced rate". */
+		return sprintf( __( '%s rates', 'woocommerce-services' ), $name );
+	}
+
+	/**
+	 * The stored result and dismissed rows.
+	 *
+	 * @return array{rows: array[]|null, checked_at: int, dismissed: int[]} Rows null when there is no result.
+	 */
+	private function get_stored() {
+		$stored = get_option( self::OPTION_NAME, array() );
+		$stored = is_array( $stored ) ? $stored : array();
+
+		return array(
+			'rows'       => isset( $stored['rows'] ) && is_array( $stored['rows'] ) ? $stored['rows'] : null,
+			'checked_at' => isset( $stored['checked_at'] ) ? (int) $stored['checked_at'] : 0,
+			'dismissed'  => isset( $stored['dismissed'] ) && is_array( $stored['dismissed'] ) ? array_values( array_map( 'intval', $stored['dismissed'] ) ) : array(),
+		);
+	}
+
+	/**
+	 * Is the current admin screen WooCommerce > Settings > Tax?
+	 *
+	 * @return bool
+	 */
+	private function is_tax_settings_screen() {
+		if ( ! function_exists( 'get_current_screen' ) ) {
+			return false;
+		}
+
+		$screen = get_current_screen();
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only reads which settings tab is shown.
+		$tab = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : '';
+
+		return null !== $screen && 'woocommerce_page_wc-settings' === $screen->id && 'tax' === $tab;
+	}
+}
