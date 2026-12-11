@@ -1539,33 +1539,36 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax keeps $0 and says the lookup failed, not that the store has no saved rates (decision D-6 on services#3083).
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, which changes nothing its tax is based on, keeps $0 and says the lookup failed, not that the store has no saved rates (decision D-6 on services#3083).
 	 */
 	public function test_rest_edit_without_an_answer_of_an_order_answered_with_no_tax_is_not_noted_untaxed() {
 		$this->taxjar = 'no_tax';
 		$order        = $this->answered_with_no_tax_in_an_outage( $this->rest_create() );
-		$lookups      = $this->lookups;
-		$item         = current( $order->get_items() );
+		// Recalculate during the outage marks it, so the next edit asks again.
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->start_new_request();
+		$lookups = $this->lookups;
 
-		$order = $this->rest_update(
-			$order,
-			array(
-				'line_items' => array(
-					array(
-						'id'       => $item->get_id(),
-						'quantity' => 2,
-						'subtotal' => '200.00',
-						'total'    => '200.00',
-					),
-				),
-			)
-		);
+		$order = $this->rest_rename_customer( $order );
 
-		$this->assertGreaterThan( $lookups, $this->lookups, 'The edit asked.' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
 		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
 		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
 		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
 		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a quantity change on an order TaxJar answered with no tax: the changed line got no tax because of the outage, so it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_of_a_changed_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+
+		$order = $this->press_recalculate( $order, $this->quantity_form( $order, 2 ) );
+
+		$this->assert_untaxed_and_told( $order );
 	}
 
 	/**

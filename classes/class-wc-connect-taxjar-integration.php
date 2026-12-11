@@ -5936,9 +5936,10 @@ class WC_Connect_TaxJar_Integration {
 			// Whether the tax service did not answer and no saved rate applied is read
 			// first: restoring no tax would also take off a saved rate's tax.
 			$unanswered = false === $lookup && $this->unanswered_lookups > $unanswered_before;
-			// An order TaxJar answered with no tax is not one: its $0 is TaxJar's answer
-			// (decision D-6 on services#3083). The note below says the lookup failed.
-			$untaxed = $unanswered && empty( $snapshot['no_tax_charged'] ) && $this->order_got_no_tax( $order );
+			// An order TaxJar answered with no tax, unchanged since, is not one: its $0 is
+			// TaxJar's answer (decision D-6 on services#3083). The note below says the
+			// lookup failed.
+			$untaxed = $unanswered && ! $this->keeps_answered_no_tax( $order, $snapshot ) && $this->order_got_no_tax( $order );
 			if ( ! empty( $snapshot['keeps_no_tax'] ) ) {
 				$this->restore_order_taxes( $order, $snapshot );
 			}
@@ -8424,9 +8425,9 @@ class WC_Connect_TaxJar_Integration {
 	 * - An order that had tax keeps it, as a REST or app edit does (see
 	 *   restore_order_taxes_after_recalculation()), and a note says the tax could not be
 	 *   looked up (decision D-1 on WOOTAX-436). See keep_tax_after_unanswered_recalculation().
-	 * - An order TaxJar answered with no tax (see order_records_no_tax_charged()) stays at
-	 *   no tax with no note: the $0 is TaxJar's answer, not the outage's (decision D-6 on
-	 *   services#3083).
+	 * - An order TaxJar answered with no tax, unchanged since (see keeps_answered_no_tax()),
+	 *   stays at no tax with no note: the $0 is TaxJar's answer, not the outage's
+	 *   (decision D-6 on services#3083).
 	 * - Any other order gets no tax and a note that says why (see note_untaxed_order()).
 	 *
 	 * See calculate_backend_totals().
@@ -8456,9 +8457,28 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		if ( ! $this->order_records_no_tax_charged( $order ) ) {
+		if ( ! $this->keeps_answered_no_tax( $order, (array) $snapshot ) ) {
 			$this->note_untaxed_order( $order );
 		}
+	}
+
+	/**
+	 * Whether an order's $0 tax after a lookup that got no answer is still TaxJar's own
+	 * answer: TaxJar answered the order with no tax (see order_records_no_tax_charged()),
+	 * and the edit changed nothing its tax is based on, not an item or amount (see
+	 * find_order_tax_base_changes()) nor the address. Such an order is not one that got
+	 * no tax because the tax service did not answer (decision D-6 on services#3083). An
+	 * item added or changed since did get no tax because of it.
+	 *
+	 * @param WC_Order $order    The order.
+	 * @param array    $snapshot Its snapshot, with base_changes and address_before.
+	 * @return bool
+	 */
+	private function keeps_answered_no_tax( WC_Order $order, array $snapshot ) {
+		return $this->order_records_no_tax_charged( $order )
+			&& isset( $snapshot['base_changes'] )
+			&& empty( $snapshot['base_changes']['has_changes'] )
+			&& null === ( $snapshot['address_before'] ?? null );
 	}
 
 	/**
