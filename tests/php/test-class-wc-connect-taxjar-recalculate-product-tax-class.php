@@ -1,0 +1,625 @@
+<?php
+/**
+ * Tests for WOOTAX-406: Recalculate taxes a line by its product's current tax class on
+ * an order that is not locked.
+ *
+ * @package WooCommerce\Tests
+ */
+
+/**
+ * Class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class
+ *
+ * The store is in Denver, CO 80202. A fake TaxJar answers each line with 6% (state 2.9%
+ * + city 3.1%), or with the state's 2.9% alone for a line sent with the clothing product
+ * tax code 20010.
+ *
+ * The fixture order was taxed at 6% when it was placed:
+ *
+ *   T-shirt     $10.00  tax 0.60   (Standard)
+ *   Mug         $20.00  tax 1.20   (Standard)
+ *   ------------------------------
+ *   cart tax 1.80, total 31.80
+ *
+ * The T-shirt's product is then moved to the "Clothing 20010" tax class. The line keeps
+ * the class it was added in until Recalculate is pressed on an order whose tax is not
+ * locked (no payment date and no shipment marked fulfilled).
+ */
+class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Test_Case {
+
+	/**
+	 * A tax class whose name ends in a TaxJar product tax code.
+	 */
+	const CLOTHING = 'Clothing 20010';
+
+	/**
+	 * Integration under test.
+	 *
+	 * @var WC_Connect_TaxJar_Integration
+	 */
+	private $integration;
+
+	/**
+	 * Request bodies sent to the fake TaxJar, decoded.
+	 *
+	 * @var array[]
+	 */
+	private $requests = array();
+
+	/**
+	 * When true the fake TaxJar fails every request.
+	 *
+	 * @var bool
+	 */
+	private $taxjar_down = false;
+
+	/**
+	 * Slug of the clothing tax class.
+	 *
+	 * @var string
+	 */
+	private $clothing_slug;
+
+	/**
+	 * Products created for the fixture, deleted on tear down.
+	 *
+	 * @var WC_Product[]
+	 */
+	private $products = array();
+
+	/**
+	 * Load the integration's dependencies.
+	 */
+	public static function set_up_before_class() {
+		parent::set_up_before_class();
+		require_once __DIR__ . '/../../classes/class-wc-connect-taxjar-integration.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-api-client.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-logger.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-tracks.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-custom-surcharge.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-functions.php';
+	}
+
+	/**
+	 * Enable automated taxes against a fake TaxJar and register the hooks as a store does.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'no' );
+		update_option( 'woocommerce_tax_based_on', 'shipping' );
+		update_option( 'woocommerce_default_country', 'US:CO' );
+		update_option( 'woocommerce_store_address', '1 Store St' );
+		update_option( 'woocommerce_store_city', 'Denver' );
+		update_option( 'woocommerce_store_postcode', '80202' );
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
+
+		$created             = WC_Tax::create_tax_class( self::CLOTHING );
+		$this->clothing_slug = is_wp_error( $created ) ? 'clothing-20010' : $created['slug'];
+
+		$this->requests    = array();
+		$this->taxjar_down = false;
+
+		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
+		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_taxjar' ) );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$tracks = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
+
+		$this->integration = new WC_Connect_TaxJar_Integration( $api_client, $logger, 'https://example.com', $tracks, new Automattic\WCServices\StoreNotices\StoreNoticesNotifier( false ) );
+		$this->integration->init();
+
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+	}
+
+	/**
+	 * Remove the fixture rows, products, tax class and options.
+	 */
+	public function tear_down() {
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%tj_tax_%'" );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+		foreach ( $this->products as $product ) {
+			$product->delete( true );
+		}
+		$this->products = array();
+
+		WC_Tax::delete_tax_class_by( 'slug', $this->clothing_slug );
+		foreach ( array( 'woocommerce_calc_taxes', 'woocommerce_tax_based_on', 'woocommerce_store_address', 'woocommerce_store_city', 'woocommerce_store_postcode', WC_Connect_TaxJar_Integration::OPTION_NAME ) as $option ) {
+			delete_option( $option );
+		}
+
+		parent::tear_down();
+	}
+
+	/**
+	 * Fake TaxJar proxy: records the request and answers with the rates in the class docblock.
+	 *
+	 * @param string $path Proxy path.
+	 * @param array  $args Request args.
+	 * @return array|WP_Error
+	 */
+	public function fake_taxjar( $path, $args ) {
+		$body             = json_decode( $args['body'], true );
+		$this->requests[] = $body;
+
+		if ( $this->taxjar_down ) {
+			return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+		}
+
+		$line_items = array();
+		foreach ( $body['line_items'] ?? array() as $line_item ) {
+			$rates = '20010' === (string) $line_item['product_tax_code']
+				? array(
+					'state_tax_rate' => 0.029,
+					'city_tax_rate'  => 0.0,
+				)
+				: array(
+					'state_tax_rate' => 0.029,
+					'city_tax_rate'  => 0.031,
+				);
+
+			$line_items[] = array_merge(
+				array( 'id' => $line_item['id'] ),
+				$rates,
+				array(
+					'combined_tax_rate' => array_sum( $rates ),
+					'taxable_amount'    => (float) $line_item['unit_price'] * (float) $line_item['quantity'] - (float) ( $line_item['discount'] ?? 0 ),
+				)
+			);
+		}
+
+		return array(
+			'response' => array( 'code' => 200 ),
+			'body'     => wp_json_encode(
+				array(
+					'tax' => array(
+						'rate'            => 0.06,
+						'has_nexus'       => true,
+						'freight_taxable' => false,
+						'jurisdictions'   => array(
+							'country' => 'US',
+							'state'   => 'CO',
+							'county'  => 'DENVER',
+							'city'    => 'DENVER',
+						),
+						'breakdown'       => array( 'line_items' => $line_items ),
+					),
+				)
+			),
+		);
+	}
+
+	// -------------------------------------------------------------------------
+	// Fixture helpers
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Create a simple product in the Standard class.
+	 *
+	 * @param string $name  Product name.
+	 * @param string $price Regular price.
+	 * @return WC_Product
+	 */
+	private function create_product( $name, $price ) {
+		$product = WC_Helper_Product::create_simple_product();
+		$product->set_name( $name );
+		$product->set_regular_price( $price );
+		$product->save();
+		$this->products[] = $product;
+
+		return $product;
+	}
+
+	/**
+	 * Forget which orders and items this PHP request created.
+	 *
+	 * Fixtures are built in the same request as the edit under test; on a store they
+	 * were placed in an earlier one.
+	 */
+	private function forget_created_in_request() {
+		foreach ( array( 'orders_created_in_request', 'order_items_created_in_request' ) as $name ) {
+			$property = new ReflectionProperty( $this->integration, $name );
+			$property->setAccessible( true );
+			$property->setValue(
+				$this->integration,
+				array(
+					'objects' => array(),
+					'ids'     => array(),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Build the placed fixture order described in the class docblock.
+	 *
+	 * @param string $status 'on-hold' (no payment date: its tax is not locked) or
+	 *                       'processing' (it gets a payment date: its tax is locked).
+	 * @return array{order: WC_Order, shirt: int, mug: int}
+	 */
+	private function create_placed_order( $status = 'on-hold' ) {
+		$rate_id = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$address = array(
+			'country'   => 'US',
+			'state'     => 'CO',
+			'postcode'  => '80202',
+			'city'      => 'Denver',
+			'address_1' => '1 Main St',
+		);
+
+		$order = wc_create_order();
+		$order->set_address( $address, 'billing' );
+		$order->set_address( $address, 'shipping' );
+
+		$shirt_id = $order->add_product( $this->create_product( 'T-shirt', '10' ), 1 );
+		$mug_id   = $order->add_product( $this->create_product( 'Mug', '20' ), 1 );
+
+		foreach ( array(
+			$shirt_id => '0.6',
+			$mug_id   => '1.2',
+		) as $item_id => $tax ) {
+			$order->get_item( $item_id, false )->set_taxes(
+				array(
+					'total'    => array( $rate_id => $tax ),
+					'subtotal' => array( $rate_id => $tax ),
+				)
+			);
+		}
+
+		$tax_line = new WC_Order_Item_Tax();
+		$tax_line->set_rate_id( $rate_id );
+		$tax_line->set_rate_code( 'US-CO-CO TAX-1' );
+		$tax_line->set_label( 'CO Tax' );
+		$tax_line->set_rate_percent( 6.0 );
+		$tax_line->set_compound( false );
+		$tax_line->set_tax_total( 1.8 );
+		$tax_line->set_shipping_tax_total( 0 );
+		$order->add_item( $tax_line );
+
+		$order->set_cart_tax( 1.8 );
+		$order->set_total( 31.8 );
+		$order->set_status( $status );
+		$order->save();
+		$this->forget_created_in_request();
+
+		return array(
+			'order' => wc_get_order( $order->get_id() ),
+			'shirt' => $shirt_id,
+			'mug'   => $mug_id,
+		);
+	}
+
+	/**
+	 * Move a line's product to another tax class in the catalog.
+	 *
+	 * @param WC_Order $order     Order.
+	 * @param int      $item_id   The line whose product moves.
+	 * @param string   $tax_class Tax class slug.
+	 */
+	private function move_product( WC_Order $order, $item_id, $tax_class ) {
+		$product = wc_get_product( $order->get_item( $item_id )->get_product_id() );
+		$product->set_tax_class( $tax_class );
+		$product->save();
+	}
+
+	/**
+	 * The order screen's items form, as the Recalculate, Save and Update buttons post it.
+	 * Each line's saved tax class goes back in the hidden order_item_tax_class field.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array
+	 */
+	private function order_screen_form( WC_Order $order ) {
+		$rate_ids = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+
+		$form = array();
+		foreach ( $order->get_items() as $item_id => $item ) {
+			$taxes = $item->get_taxes();
+
+			$form['order_item_id'][]                  = $item_id;
+			$form['order_item_name'][ $item_id ]      = $item->get_name();
+			$form['order_item_qty'][ $item_id ]       = (string) $item->get_quantity();
+			$form['order_item_tax_class'][ $item_id ] = $item->get_tax_class();
+			$form['line_subtotal'][ $item_id ]        = (string) $item->get_subtotal();
+			$form['line_total'][ $item_id ]           = (string) $item->get_total();
+			foreach ( $rate_ids as $rate_id ) {
+				$form['line_tax'][ $item_id ][ $rate_id ]          = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+				$form['line_subtotal_tax'][ $item_id ][ $rate_id ] = (string) ( $taxes['subtotal'][ $rate_id ] ?? '' );
+			}
+		}
+
+		return $form;
+	}
+
+	/**
+	 * Press the order screen's Recalculate button: the wp_ajax_woocommerce_calc_line_taxes
+	 * action, with WooCommerce's handler (nonce, HTML, wp_die) swapped for the call it makes.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_recalculate( WC_Order $order ) {
+		global $wp_filter;
+
+		$post = array(
+			'order_id' => $order->get_id(),
+			'items'    => http_build_query( $this->order_screen_form( $order ) ),
+			'country'  => 'US',
+			'state'    => 'CO',
+			'postcode' => '80202',
+			'city'     => 'Denver',
+			'street'   => '1 Main St',
+		);
+
+		$saved_hook = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
+		remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
+		add_action(
+			'wp_ajax_woocommerce_calc_line_taxes',
+			static function () use ( $post ) {
+				wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+			}
+		);
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		// The button posts the address too, which the lookup reads from $_POST.
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Saved to restore after the simulated request.
+		$_POST      = $post;
+
+		try {
+			do_action( 'wp_ajax_woocommerce_calc_line_taxes' );
+		} finally {
+			$_POST = $saved_post;
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
+			if ( null !== $saved_hook ) {
+				$wp_filter['wp_ajax_woocommerce_calc_line_taxes'] = $saved_hook; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restores the hook this helper swapped.
+			}
+		}
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Press the order screen's Save button (the items' Save after editing them): the
+	 * items are saved and nothing is recalculated.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_save( WC_Order $order ) {
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			wc_save_order_items( $order->get_id(), $this->order_screen_form( $order ) );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * A line's tax, all rates together.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id Item id.
+	 * @return float
+	 */
+	private function item_tax( WC_Order $order, $item_id ) {
+		$taxes = $order->get_item( $item_id )->get_taxes();
+
+		return round( array_sum( array_map( 'floatval', $taxes['total'] ?? array() ) ), 2 );
+	}
+
+	/**
+	 * The product tax code a TaxJar request sent for a line's product.
+	 *
+	 * @param array    $request Request body.
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id Item id.
+	 * @return string|null
+	 */
+	private function sent_tax_code( array $request, WC_Order $order, $item_id ) {
+		$product_id = (string) $order->get_item( $item_id )->get_product_id();
+		foreach ( $request['line_items'] ?? array() as $line_item ) {
+			if ( 0 === strpos( (string) $line_item['id'], $product_id . '-' ) ) {
+				return (string) $line_item['product_tax_code'];
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Order notes, oldest first, as plain text.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function note_texts( WC_Order $order ) {
+		return array_reverse(
+			array_map(
+				static function ( $note ) {
+					return html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES, 'UTF-8' );
+				},
+				wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), 'content' )
+			)
+		);
+	}
+
+	/**
+	 * The notes that say a line's tax class changed.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function class_notes( WC_Order $order ) {
+		return array_values( preg_grep( '/Tax class of /', $this->note_texts( $order ) ) );
+	}
+
+	// -------------------------------------------------------------------------
+	// Tests
+	// -------------------------------------------------------------------------
+
+	/**
+	 * @testdox Recalculate on an order that is not locked moves a line to its product's tax class, asks the tax service about it in that class once, and says so in one note.
+	 */
+	public function test_recalculate_moves_line_to_product_tax_class() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line follows its product' );
+		$this->assertSame( '', $order->get_item( $fixture['mug'] )->get_tax_class(), 'the Mug line stays Standard' );
+
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertSame( '20010', $this->sent_tax_code( $this->requests[0], $order, $fixture['shirt'] ), 'the T-shirt is asked about as clothing' );
+		$this->assertSame( '', $this->sent_tax_code( $this->requests[0], $order, $fixture['mug'] ), 'the Mug is asked about as Standard' );
+
+		$this->assertEqualsWithDelta( 0.29, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: $10 at the clothing 2.9%' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['mug'] ), 0.001, 'Mug: $20 at 6%' );
+		$this->assertEqualsWithDelta( 1.49, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 31.49, (float) $order->get_total(), 0.001, 'order total' );
+
+		$this->assertSame(
+			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product.' ),
+			$this->class_notes( $order ),
+			'one note names the change'
+		);
+	}
+
+	/**
+	 * @testdox Recalculate writes the tax service's answer for a moved line to its new tax class only.
+	 */
+	public function test_recalculate_writes_moved_line_answer_to_new_tax_class() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		foreach ( array_keys( $order->get_item( $fixture['shirt'] )->get_taxes()['total'] ) as $rate_id ) {
+			$this->assertSame( $this->clothing_slug, WC_Tax::_get_tax_rate( $rate_id )['tax_rate_class'], 'the T-shirt is taxed at a Clothing 20010 rate' );
+		}
+		foreach ( array_keys( $order->get_item( $fixture['mug'] )->get_taxes()['total'] ) as $rate_id ) {
+			$this->assertSame( '', WC_Tax::_get_tax_rate( $rate_id )['tax_rate_class'], 'the Mug is taxed at a Standard rate' );
+		}
+	}
+
+	/**
+	 * @testdox Recalculate moves every line whose product changed tax class, with one note for all of them.
+	 */
+	public function test_recalculate_moves_several_lines_with_one_note() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$this->move_product( $fixture['order'], $fixture['mug'], 'reduced-rate' );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['mug'] )->get_tax_class() );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertSame(
+			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product. Tax class of Mug changed from Standard to Reduced rate to match the product.' ),
+			$this->class_notes( $order )
+		);
+	}
+
+	/**
+	 * @testdox When the tax service doesn't answer, Recalculate still moves the line, and the one note also says the order got no tax.
+	 */
+	public function test_recalculate_without_answer_moves_line_and_writes_one_note() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$this->move_product( $fixture['order'], $fixture['mug'], $this->clothing_slug );
+		$this->taxjar_down = true;
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['mug'] )->get_tax_class() );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		// The store has no saved Clothing 20010 rate.
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
+
+		$notes = $this->class_notes( $order );
+		$this->assertCount( 1, $notes, 'one note: ' . implode( ' | ', $this->note_texts( $order ) ) );
+		$this->assertStringStartsWith( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product. Tax class of Mug changed from Standard to Clothing 20010 to match the product. ', $notes[0] );
+		$this->assertStringContainsString( 'could not be calculated for this order', $notes[0] );
+	}
+
+	/**
+	 * @testdox Recalculate leaves a line whose product is in its class as it is, with no note.
+	 */
+	public function test_recalculate_without_class_change_writes_no_class_note() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertEqualsWithDelta( 1.80, (float) $order->get_cart_tax(), 0.001 );
+		$this->assertSame( array(), $this->class_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Recalculate leaves the line of a deleted product in its class, with no note.
+	 */
+	public function test_recalculate_keeps_class_of_line_whose_product_was_deleted() {
+		$fixture = $this->create_placed_order();
+		wc_get_product( $fixture['order']->get_item( $fixture['shirt'] )->get_product_id() )->delete( true );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertSame( array(), $this->class_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Save on the order screen doesn't move a line to its product's tax class: it recalculates no tax.
+	 */
+	public function test_save_keeps_line_tax_class() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_save( $fixture['order'] );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertEqualsWithDelta( 0.60, $this->item_tax( $order, $fixture['shirt'] ), 0.001 );
+		$this->assertCount( 0, $this->requests, 'Save asks the tax service nothing' );
+		$this->assertSame( array(), $this->class_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Recalculate on a locked order keeps the line's tax class and the tax charged, and asks the tax service nothing.
+	 */
+	public function test_recalculate_keeps_line_tax_class_on_locked_order() {
+		$fixture = $this->create_placed_order( 'processing' );
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->assertEqualsWithDelta( 0.60, $this->item_tax( $order, $fixture['shirt'] ), 0.001 );
+		$this->assertEqualsWithDelta( 1.80, (float) $order->get_cart_tax(), 0.001 );
+		$this->assertCount( 0, $this->requests );
+		$this->assertSame( array(), $this->class_notes( $order ) );
+	}
+}
