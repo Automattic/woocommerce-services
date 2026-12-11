@@ -80,6 +80,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $failed_carts = array();
 
 	/**
+	 * The order the last Recalculate gave WooCommerce to print in its response.
+	 *
+	 * @var WC_Order|null
+	 */
+	private $recalculate_response;
+
+	/**
 	 * Hooks a test added to act as WooCommerce Subscriptions, removed on tear down.
 	 *
 	 * @var array[] Hook name, callback, priority.
@@ -501,29 +508,35 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	/**
 	 * Press the order screen's Recalculate button for a Denver address.
 	 *
-	 * @param WC_Order $order Order.
+	 * @param WC_Order $order   Order.
+	 * @param array    $items   The order items form, as WooCommerce's wc_save_order_items() reads it. Empty: nothing edited.
+	 * @param array    $address Address fields that differ from the Denver address in the form.
 	 * @return WC_Order The order read back.
 	 */
-	private function press_recalculate( WC_Order $order ) {
+	private function press_recalculate( WC_Order $order, array $items = array(), array $address = array() ) {
 		global $wp_filter;
 
-		$post  = array(
-			'order_id' => $order->get_id(),
-			'items'    => '',
-			'country'  => 'US',
-			'state'    => 'CO',
-			'postcode' => '80202',
-			'city'     => 'Denver',
-			'street'   => '1 Test St',
+		$post  = array_merge(
+			array(
+				'order_id' => $order->get_id(),
+				'items'    => http_build_query( $items ),
+				'country'  => 'US',
+				'state'    => 'CO',
+				'postcode' => '80202',
+				'city'     => 'Denver',
+				'street'   => '1 Test St',
+			),
+			$address
 		);
 		$_POST = $post; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The request Recalculate posts.
 
-		$saved_hook = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
+		$this->recalculate_response = null;
+		$saved_hook                 = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
 		remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
 		add_action(
 			'wp_ajax_woocommerce_calc_line_taxes',
-			static function () use ( $post ) {
-				wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+			function () use ( $post ) {
+				$this->recalculate_response = wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
 			}
 		);
 		add_filter( 'wp_doing_ajax', '__return_true' );
@@ -1094,6 +1107,15 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order        = $this->press_recalculate( $order );
 		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed once the tax service answered.' );
 
+		// The merchant takes the tax lines off, as the order screen's delete icon on each
+		// does. Recalculate keeps an order's tax when the tax service does not answer, so
+		// only an order with no tax line is left with none by an outage.
+		foreach ( $order->get_taxes() as $tax_item ) {
+			wc_delete_order_item( $tax_item->get_id() );
+			$order = wc_get_order( $order->get_id() );
+			$order->calculate_totals( false );
+		}
+
 		$this->start_new_request();
 		$this->reset_rate_table();
 		$this->forget_cached_answers();
@@ -1318,19 +1340,235 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Recalculate that drops an unpaid order's tax because of no answer says so.
+	 * An unpaid order Recalculate taxed from TaxJar's answer, $6.00, then the tax service
+	 * stops answering. The saved rows the answer wrote are for this address; without them
+	 * no rate applies. The cached answer is dropped too, as it is after an hour.
+	 *
+	 * @return WC_Order
 	 */
-	public function test_recalculate_that_drops_tax_without_an_answer_is_told() {
+	private function taxed_order_in_an_outage() {
 		$order = $this->press_recalculate( $this->admin_order() );
 		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed first.' );
 
-		// The saved rows TaxJar's answer wrote are for this address; without them no rate
-		// applies. The cached answer is dropped too, as it is after an hour.
+		$this->start_new_request();
 		$this->reset_rate_table();
 		$this->forget_cached_answers();
 		$this->taxjar = 503;
 
-		$this->assert_untaxed_and_told( $this->press_recalculate( $order ) );
+		return $order;
+	}
+
+	/**
+	 * The order items form with the order's one line set to a quantity of $100 each, and
+	 * its tax scaled with it, as the order screen's script posts it.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $quantity New quantity.
+	 * @return array
+	 */
+	private function quantity_form( WC_Order $order, $quantity ) {
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$taxes   = $item->get_taxes();
+		$scale   = static function ( $tax ) use ( $item, $quantity ) {
+			return wc_format_decimal( (float) $tax / max( 1, $item->get_quantity() ) * $quantity );
+		};
+
+		return array(
+			'order_item_id'        => array( $item_id ),
+			'order_item_name'      => array( $item_id => $item->get_name() ),
+			'order_item_qty'       => array( $item_id => (string) $quantity ),
+			'order_item_tax_class' => array( $item_id => $item->get_tax_class() ),
+			'line_subtotal'        => array( $item_id => (string) ( 100 * $quantity ) ),
+			'line_total'           => array( $item_id => (string) ( 100 * $quantity ) ),
+			'line_subtotal_tax'    => array( $item_id => array_map( $scale, $taxes['subtotal'] ) ),
+			'line_tax'             => array( $item_id => array_map( $scale, $taxes['total'] ) ),
+		);
+	}
+
+	/**
+	 * The note for an order whose tax could not be looked up and was kept.
+	 *
+	 * @return string
+	 */
+	private static function failed_lookup_note() {
+		return 'Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. Check the order\'s address and its tax.';
+	}
+
+	/**
+	 * @testdox Recalculate with no answer on an unpaid order that had tax keeps that tax, says the lookup failed, and asks again next time (decision D-1 on WOOTAX-436).
+	 */
+	public function test_recalculate_without_an_answer_keeps_an_unpaid_orders_tax() {
+		$order     = $this->taxed_order_in_an_outage();
+		$tax_lines = array_map(
+			static function ( $tax_item ) {
+				return array( $tax_item->get_rate_id(), $tax_item->get_label(), (float) $tax_item->get_tax_total() );
+			},
+			array_values( $order->get_taxes() )
+		);
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame(
+			$tax_lines,
+			array_map(
+				static function ( $tax_item ) {
+					return array( $tax_item->get_rate_id(), $tax_item->get_label(), (float) $tax_item->get_tax_total() );
+				},
+				array_values( $order->get_taxes() )
+			),
+			'Its tax lines are kept.'
+		);
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The total keeps the tax.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $this->recalculate_response->get_total_tax(), 0.001, 'Recalculate\'s response shows the kept tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the order has no tax.' );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked: asked again next time.' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $order ) );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a quantity change taxes the new amount at the order's recorded rate.
+	 */
+	public function test_recalculate_without_an_answer_after_an_amount_change_uses_the_recorded_rate() {
+		$order = $this->taxed_order_in_an_outage();
+
+		$order = $this->press_recalculate( $order, $this->quantity_form( $order, 2 ) );
+
+		$this->assertSame( 2, current( $order->get_items() )->get_quantity(), 'The new quantity is saved.' );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, '6% on $200.' );
+		$this->assertEqualsWithDelta( 212.0, (float) $order->get_total(), 0.001 );
+		$this->assertEqualsWithDelta( 12.0, (float) $this->recalculate_response->get_total_tax(), 0.001, 'Recalculate\'s response shows it.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids() );
+		$note = $this->notes( $order )[0];
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $note );
+		$this->assertStringContainsString( 'because the order changed. The tax rates already saved on the order were used.', $note );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer for a new address keeps the order's tax and says it was not updated for that address.
+	 */
+	public function test_recalculate_without_an_answer_for_a_new_address_keeps_the_tax() {
+		$order = $this->taxed_order_in_an_outage();
+
+		$order = $this->press_recalculate( $order, array(), array( 'postcode' => '80203' ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids() );
+		$this->assertSame(
+			'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address. The tax this order already had was kept. Check the order\'s address and its tax.',
+			$this->notes( $order )[0]
+		);
+	}
+
+	/**
+	 * @testdox An order Recalculate kept the tax of while the tax service did not answer is looked up on its next edit, and the answer replaces the kept tax.
+	 */
+	public function test_order_that_kept_its_tax_in_an_outage_is_looked_up_again() {
+		$order = $this->press_recalculate( $this->taxed_order_in_an_outage() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Kept.' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes.' );
+	}
+
+	/**
+	 * @testdox A paid order keeps the tax it was charged on Recalculate with no answer, and gets no note about the lookup: its tax is locked.
+	 */
+	public function test_recalculate_of_a_paid_order_with_tax_without_an_answer_keeps_it() {
+		$order = $this->taxed_order_in_an_outage();
+		$order->set_status( 'processing' );
+		$order->set_date_paid( time() );
+		$order->save();
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Not looked up.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax charged.' );
+		$this->assertNotContains( self::failed_lookup_note(), $this->notes( $order ) );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked.' );
+	}
+
+	/**
+	 * An unpaid order TaxJar answered with no tax, so it has the "no tax charged"
+	 * record; then the tax service stops answering, and no rate is saved for the address.
+	 *
+	 * @param WC_Order $order An order TaxJar has not answered for yet.
+	 * @return WC_Order
+	 */
+	private function answered_with_no_tax_in_an_outage( WC_Order $order ) {
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
+
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$this->start_new_request();
+
+		return $order;
+	}
+
+	/**
+	 * @testdox Recalculate with no answer of an order TaxJar answered with no tax keeps $0 and adds no note that the store has no saved rates: the $0 is TaxJar's answer (decision D-6 on services#3083).
+	 */
+	public function test_recalculate_without_an_answer_of_an_order_answered_with_no_tax_is_not_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+		$lookups      = $this->lookups;
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked: asked again next time.' );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, which changes nothing its tax is based on, keeps $0 and says the lookup failed, not that the store has no saved rates (decision D-6 on services#3083).
+	 */
+	public function test_rest_edit_without_an_answer_of_an_order_answered_with_no_tax_is_not_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->rest_create() );
+		// Recalculate during the outage marks it, so the next edit asks again.
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a quantity change on an order TaxJar answered with no tax: the changed line got no tax because of the outage, so it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_of_a_changed_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+
+		$order = $this->press_recalculate( $order, $this->quantity_form( $order, 2 ) );
+
+		$this->assert_untaxed_and_told( $order );
 	}
 
 	/**
