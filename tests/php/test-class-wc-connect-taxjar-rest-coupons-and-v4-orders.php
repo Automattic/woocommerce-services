@@ -572,8 +572,9 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 	}
 
 	// -------------------------------------------------------------------------
-	// (3) WooCommerce's v4 orders API: on an update it saves the order before it
-	// recalculates; v3 recalculates first. The same request through each must give the same tax.
+	// (3) WooCommerce's v4 orders API: on an update it changes the order's lines and saves
+	// the order before it recalculates; v3 recalculates first and saves after. The same
+	// request through each must give the same tax.
 	// -------------------------------------------------------------------------
 
 	/**
@@ -691,8 +692,10 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 	/**
 	 * @testdox A coupon removed through the v4 API from an order that is not locked asks TaxJar once and gets TaxJar's tax on the full prices, as v3 does.
 	 *
-	 * v4 removes every coupon a request leaves out, where v3 removes the coupons a request
-	 * names without a code.
+	 * Both remove the coupons a request leaves out. v3's calculate_coupons() removes every
+	 * coupon and applies the listed ones again (a coupon line without a code is a 400), and
+	 * v4 removes every line a request leaves out. Only the save differs: v4 removes the
+	 * coupon and saves before it recalculates, v3 recalculates before it saves.
 	 */
 	public function test_v4_coupon_removed_is_taxed_as_v3() {
 		$v3_fixture = $this->create_placed_order();
@@ -701,6 +704,7 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 		$this->requests = array();
 		$v3             = $this->v3_remove_coupons( wc_get_order( $v3_fixture['order']->get_id() ) );
 		$this->assertCount( 1, $this->requests, 'v3: one TaxJar request' );
+		$this->assertSame( array(), $v3->get_coupons(), 'v3: the coupon is gone' );
 
 		$v4_fixture = $this->create_placed_order();
 		$this->rest( 'PUT', '/wc/v4/orders/' . $v4_fixture['order']->get_id(), array( 'coupon_lines' => array( array( 'code' => 'half' ) ) ), 200 );

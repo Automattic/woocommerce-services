@@ -60,6 +60,13 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 	private $products = array();
 
 	/**
+	 * The customer's billing and shipping address before the test, put back afterwards.
+	 *
+	 * @var array[]
+	 */
+	private $customer_address = array();
+
+	/**
 	 * Load the integration's dependencies and the Subscriptions doubles.
 	 */
 	public static function set_up_before_class() {
@@ -126,14 +133,24 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 			}
 		);
 
+		$this->customer_address = array(
+			'billing'  => WC()->customer->get_billing( 'edit' ),
+			'shipping' => WC()->customer->get_shipping( 'edit' ),
+		);
 		WC()->customer->set_is_vat_exempt( false );
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 	}
 
 	/**
-	 * Remove the fixture rows, products, options and request state.
+	 * Remove the fixture rows, products, options and request state, and put the
+	 * customer's address back.
 	 */
 	public function tear_down() {
+		foreach ( $this->customer_address as $type => $address ) {
+			foreach ( $address as $field => $value ) {
+				WC()->customer->{"set_{$type}_{$field}"}( $value );
+			}
+		}
 		WC_Subscriptions_Synchroniser::reset();
 		WC_Subscriptions_Switcher::$free_trial   = false;
 		WC_Subscriptions_Cart::$calculation_type = 'none';
