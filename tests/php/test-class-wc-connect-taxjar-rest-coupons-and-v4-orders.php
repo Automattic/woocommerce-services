@@ -91,16 +91,18 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 	 * orders API turned on (it is behind a feature flag, off by default).
 	 */
 	public function set_up() {
+		parent::set_up();
+
 		// The flag decides which namespaces the REST server registers, so it is on before
-		// the server is built.
+		// the server is built. It is added after parent::set_up(): the first test of a run
+		// saves the hooks there, and a filter added before would be restored for every
+		// test class after this one.
 		$this->v4_feature = static function ( $features ) {
 			$features[] = 'rest-api-v4';
 			return $features;
 		};
 		add_filter( 'woocommerce_admin_features', $this->v4_feature );
 		$GLOBALS['wp_rest_server'] = null; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Rebuilt with the v4 routes.
-
-		parent::set_up();
 
 		update_option( 'woocommerce_calc_taxes', 'yes' );
 		update_option( 'woocommerce_prices_include_tax', 'no' );
@@ -570,8 +572,8 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 	}
 
 	// -------------------------------------------------------------------------
-	// (3) WooCommerce's v4 orders API: it saves the order before it recalculates, the
-	// reverse of v3. The same request through each must give the same tax.
+	// (3) WooCommerce's v4 orders API: on an update it saves the order before it
+	// recalculates; v3 recalculates first. The same request through each must give the same tax.
 	// -------------------------------------------------------------------------
 
 	/**
@@ -684,6 +686,53 @@ class WP_Test_WC_Connect_TaxJar_Rest_Coupons_And_V4_Orders extends WC_Unit_Test_
 		$this->assert_order_tax( $v3, 0.91, 0.60, 26.51 );
 		$this->assert_order_tax( $v4, 0.91, 0.60, 26.51 );
 		$this->assert_taxed_from_an_answer( $v4 );
+	}
+
+	/**
+	 * @testdox A coupon removed through the v4 API from an order that is not locked asks TaxJar once and gets TaxJar's tax on the full prices, as v3 does.
+	 *
+	 * v4 removes every coupon a request leaves out, where v3 removes the coupons a request
+	 * names without a code.
+	 */
+	public function test_v4_coupon_removed_is_taxed_as_v3() {
+		$v3_fixture = $this->create_placed_order();
+		$this->v3_add_coupon( $v3_fixture['order'] );
+		$this->forget_created_in_request();
+		$this->requests = array();
+		$v3             = $this->v3_remove_coupons( wc_get_order( $v3_fixture['order']->get_id() ) );
+		$this->assertCount( 1, $this->requests, 'v3: one TaxJar request' );
+
+		$v4_fixture = $this->create_placed_order();
+		$this->rest( 'PUT', '/wc/v4/orders/' . $v4_fixture['order']->get_id(), array( 'coupon_lines' => array( array( 'code' => 'half' ) ) ), 200 );
+		$this->forget_created_in_request();
+		$this->requests = array();
+		$v4             = $this->rest( 'PUT', '/wc/v4/orders/' . $v4_fixture['order']->get_id(), array( 'coupon_lines' => array() ), 200 );
+
+		$this->assertCount( 1, $this->requests, 'v4: one TaxJar request' );
+		$this->assertEqualsWithDelta( 0.0, self::discount_sent( $this->requests[0] ), 0.001, 'v4: no discount sent' );
+		$this->assertSame( array(), $v4->get_coupons(), 'v4: the coupon is gone' );
+		// As test_coupon_removed_over_rest_from_an_unlocked_order_asks_taxjar: 1.80 + 0.60, total 42.40.
+		$this->assert_order_tax( $v3, 1.80, 0.60, 42.40 );
+		$this->assert_order_tax( $v4, 1.80, 0.60, 42.40 );
+		$this->assert_taxed_from_an_answer( $v4 );
+	}
+
+	/**
+	 * @testdox A coupon added through the v4 API to a paid (locked) order does not ask TaxJar: the order keeps the tax it was charged, with the locked order's note, as v3 does.
+	 */
+	public function test_v4_coupon_added_to_a_locked_order_keeps_the_charged_tax() {
+		$fixture = $this->create_placed_order( 'processing' );
+
+		$order = $this->rest( 'PUT', '/wc/v4/orders/' . $fixture['order']->get_id(), array( 'coupon_lines' => array( array( 'code' => 'half' ) ) ), 200 );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertCount( 1, $order->get_coupons(), 'The coupon is applied' );
+		// As test_coupon_added_over_rest_to_a_locked_order_keeps_the_charged_tax: the $2.40
+		// charged stays, 15 + 10 + 1.80 + 0.60 = 27.40.
+		$this->assert_order_tax( $order, 1.80, 0.60, 27.40 );
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes, 'The locked order note. Notes: ' . wp_json_encode( $this->tax_notes( $order ) ) );
+		$this->assertStringContainsString( 'The tax stays at $2.40', $notes[0] );
 	}
 
 	/**

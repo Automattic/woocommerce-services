@@ -20,9 +20,10 @@ use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
  * date, with the upgrade prorated to $50:
  *
  * - At the switch checkout the cart's line costs $50 (Subscriptions charges the
- *   prorated cost as a sign-up fee with a mock free trial) and its recurring cart
- *   $200. WC_Subscriptions_Switcher::process_checkout() adds the $200 item to the
- *   subscription as a line_item_pending_switch with the recurring cart's tax.
+ *   prorated cost as a sign-up fee, with the mock free trial
+ *   WC_Subscriptions_Switcher gives the cart item while the cart is totalled) and its
+ *   recurring cart $200. WC_Subscriptions_Switcher::process_checkout() adds the $200
+ *   item to the subscription as a line_item_pending_switch with the recurring cart's tax.
  * - When the switch order is paid, complete_subscription_switches() changes the new
  *   item's type to line_item and the old item's to line_item_switched, saves the
  *   subscription, reads it again and calls calculate_totals() on it.
@@ -73,6 +74,7 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 		require_once __DIR__ . '/wcs-functions-test-double.php';
 		require_once __DIR__ . '/class-wc-subscriptions-cart-test-double.php';
 		require_once __DIR__ . '/class-wc-subscriptions-synchroniser-test-double.php';
+		require_once __DIR__ . '/class-wc-subscriptions-switcher-test-double.php';
 		require_once __DIR__ . '/class-wc-order-item-pending-switch-test-double.php';
 		require_once __DIR__ . '/class-wc-subscription-line-item-switched-test-double.php';
 	}
@@ -133,6 +135,7 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 	 */
 	public function tear_down() {
 		WC_Subscriptions_Synchroniser::reset();
+		WC_Subscriptions_Switcher::$free_trial   = false;
 		WC_Subscriptions_Cart::$calculation_type = 'none';
 		WC_Subscriptions_Cart::$sign_up_fee      = 0.0;
 		wc_clear_notices();
@@ -349,22 +352,28 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 	 * Act as Subscriptions does for a switch of the subscription to a $200 product with
 	 * a $50 prorated upgrade cost, and fill the cart with it at checkout.
 	 *
-	 * In the initial cart the product costs the sign-up fee Subscriptions sets to the
-	 * upgrade cost, with a mock free trial so no recurring amount is charged; the price
-	 * filter is taken off again on woocommerce_after_calculate_totals. The recurring cart
-	 * is a copy of the cart totalled inside the cart's total, at the $200 price.
+	 * The switch is not to a synced product, so the synchroniser gives it no free trial.
+	 * WC_Subscriptions_Switcher gives the cart item a mock free trial on
+	 * woocommerce_before_calculate_totals (priority 100), so while WooCommerce totals the
+	 * cart the product costs the sign-up fee Subscriptions sets to the upgrade cost, and
+	 * takes the trial off on woocommerce_subscriptions_calculated_total (priority 10000),
+	 * after the recurring carts are totalled. Subscriptions' price filter is on only
+	 * between woocommerce_before_calculate_totals and woocommerce_after_calculate_totals
+	 * (priority 10). The recurring cart is a copy of the cart totalled inside the cart's
+	 * total, at the $200 price.
 	 *
 	 * @param WC_Product $product The product switched to.
 	 * @return WC_Cart The recurring cart Subscriptions keeps.
 	 */
 	private function fill_cart_with_a_switch( WC_Product $product ) {
-		WC_Subscriptions_Synchroniser::$deferred_first_payment = true;
-		WC_Subscriptions_Cart::$calculation_type               = 'none';
-		WC_Subscriptions_Cart::$sign_up_fee                    = 50.0;
+		WC_Subscriptions_Cart::$calculation_type = 'none';
+		WC_Subscriptions_Cart::$sign_up_fee      = 50.0;
 
 		$pricing        = false;
 		$recurring_cart = null;
 
+		add_action( 'woocommerce_before_calculate_totals', array( 'WC_Subscriptions_Switcher', 'maybe_set_free_trial' ), 100 );
+		add_filter( 'woocommerce_subscriptions_calculated_total', array( 'WC_Subscriptions_Switcher', 'maybe_unset_free_trial' ), 10000 );
 		add_action(
 			'woocommerce_before_calculate_totals',
 			static function () use ( &$pricing ) {
@@ -380,7 +389,7 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 		add_filter(
 			'woocommerce_product_get_price',
 			static function ( $price, $priced ) use ( &$pricing, $product ) {
-				return $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && $priced->get_id() === $product->get_id() ? '50' : $price;
+				return $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && WC_Subscriptions_Switcher::$free_trial && $priced->get_id() === $product->get_id() ? '50' : $price;
 			},
 			100,
 			2
@@ -398,14 +407,15 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 				$recurring_cart                          = clone $cart_copy;
 				WC_Subscriptions_Cart::$calculation_type = 'none';
 
-				return $total;
+				return apply_filters( 'woocommerce_subscriptions_calculated_total', $total ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Subscriptions' filter, applied as it applies it.
 			},
 			1000,
 			2
 		);
 
 		WC()->cart->empty_cart();
-		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		// The cart item of a switch whose first payment is not today, as Subscriptions adds it.
+		WC()->cart->add_to_cart( $product->get_id(), 1, 0, array(), array( 'subscription_switch' => array( 'first_payment_timestamp' => strtotime( '+1 month' ) ) ) );
 		WC()->customer->set_billing_location( 'US', 'CO', '80202', 'Denver' );
 		WC()->customer->set_shipping_location( 'US', 'CO', '80202', 'Denver' );
 		WC()->customer->set_billing_address_1( '1 Test St' );
@@ -603,7 +613,14 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * @testdox The switch order asks TaxJar about its $50 prorated line at checkout and is taxed from the answer; the recurring cart asks about the $200 price.
+	 * @testdox The switch order is taxed from TaxJar's answer at checkout, though TaxJar is asked about the $200 price plus the $50 upgrade cost, not the $50 the order charges; the recurring cart asks about the $200 price.
+	 *
+	 * get_line_items() turns on only the synchroniser's free trial, and Subscriptions has
+	 * taken the switcher's off by woocommerce_after_calculate_totals, so the line is sent
+	 * at the price plus the sign-up fee. At a rate that doesn't depend on the amount the
+	 * order still gets the right tax, as here. Where the rate depends on the amount (a
+	 * clothing exemption under a price), it doesn't. This pins how it is now (WOOTAX-508): when
+	 * get_line_items() also turns on the switcher's free trial, the line is sent at $50.
 	 */
 	public function test_switch_order_is_taxed_from_taxjar_at_checkout() {
 		$this->create_subscription();
@@ -612,7 +629,8 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 		$recurring_cart = $this->fill_cart_with_a_switch( $product_200 );
 		$switch_order   = $this->checkout_order();
 
-		$this->assertContains( 50.0, $this->unit_prices_sent(), 'TaxJar was asked about the $50 the switch order charges' );
+		$this->assertContains( 250.0, $this->unit_prices_sent(), 'TaxJar was asked about the $200 price plus the $50 upgrade cost' );
+		$this->assertNotContains( 50.0, $this->unit_prices_sent(), 'Not about the $50 the switch order charges' );
 		$this->assertContains( 200.0, $this->unit_prices_sent(), 'TaxJar was asked about the $200 the subscription will charge' );
 		// 6% of $50.
 		$this->assertEqualsWithDelta( 3.0, (float) $switch_order->get_total_tax(), 0.001, 'The switch order is taxed' );
@@ -653,8 +671,8 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Assert the subscription holds only the $200 item, taxed at TaxJar's 6%, and, when it
-	 * was looked up, says so in a note.
+	 * Assert the subscription holds only the $200 item, taxed at TaxJar's 6%, with the
+	 * lookup note when it was looked up and without one when it was not.
 	 *
 	 * @param WC_Order $subscription The subscription, read back.
 	 * @param int      $new_item_id  The item switched to.
@@ -666,15 +684,20 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Switch extends WC_Unit_Test_Case {
 		$this->assertEqualsWithDelta( 12.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed on $200' );
 		$this->assertEqualsWithDelta( 212.0, (float) $subscription->get_total(), 0.001 );
 		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
-		if ( ! $looked_up ) {
-			return;
-		}
 		$notes = array_map(
 			static function ( $note ) {
 				return html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES, 'UTF-8' );
 			},
 			wp_list_pluck( wc_get_order_notes( array( 'order_id' => $subscription->get_id() ) ), 'content' )
 		);
+		if ( ! $looked_up ) {
+			// Newest first: only the notes written after the switch's own, since the
+			// subscription got a lookup note when it was first taxed.
+			$switch_note = array_search( 'Customer switched from: Basic plan to Pro plan.', $notes, true );
+			$this->assertIsInt( $switch_note, 'The switch note. Notes: ' . wp_json_encode( $notes ) );
+			$this->assertEmpty( preg_grep( '/^Tax recalculated/', array_slice( $notes, 0, $switch_note ) ), 'No lookup note after the switch. Notes: ' . wp_json_encode( $notes ) );
+			return;
+		}
 		$this->assertStringStartsWith( 'Tax recalculated from $6.00 to $12.00 with today\'s rates', $notes[0], 'The note of a looked-up order' );
 	}
 
