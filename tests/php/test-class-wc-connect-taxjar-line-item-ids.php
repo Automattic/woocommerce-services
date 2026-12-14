@@ -662,6 +662,12 @@ class WP_Test_WC_Connect_TaxJar_Line_Item_Ids extends WC_Unit_Test_Case {
 	 * was added: the line's tax doesn't change, and the product's new class gets no
 	 * row. Only the last check needs the fix. The line was taxed $6 before it too,
 	 * because Recalculate applies TaxJar's rate ids to the line directly.
+	 *
+	 * The helper calls the handler outside the wp_ajax_woocommerce_calc_line_taxes action,
+	 * so the line is not moved to its product's class first, as the order screen's
+	 * Recalculate now does (see WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class).
+	 * What it pins, an order line's answer written to the line's own class, still holds
+	 * for every lookup that asks about a line in its saved class.
 	 */
 	public function test_recalculate_keeps_line_tax_and_writes_no_row_to_the_product_new_class() {
 		$product = $this->simple_product();
