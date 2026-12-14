@@ -56,7 +56,7 @@ const HealthView = ( { translate, healthItems, isShippingLoaded } ) => {
 						</>
 					)}
 					<ExternalLink
-						href="https://docs.woocommerce.com/document/woocommerce-shipping-and-tax/woocommerce-tax/"
+						href="https://woocommerce.com/document/woocommerce-shipping-and-tax/woocommerce-tax/"
 					>
 						{translate('Automated taxes documentation')}
 					</ExternalLink>

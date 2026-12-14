@@ -1,17 +1,17 @@
 === WooCommerce Tax (formerly WooCommerce Shipping & Tax) ===
 Contributors: woocommerce, automattic, woothemes, allendav, kellychoffman, jkudish, jeffstieler, nabsul, robobot3000, danreylop, mikeyarce, shaunkuschel, orangesareorange, pauldechov, dappermountain, radogeorgiev, bor0, royho, cshultz88, bartoszbudzanowski, harriswong, ferdev, superdav42
-Tags: tax, vat, gst, woocommerce, payment
+Tags: tax, sales tax, us sales tax, woocommerce
 Requires PHP: 7.4
 Requires at least: 7.1
 Requires Plugins: woocommerce
 Tested up to: 7.2
 WC requires at least: 11.2
 WC tested up to: 11.4
-Stable tag: 3.7.7
+Stable tag: 3.7.8
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
-We’re here to help with tax rates: collect accurate sales tax, automatically.
+Automated sales tax for stores in the United States: collect accurate sales tax at checkout.
 
 == Description ==
 
@@ -21,7 +21,7 @@ Enable automated taxes
 That's it! Once you update your tax settings, your store will collect sales tax at checkout based on the store address in your WooCommerce Settings.
 
 Eliminate the need to even think about sales taxes for your store
-Automatically calculate how much sales tax should be collected for WooCommerce orders — by city, country, or state — at checkout.
+Automatically calculate how much sales tax to collect on WooCommerce orders — by state, county and city — at checkout. WooCommerce Tax is designed for stores based in the United States.
 
 == Installation ==
 
@@ -42,6 +42,10 @@ A WordPress.com connection is required to securely access our tax APIs, and to a
 = This works with WooCommerce, right? =
 
 Yep! We follow the L-2 policy, meaning if the latest version of WooCommerce is 8.7, we support back to WooCommerce version 8.5.
+
+= Does WooCommerce Tax work outside the United States? =
+
+WooCommerce Tax is designed for stores based in the United States. Stores in Canada, Australia, the United Kingdom and the EU can still turn on automated taxes. But the tax service behind it no longer officially supports these countries, so some rates can be wrong and may not be fixed. If your store is outside the US, check your rates, or use a tax solution made for your country.
 
 = Are there Terms of Service? =
 
@@ -70,10 +74,17 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
-= 3.7.8 - 2026-xx-xx =
+= 3.7.9 - 2026-xx-xx =
+* Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - Warn on the Tax settings screen about saved tax rates an earlier tax lookup may have set to 0% for a whole state.
+* Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
+* Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
+* Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
+
+= 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
 * Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
-* Add   - Warn on the Tax settings screen about saved tax rates an earlier tax lookup may have set to 0% for a whole state.
 * Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
 * Fix   - Tax shipping as the tax service answered for the order, even where a tax rate's Shipping box is ticked; an unticked box still keeps that rate off shipping.
 * Fix   - Keep the tax of a paid or shipped order when the order is edited, and add a note on what changed.
@@ -84,6 +95,7 @@ This plugin relies on the following external services:
 * Fix   - Take only the tax the order was charged off a discount added as a negative fee.
 * Fix   - Save each tax rate under its own tax's name, so a tax is not charged twice from the saved rates.
 * Fix   - Stop an exempt order from saving 0% tax rates for its address.
+* Fix   - Correct, once per address, saved tax rates that hold another tax's rate, which could charge a tax twice.
 * Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
 * Fix   - Security update.
 * Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
@@ -94,6 +106,7 @@ This plugin relies on the following external services:
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
 * Tweak - WordPress 7.2 Compatibility.
 * Tweak - WooCommerce 11.4 Compatibility.
+* Tweak - Say that WooCommerce Tax is designed for US stores, with a note for stores outside the US.
 * Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 * Fix   - Try to connect to WordPress.com again each time Connect is clicked, instead of repeating an old error.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
