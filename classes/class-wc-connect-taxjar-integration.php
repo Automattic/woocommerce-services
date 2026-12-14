@@ -6,6 +6,8 @@ use Automattic\WCServices\Tax\CustomerAddressValidator;
 use Automattic\WCServices\Tax\OrderTaxAddress;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
+use Automattic\WCServices\Tax\ProductTaxCodeList;
+use Automattic\WCServices\Tax\TaxClassCodeNotice;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Utilities\NumberUtil;
 
@@ -340,6 +342,78 @@ class WC_Connect_TaxJar_Integration {
 	private $orders_looked_up_in_request = array();
 
 	/**
+	 * Orders whose latest lookup in this request got no answer from the tax service, by
+	 * order id. An answer earlier in the request then does not remove the order's mark.
+	 * See mark_unanswered_lookup().
+	 *
+	 * @var array<int, true>
+	 */
+	private $orders_unanswered_in_request = array();
+
+	/**
+	 * Orders being looked up before their customer pays, by order id. A lookup that
+	 * fails adds no note of its own then: the caller adds its own. See
+	 * look_up_unanswered_order().
+	 *
+	 * @var array<int, true>
+	 */
+	private $quiet_order_lookups = array();
+
+	/**
+	 * Orders whose last lookup got no answer, being recalculated now to ask TaxJar again,
+	 * by order id. See look_up_unanswered_order(). Their recalculation asks whatever
+	 * request it runs in: an AJAX request, such as the Action Scheduler's async runner
+	 * creating a renewal (see should_preserve_order_taxes()), or the Store API's route
+	 * that pays for an order (see complete_order_tax_snapshot()).
+	 *
+	 * @var array<int, true>
+	 */
+	private $orders_asked_again = array();
+
+	/**
+	 * How the lookup of each order recalculated in this request went, by order id, for
+	 * look_up_unanswered_order(): 'answered' (or nothing to ask), 'unanswered' (the tax
+	 * service did not answer), 'not_looked_up' (the order is not looked up, as an order
+	 * with refunded tax), or what lookup_order_taxes() returned when the address was
+	 * refused (see restore_order_taxes_after_recalculation()).
+	 *
+	 * @var array<int, string|false>
+	 */
+	private $order_lookup_outcomes = array();
+
+	/**
+	 * The total of each order that waits for a lookup before its customer pays, as the
+	 * order had it before its first recalculation in this request, by order id: what its
+	 * payment page showed the customer. The Store API's route that pays for an order
+	 * recalculates it before the lookup, which can already change the total. See
+	 * remember_total_before_payment() and ask_again_before_payment().
+	 *
+	 * @var array<int, string>
+	 */
+	private $order_totals_before_payment = array();
+
+	/**
+	 * The tax of each order that waits for a lookup before its customer pays, items and
+	 * shipping, as the order had it before its first recalculation in this request, by
+	 * order id. Taken with $order_totals_before_payment. See
+	 * remember_tax_before_saved_rates().
+	 *
+	 * @var array<int, float>
+	 */
+	private $order_taxes_before_payment = array();
+
+	/**
+	 * How the last lookup of each WooCommerce Subscriptions recurring cart went in this
+	 * request, by recurring cart key: 'answered', 'unanswered' (the tax service did not
+	 * answer) or 'none' (not looked up, or an answer about the address). Subscriptions
+	 * creates each subscription from a copy of its recurring cart, so the key is what
+	 * ties them. See record_subscription_lookup_at_checkout().
+	 *
+	 * @var array<string, string>
+	 */
+	private $recurring_cart_lookups = array();
+
+	/**
 	 * Order items a cart's TaxJar answer was applied to in this request, by
 	 * spl_object_id(). Checkout taxes a new order's items before the order is saved,
 	 * so they have no order id yet. See order_was_answered().
@@ -350,10 +424,47 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Order meta set when TaxJar answered for an order and taxed none of it. Such an order
-	 * has no tax lines, and its next edit keeps it at no tax instead of asking TaxJar
-	 * again as for a new order. See record_no_tax_charged().
+	 * has no tax lines, and a recalculation that changes nothing, or whose lookup gets
+	 * no answer, keeps it at no tax. See record_no_tax_charged().
 	 */
 	private const NO_TAX_CHARGED_META_KEY = '_wc_connect_taxjar_no_tax_charged';
+
+	/**
+	 * Order meta set when the tax service did not answer a lookup of an order's tax: at
+	 * checkout, on Recalculate, or when the order was edited. The tax the lookup was for
+	 * is still unknown, so while the order is not locked (see order_tax_is_locked()) its
+	 * next recalculation asks again (see order_needs_tax_lookup()), the order screen
+	 * shows "Tax not calculated" (see show_tax_not_calculated()), and the order is looked
+	 * up again before its customer pays through its payment link (see
+	 * look_up_order_before_payment()). A locked order keeps the tax it was charged. Holds
+	 * the order's id, so a copy on another order, as Subscriptions makes on a renewal,
+	 * does not count. Removed once a lookup for the order is answered, or refuses the
+	 * order's address (see restore_order_taxes_after_recalculation()).
+	 */
+	private const LOOKUP_UNANSWERED_META_KEY = '_wc_connect_taxjar_lookup_unanswered';
+
+	/**
+	 * Order meta that keeps the tax an order whose last lookup got no answer had before
+	 * the store's saved rates changed it with no note: a payment page view, or a payment
+	 * or Store API payment that was stopped, while the tax service still did not answer,
+	 * or an edit of an order with no tax lines (through the REST API, for example) whose
+	 * note says only that the tax could not be calculated.
+	 * The "Tax recalculated" note of the lookup that is answered then starts from it (see
+	 * apply_looked_up_order_taxes()). Holds the order's id and the tax, so a copy on
+	 * another order does not count. Removed with LOOKUP_UNANSWERED_META_KEY, and when a
+	 * note says what the order's recorded rates moved its tax to, or the tax a payment
+	 * went ahead with (see restart_tax_before_saved_rates()).
+	 */
+	private const TAX_BEFORE_SAVED_RATES_META_KEY = '_wc_connect_taxjar_tax_before_saved_rates';
+
+	/**
+	 * Start of the name of the transient that remembers, for a minute, that the lookup of
+	 * an order on its payment page, or when its customer paid, got no answer. The order id
+	 * follows. While it is set, the order's payment page asks nothing (see
+	 * look_up_order_on_pay_page()), as a cart step skips a cart lookup that failed (see
+	 * is_failed_lookup_remembered()). Named like those, which start with failed_tj_tax_.
+	 */
+	private const PAY_PAGE_LOOKUP_FAILED_TRANSIENT = 'failed_tj_tax_order_';
 
 	/**
 	 * The US taxes in TaxJar's answers, in the order their rows are saved: City at
@@ -419,6 +530,14 @@ class WC_Connect_TaxJar_Integration {
 	private $tax_address_order = null;
 
 	/**
+	 * Whether the lookups running now are for an order's payment page, so a customer is
+	 * waiting on them as on a cart step. See look_up_order_on_pay_page().
+	 *
+	 * @var bool
+	 */
+	private $is_pay_page_lookup = false;
+
+	/**
 	 * How many lookups in this request got no answer from the tax service.
 	 *
 	 * Counted by calculate_tax(): a request that failed or timed out, an answer other
@@ -446,6 +565,33 @@ class WC_Connect_TaxJar_Integration {
 	 * @var array<int, string>
 	 */
 	private $unanswered_recalculations = array();
+
+	/**
+	 * Tax classes Recalculate moves an order's lines to, by order id, then line id: each
+	 * line's product's current class. Found before the lookup, which asks about the lines
+	 * in these classes, and applied once WooCommerce has saved the order screen's form.
+	 * See find_recalculate_tax_class_moves().
+	 *
+	 * @var array<int, array<int, string>>
+	 */
+	private $recalculate_tax_class_moves = array();
+
+	/**
+	 * What Recalculate's note says about the lines it moved to their product's tax class,
+	 * by order id, then line id. Written with the rest of the recalculation's note, see
+	 * note_recalculation().
+	 *
+	 * @var array<int, array<int, string>>
+	 */
+	private $recalculate_tax_class_notes = array();
+
+	/**
+	 * The line Recalculate is moving to its product's tax class while it saves it. See
+	 * move_recalculated_lines_to_product_tax_class().
+	 *
+	 * @var int|null
+	 */
+	private $recalculate_moving_item_id = null;
 
 	/**
 	 * Orders noted in this request as having no tax because the lookup got no answer, by order id.
@@ -491,8 +637,9 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Time limit in seconds for a cart lookup. A shopper is waiting on it, and each
-	 * checkout step can wait this long. Placing the order and order lookups keep the
-	 * API client's limit.
+	 * checkout step can wait this long. A view of an order's payment page uses it too.
+	 * Placing the order, paying for an order and other order lookups keep the API
+	 * client's limit.
 	 *
 	 * @var int
 	 */
@@ -516,6 +663,16 @@ class WC_Connect_TaxJar_Integration {
 	 * remember_items_added_after_tax_charged().
 	 */
 	private const ADDED_AFTER_TAX_CHARGED_META = '_wc_connect_added_after_tax_charged';
+
+	/**
+	 * Hidden order item meta: the tax class a line's tax belongs to, when a save changed
+	 * the line's class and nothing taxed the line again. That is code that calls
+	 * set_product() or set_tax_class() and saves without recalculating, or an edit of an
+	 * order whose tax is locked, which keeps the tax it was charged. The line's tax and
+	 * the rates it carries are then still those of this class, not of the line's own.
+	 * See remember_order_item_taxed_tax_class(). Removed once the line is taxed again.
+	 */
+	private const TAXED_TAX_CLASS_META = '_wc_connect_taxed_tax_class';
 
 	/**
 	 * Hidden order meta: the order has the note that it got no tax because the tax service
@@ -608,7 +765,7 @@ class WC_Connect_TaxJar_Integration {
 		// Cache error response for 5 minutes.
 		$this->error_cache_time = MINUTE_IN_SECONDS * 5;
 
-		// Remember a failed cart lookup for 1 minute.
+		// Remember a failed cart lookup, or a failed lookup of an order on its payment page, for 1 minute.
 		$this->failed_lookup_cache_time = MINUTE_IN_SECONDS;
 
 		$this->is_itemized_tax_display = ( 'itemized' === get_option( 'woocommerce_tax_total_display' ) );
@@ -792,6 +949,16 @@ class WC_Connect_TaxJar_Integration {
 			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'remember_checked_tax_address' ), 10, 1 );
 		}
 
+		// Name tax classes whose TaxJar product tax code is not on TaxJar's list or not at the
+		// end of the name, on the Tax settings screen. It reads codes with the same helper
+		// checkout uses. Guarded like the store address check above.
+		if ( class_exists( TaxClassCodeNotice::class ) && class_exists( ProductTaxCodeList::class ) && $this->api_client instanceof WC_Connect_API_Client ) {
+			( new TaxClassCodeNotice(
+				new ProductTaxCodeList( $this->api_client, $this->logger ),
+				Closure::fromCallable( array( __CLASS__, 'get_product_tax_code_from_tax_class' ) )
+			) )->init();
+		}
+
 		// Tell the merchant about orders that got no tax because the tax service did not
 		// answer and no saved rate applied. Guarded like the store address check above.
 		if ( class_exists( UntaxedOrdersNotice::class ) ) {
@@ -800,8 +967,17 @@ class WC_Connect_TaxJar_Integration {
 		}
 		add_action( 'woocommerce_checkout_order_created', Closure::fromCallable( array( $this, 'note_untaxed_checkout_order' ) ), 10, 1 );
 		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'note_untaxed_checkout_order' ) ), 10, 1 );
+		add_action( 'woocommerce_checkout_order_created', Closure::fromCallable( array( $this, 'mark_unanswered_checkout_order' ) ), 10, 1 );
+		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'mark_unanswered_checkout_order' ) ), 10, 1 );
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'start_unanswered_recalculation' ) ), 10, 2 );
-		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'note_unanswered_recalculation' ) ), 30, 2 );
+		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'remember_total_before_payment' ) ), 5, 2 );
+		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'note_recalculation' ) ), 30, 2 );
+		// An order whose last lookup got no answer: say so on the order screen, and ask
+		// again before the customer pays through the order's payment link.
+		add_action( 'woocommerce_admin_order_totals_after_tax', Closure::fromCallable( array( $this, 'show_tax_not_calculated' ) ), 10, 1 );
+		add_action( 'before_woocommerce_pay_form', Closure::fromCallable( array( $this, 'look_up_order_on_pay_page' ) ), 10, 1 );
+		add_action( 'woocommerce_before_pay_action', Closure::fromCallable( array( $this, 'look_up_order_before_payment' ) ), 10, 1 );
+		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'look_up_order_before_store_api_payment' ) ), 10, 1 );
 		$forget_untaxed_order_noted = Closure::fromCallable( array( $this, 'forget_untaxed_order_noted' ) );
 		add_action( 'woocommerce_before_order_object_save', $forget_untaxed_order_noted, 10, 1 );
 		// A WooCommerce Subscriptions subscription is an order that fires its own save hook.
@@ -821,6 +997,7 @@ class WC_Connect_TaxJar_Integration {
 		// Calculate Taxes for Backend Orders (Woo 2.6+)
 		add_action( 'woocommerce_before_save_order_items', array( $this, 'calculate_backend_totals' ), 20 );
 		add_action( 'woocommerce_saved_order_items', array( $this, 'keep_charged_tax_after_saving_order_items' ), 10, 1 );
+		add_action( 'woocommerce_saved_order_items', Closure::fromCallable( array( $this, 'move_recalculated_lines_to_product_tax_class' ) ), 10, 1 );
 		add_action( 'woocommerce_ajax_order_items_added', array( $this, 'remember_items_added_after_tax_charged' ), 10, 2 );
 		add_filter( 'woocommerce_hidden_order_itemmeta', array( $this, 'hide_order_item_tax_meta' ) );
 		// After WooCommerce's order data box (priority 40) has saved the address.
@@ -839,6 +1016,8 @@ class WC_Connect_TaxJar_Integration {
 		}
 		add_action( 'woocommerce_before_order_item_object_save', array( $this, 'remember_order_item_base_before_save' ), 10, 1 );
 		add_action( 'woocommerce_before_order_item_object_save', array( $this, 'keep_details_of_removed_tax_rate' ), 10, 1 );
+		add_action( 'woocommerce_before_order_item_object_save', Closure::fromCallable( array( $this, 'remember_order_item_taxed_tax_class' ) ), 10, 1 );
+		add_action( 'woocommerce_order_item_after_calculate_taxes', Closure::fromCallable( array( $this, 'forget_taxed_tax_class_after_calculate_taxes' ) ), 10, 1 );
 		add_action( 'woocommerce_rest_set_order_item', array( $this, 'keep_saved_tax_class_on_locked_order' ), 10, 2 );
 		add_action( 'woocommerce_after_order_item_object_save', array( $this, 'remember_order_item_created' ), 10, 1 );
 		add_action( 'woocommerce_before_delete_order_item', array( $this, 'remember_order_item_before_delete' ), 10, 1 );
@@ -880,7 +1059,9 @@ class WC_Connect_TaxJar_Integration {
 		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', array( $this, 'split_cart_negative_fee_by_charged_taxes' ), 20, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'record_no_tax_charged' ), 20, 2 );
 		add_action( 'woocommerce_checkout_create_order', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
-		add_action( 'woocommerce_checkout_create_subscription', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
+		// A subscription records its own recurring cart's lookup, not the main cart's.
+		add_action( 'woocommerce_checkout_create_subscription', Closure::fromCallable( array( $this, 'record_subscription_lookup_at_checkout' ) ), 10, 4 );
+		add_filter( 'wcs_renewal_order_created', Closure::fromCallable( array( $this, 'look_up_renewal_of_unanswered_subscription' ) ), 10, 2 );
 
 		add_filter( 'woocommerce_rate_label', array( $this, 'cleanup_tax_label' ) );
 		add_filter( 'woocommerce_cart_tax_totals', array( $this, 'aggregate_tax_totals' ), 10, 2 );
@@ -1338,6 +1519,9 @@ class WC_Connect_TaxJar_Integration {
 		} finally {
 			$this->is_cart_lookup = false;
 		}
+		if ( ! empty( $wc_cart_object->recurring_cart_key ) ) {
+			$this->record_recurring_cart_lookup( (string) $wc_cart_object->recurring_cart_key, $taxes, $this->unanswered_lookups > $unanswered_before );
+		}
 		// Checkout creates the order from WC()->cart. Another cart totalled during its total,
 		// like each recurring cart WooCommerce Subscriptions totals, uses its answers for its
 		// own totals below and then gives the main cart's back. A cart totalled on its own,
@@ -1533,6 +1717,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0 === $this->main_cart_total_depth && WC()->cart instanceof WC_Cart && WC()->cart === $wc_cart_object ) {
 			$this->forget_answers();
 			$this->main_cart_lookup_unanswered = false;
+			$this->recurring_cart_lookups      = array();
 		}
 	}
 
@@ -1590,6 +1775,14 @@ class WC_Connect_TaxJar_Integration {
 		} else {
 			$address = $this->fill_missing_backend_street( $address, $order );
 		}
+
+		// Recalculate taxes each line in its product's current class, and asks about it in
+		// that class. Update and Save don't: they recalculate no tax.
+		unset( $this->recalculate_tax_class_moves[ (int) $order_id ], $this->recalculate_tax_class_notes[ (int) $order_id ] );
+		if ( doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) ) {
+			$this->recalculate_tax_class_moves[ (int) $order_id ] = $this->find_recalculate_tax_class_moves( $order );
+		}
+
 		$line_items = $this->get_backend_line_items( $order );
 		if ( method_exists( $order, 'get_shipping_total' ) ) {
 			$shipping = $order->get_shipping_total(); // Woo 3.0+
@@ -1616,7 +1809,7 @@ class WC_Connect_TaxJar_Integration {
 
 		// WooCommerce then taxes the order from the rate table. If the lookup got no answer
 		// and no saved rate applies, the order gets no tax, and a note (see
-		// note_unanswered_recalculation()). A locked order keeps its tax and is not noted.
+		// note_recalculation()). A locked order keeps its tax and is not noted.
 		unset( $this->unanswered_recalculations[ (int) $order_id ] );
 		if ( $this->unanswered_lookups > $unanswered_before && doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) && ! $this->order_tax_is_locked( $order ) ) {
 			$this->unanswered_recalculations[ (int) $order_id ] = 'looked_up';
@@ -1633,6 +1826,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->admin_recalculation_rate_ids[ (int) $order_id ] = array();
 		if ( is_array( $taxes ) ) {
 			$this->orders_answered_in_request[ (int) $order_id ] = true;
+			unset( $this->orders_unanswered_in_request[ (int) $order_id ] );
 		}
 		if ( is_array( $taxes ) && ! empty( $taxes['rate_ids'] ) ) {
 			foreach ( $line_items as $item_key => $line_item ) {
@@ -1661,6 +1855,104 @@ class WC_Connect_TaxJar_Integration {
 		 * Recalculate then recalculates them, so WooCommerce adds one per rate the
 		 * order is charged under that rate's own name.
 		 */
+	}
+
+	/**
+	 * The product lines Recalculate moves to their product's current tax class.
+	 *
+	 * A line keeps the class it was added in, and the order screen posts it back with
+	 * every Recalculate. Until the order's tax is locked (see order_tax_is_locked()), the
+	 * order follows its products, as a REST or app edit that sends the product does: the
+	 * line is asked about and taxed in its product's class, and the answer is saved
+	 * there. Not a line whose product was deleted, nor one whose product is in a class
+	 * the store no longer has.
+	 *
+	 * @param WC_Order $order The order, before the form is saved.
+	 * @return array<int, string> The new class of each line that moves, by line id.
+	 */
+	private function find_recalculate_tax_class_moves( $order ) {
+		$moves = array();
+		foreach ( $order->get_items() as $item_id => $item ) {
+			if ( ! $item instanceof WC_Order_Item_Product ) {
+				continue;
+			}
+
+			$product = $item->get_product();
+			if ( ! $product instanceof WC_Product ) {
+				continue;
+			}
+
+			// A variation "Same as parent" gives its parent's class, as set_product() sets it.
+			$tax_class = (string) $product->get_tax_class();
+			if ( $tax_class === (string) $item->get_tax_class() || ( '' !== $tax_class && ! in_array( $tax_class, WC_Tax::get_tax_class_slugs(), true ) ) ) {
+				continue;
+			}
+
+			$moves[ (int) $item_id ] = $tax_class;
+		}
+
+		return $moves;
+	}
+
+	/**
+	 * Move the lines Recalculate found in find_recalculate_tax_class_moves() to their
+	 * product's class, once WooCommerce has saved the order screen's form, which sets each
+	 * line's saved class again. WooCommerce taxes the lines right after, in their new class.
+	 *
+	 * Hooked to woocommerce_saved_order_items by init().
+	 *
+	 * @param mixed $order_id The order whose items were saved.
+	 */
+	private function move_recalculated_lines_to_product_tax_class( $order_id ) {
+		$order_id = absint( $order_id );
+		$moves    = $this->recalculate_tax_class_moves[ $order_id ] ?? array();
+		unset( $this->recalculate_tax_class_moves[ $order_id ] );
+
+		if ( ! $moves || ! doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) ) {
+			return;
+		}
+
+		$notes = array();
+		foreach ( $moves as $item_id => $tax_class ) {
+			$item = WC_Order_Factory::get_order_item( $item_id );
+			if ( ! $item instanceof WC_Order_Item_Product || (int) $item->get_order_id() !== $order_id ) {
+				continue;
+			}
+
+			$from = (string) $item->get_tax_class();
+			if ( $from === $tax_class ) {
+				continue;
+			}
+
+			try {
+				$item->set_tax_class( $tax_class );
+			} catch ( WC_Data_Exception $e ) {
+				continue;
+			}
+
+			// WooCommerce taxes the line again right after, in its new class: the class it
+			// was taxed in is not kept (see remember_order_item_taxed_tax_class()). On a
+			// VAT exempt order WooCommerce takes its tax off without firing the hook that
+			// would forget it.
+			$this->recalculate_moving_item_id = (int) $item_id;
+			try {
+				$item->save();
+			} finally {
+				$this->recalculate_moving_item_id = null;
+			}
+
+			$notes[ (int) $item_id ] = sprintf(
+				/* translators: 1: product name, 2: tax class before, 3: tax class after, such as "Clothing 20010". */
+				__( 'Tax class of %1$s changed from %2$s to %3$s to match the product.', 'woocommerce-services' ),
+				wp_strip_all_tags( $item->get_name() ),
+				$this->get_tax_class_label( $from ),
+				$this->get_tax_class_label( $tax_class )
+			);
+		}
+
+		if ( $notes ) {
+			$this->recalculate_tax_class_notes[ $order_id ] = $notes;
+		}
 	}
 
 	/**
@@ -2323,7 +2615,9 @@ class WC_Connect_TaxJar_Integration {
 				$quantity       = $item->get_quantity();
 				$unit_price     = empty( $quantity ) ? $item->get_subtotal() : wc_format_decimal( $item->get_subtotal() / $quantity );
 				$discount       = wc_format_decimal( $item->get_subtotal() - $item->get_total() );
-				$tax_class_name = $item->get_tax_class();
+				// Recalculate moves the line to its product's class first, see
+				// find_recalculate_tax_class_moves().
+				$tax_class_name = $this->recalculate_tax_class_moves[ (int) $order->get_id() ][ (int) $item_key ] ?? $item->get_tax_class();
 				$tax_status     = $item->get_tax_status();
 				$product        = $item->get_product();
 			} else { // Woo 2.6
@@ -5129,8 +5423,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Each checkout step is its own request, so without this every step waits for the
 	 * same failing server. Placing the order always asks: its total is what the shopper
-	 * pays, and the server may be back. Order lookups always ask too, because no shopper
-	 * is waiting on them.
+	 * pays, and the server may be back. Order lookups do not use this. An order's payment
+	 * page remembers a failure by order instead (see look_up_order_on_pay_page()), and the
+	 * other order lookups always ask, because no shopper is waiting on them.
 	 *
 	 * @param string $cache_key Cache key of the lookup.
 	 * @return bool
@@ -5175,8 +5470,10 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * Raise it if the tax service often takes longer than this to answer your store. A
 		 * lookup that takes longer counts as failed, so the cart shows no tax until the
-		 * order is placed, and each step can make the shopper wait this long. Placing the
-		 * order and order lookups do not use this limit.
+		 * order is placed, and each step can make the shopper wait this long. From 3.7.8 it
+		 * also limits the lookup when the payment page of an order whose last lookup got no
+		 * answer is shown. Placing the order, paying for an order and other order lookups do
+		 * not use this limit.
 		 *
 		 * @since 3.7.7
 		 *
@@ -5188,16 +5485,19 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Send a lookup, with a short time limit when a shopper is waiting on a cart total.
+	 * Send a lookup, with a short time limit when a shopper is waiting on a cart total or
+	 * on an order's payment page.
 	 *
-	 * Placing the order keeps the long limit. A failure there charges $0 tax and cannot be
-	 * collected later, and the earlier steps skip a failed lookup, so it costs one wait.
+	 * Placing the order and paying for an order keep the long limit. A failure there
+	 * charges the saved rates or $0 tax, which cannot be collected later, and the earlier
+	 * steps and page views skip a failed lookup, so it costs one wait.
 	 *
 	 * @param string $json Request body.
 	 * @return mixed What smartcalcs_request() returned.
 	 */
 	private function send_lookup( $json ) {
-		if ( ! $this->is_cart_lookup || $this->is_placing_order() ) {
+		$short_limit = $this->is_pay_page_lookup || ( $this->is_cart_lookup && ! $this->is_placing_order() );
+		if ( ! $short_limit ) {
 			return $this->smartcalcs_request( $json );
 		}
 
@@ -5402,8 +5702,10 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		// Admin order edits recalculate over AJAX and are handled by calculate_backend_totals().
-		// That skips an order whose tax is locked, so its tax is preserved here instead.
-		if ( wp_doing_ajax() && ! $this->order_tax_is_locked( $order ) ) {
+		// That skips an order whose tax is locked, so its tax is preserved here instead. An
+		// order asked about again after a lookup that got no answer is not such an edit: the
+		// Action Scheduler's async runner, an AJAX request, creates renewals too.
+		if ( wp_doing_ajax() && ! $this->order_tax_is_locked( $order ) && ! isset( $this->orders_asked_again[ (int) $order->get_id() ] ) ) {
 			return false;
 		}
 
@@ -5529,17 +5831,18 @@ class WC_Connect_TaxJar_Integration {
 	 * restore them or re-apply the order's own rates. A negative fee takes off the tax
 	 * the other items get (see split_discounts_by_charged_taxes()).
 	 *
-	 * The rate is fixed when the order is placed; the amount follows the order. If no
-	 * item, fee or shipping amount changed, the recorded tax is restored exactly (so a
-	 * plain re-save moves nothing, and a hand-typed figure survives it). If some did,
-	 * the rates recorded on the order's tax lines are re-applied to the items that
-	 * changed, and the order gets a note with the old and new tax. See
-	 * restore_order_taxes_after_recalculation().
+	 * If no item, fee or shipping amount changed, the recorded tax is restored exactly
+	 * (so a plain re-save moves nothing, and a hand-typed figure survives it), and
+	 * TaxJar is not asked.
 	 *
-	 * Two cases ask TaxJar for fresh rates instead, once the totals are recalculated:
-	 * the address the order is taxed on changed (a stored rate belongs to the old
-	 * address), or the order has no tax yet and its items changed, as a new order's
-	 * have (there is no rate to re-use). See lookup_order_taxes().
+	 * Until the order is locked its tax is not final, so an edit that changes what the
+	 * tax is based on asks TaxJar once the totals are recalculated, as checkout does
+	 * for every cart change: a stored rate can be wrong for the new amount (New York
+	 * taxes clothing only over $110), and a new item or shipping may have none. See
+	 * order_needs_tax_lookup() and lookup_order_taxes(). If TaxJar doesn't answer, the
+	 * rates recorded on the order's tax lines are re-applied to the items that changed,
+	 * the order gets a note, and its next recalculation asks again. See
+	 * restore_order_taxes_after_recalculation().
 	 *
 	 * An order whose tax is locked (see order_tax_is_locked()) is different: the tax it
 	 * was charged stays exactly as it is, whatever the edit, TaxJar is not asked, and the
@@ -5618,20 +5921,23 @@ class WC_Connect_TaxJar_Integration {
 
 		// What changed has to be read now: WC saves the order (and its items) while it
 		// recalculates, which clears the pending changes this relies on.
-		$snapshot['base_changes']   = $this->find_order_tax_base_changes( $order );
+		$snapshot['base_changes']   = $this->find_order_tax_base_changes( $order, $snapshot['locked'] );
 		$snapshot['address_before'] = $this->find_order_tax_address_change( $order );
 		$snapshot['no_tax_charged'] = empty( $snapshot['tax_lines'] ) && $this->order_records_no_tax_charged( $order );
-		$snapshot                   = $this->find_what_no_tax_record_does_not_cover( $order, $snapshot );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
-		// A locked order is not looked up again: its tax stays at what was charged.
-		$snapshot['lookup'] = ! $snapshot['locked'] && $this->order_needs_tax_lookup( $snapshot );
+		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
 
-		// A refund records its tax against the order's rate ids. TaxJar's rates for a new
-		// address are stored under other ids, so after a lookup the refunded tax would
-		// belong to rates the order no longer has. Keep the recorded rates instead; the
-		// admin does not let a refunded order be edited at all.
-		$snapshot['kept_for_refunds'] = $snapshot['lookup'] && ! empty( $snapshot['tax_lines'] ) && 0.0 !== (float) $order->get_total_tax_refunded();
+		// A locked order is not looked up again: its tax stays at what was charged. An order
+		// asked about again before its customer pays is looked up on the Store API's route
+		// too (see look_up_unanswered_order()).
+		$snapshot['lookup'] = ! $snapshot['locked'] && ( isset( $this->orders_asked_again[ (int) $order->get_id() ] ) || $this->order_needs_tax_lookup( $snapshot ) );
+
+		// A refund records its tax against the order's rate ids. TaxJar's rates can be
+		// stored under other ids (always for a new address), so after a lookup the
+		// refunded tax would belong to rates the order no longer has. Keep the recorded
+		// rates instead; the admin does not let a refunded order be edited at all.
+		$snapshot['kept_for_refunds'] = $snapshot['lookup'] && ! empty( $snapshot['tax_lines'] ) && $this->order_has_refunded_tax( $order );
 		if ( $snapshot['kept_for_refunds'] ) {
 			$snapshot['lookup'] = false;
 		}
@@ -5803,16 +6109,17 @@ class WC_Connect_TaxJar_Integration {
 	 * restores each from its own snapshot.
 	 *
 	 * - Nothing taxable changed: the recorded tax is restored exactly.
-	 * - Something changed: the order's recorded rates are re-applied to the changed
-	 *   items (see reapply_order_tax_rates()).
+	 * - Something taxable or the taxed address changed (see order_needs_tax_lookup()):
+	 *   TaxJar is asked and its rates replace the order's tax. If that fails, the cases
+	 *   below apply, and a note says the tax could not be updated.
+	 * - Something changed and TaxJar was not asked or did not answer: the order's
+	 *   recorded rates are re-applied to the changed items (see
+	 *   reapply_order_tax_rates()).
 	 * - Something changed but the order does not record its rates (orders from before
 	 *   WC 3.7): the recorded tax is restored and a note says it was not updated.
-	 * - The taxed address changed, or a new order has no tax yet: TaxJar is asked and
-	 *   its rates replace the order's tax. If that fails, the cases above apply as if
-	 *   no lookup was due, and a note says the tax could not be updated.
-	 * - The taxed address changed on an order with refunded tax: TaxJar is not asked,
-	 *   so the refunds keep matching the order's rates. The cases above apply, and a
-	 *   note says why the tax was not updated.
+	 * - Something changed on an order with refunded tax: TaxJar is not asked, so the
+	 *   refunds keep matching the order's rates. The cases above apply, and a note
+	 *   about a new address says why the tax was not updated for it.
 	 * - The order's tax is locked (see order_tax_is_locked()): none of the above. The tax
 	 *   charged stays exactly as it was, and an edit gets a note that says what changed
 	 *   and what to do next (see keep_charged_order_tax()).
@@ -5853,28 +6160,67 @@ class WC_Connect_TaxJar_Integration {
 		// Everything to say about this recalculation goes in one note.
 		$notes = array();
 
+		// The tax service did not answer: the next recalculation asks again.
+		if ( $this->unanswered_lookups > $unanswered_before ) {
+			$this->mark_unanswered_lookup( $order );
+			$this->order_lookup_outcomes[ $order_id ] = 'unanswered';
+		} elseif ( $snapshot['lookup'] && ! is_array( $lookup ) && null !== $lookup ) {
+			// The address was refused (a 400 or 404, or an address that cannot be sent):
+			// that is an answer, and asking again would get the same one. A checkout with
+			// such an address is not marked either. The note below says what to check.
+			$this->order_lookup_outcomes[ $order_id ] = $lookup;
+			if ( $this->order_records_unanswered_lookup( $order ) ) {
+				$this->unmark_unanswered_lookup( $order );
+			}
+		} elseif ( $snapshot['lookup'] ) {
+			$this->order_lookup_outcomes[ $order_id ] = 'answered';
+		} else {
+			// Nothing was asked, as for an order with refunded tax: that is not an answer.
+			$this->order_lookup_outcomes[ $order_id ] = 'not_looked_up';
+		}
+		// A lookup before the customer pays that fails again says nothing here: the payment
+		// page can be shown many times. See look_up_order_before_payment().
+		$quiet = ! is_array( $lookup ) && isset( $this->quiet_order_lookups[ $order_id ] );
+
 		if ( is_array( $lookup ) ) {
 			$this->orders_answered_in_request[ $order_id ] = true;
+			unset( $this->orders_unanswered_in_request[ $order_id ] );
 
+			// Every line is taxed again, in its own class.
+			foreach ( $order->get_items() as $item ) {
+				$this->forget_order_item_taxed_tax_class( $item );
+			}
 			$notes = $this->apply_looked_up_order_taxes( $order, $lookup, $snapshot );
 		} elseif ( empty( $snapshot['tax_lines'] ) ) {
+			// WooCommerce's tax stands, or none: either way in each line's own class.
+			foreach ( $order->get_items() as $item ) {
+				$this->forget_order_item_taxed_tax_class( $item );
+			}
 			// No tax lines to keep. An order TaxJar answered for and taxed none of stays at
 			// no tax; otherwise what WC calculated stands, as before the lookup existed.
 			// Whether the tax service did not answer and no saved rate applied is read
 			// first: restoring no tax would also take off a saved rate's tax.
-			$untaxed = false === $lookup && $this->unanswered_lookups > $unanswered_before && $this->order_got_no_tax( $order );
+			$unanswered = false === $lookup && $this->unanswered_lookups > $unanswered_before;
+			$untaxed    = $unanswered && $this->order_got_no_tax( $order );
 			if ( ! empty( $snapshot['keeps_no_tax'] ) ) {
 				$this->restore_order_taxes( $order, $snapshot );
 			}
 
 			if ( $untaxed ) {
 				// The order has no tax because the tax service did not answer.
-				if ( ! $this->untaxed_order_is_noted( $order ) ) {
+				if ( ! $quiet && ! $this->untaxed_order_is_noted( $order ) ) {
 					$notes[] = $this->get_untaxed_order_note();
 					$this->record_untaxed_order( $order );
 				}
 			} else {
 				$notes[] = $this->get_failed_order_tax_lookup_note( $lookup );
+				// The store's saved rates taxed the order, and the note does not say how
+				// much: a later answer's "Tax recalculated" note starts from the tax before.
+				// A lookup before the customer pays keeps it itself (see
+				// look_up_order_on_pay_page()), and a new order had no tax before.
+				if ( $unanswered && ! $quiet && $order_id && ! isset( $this->orders_created_in_request['ids'][ $order_id ] ) && 'checkout-draft' !== $order->get_status() ) {
+					$this->remember_tax_before_saved_rates( $order, (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'] );
+				}
 			}
 		} elseif ( empty( $snapshot['base_changes']['has_changes'] ) ) {
 			$this->restore_order_taxes( $order, $snapshot );
@@ -5894,7 +6240,7 @@ class WC_Connect_TaxJar_Integration {
 		// A note about the new address says what was done instead, with the tax change.
 		if ( ! is_array( $lookup ) && null !== $lookup && ! empty( $snapshot['tax_lines'] ) && null !== $snapshot['address_before'] ) {
 			$notes[] = $this->get_failed_order_tax_update_note( $order, $lookup, $reapplied );
-		} elseif ( ! empty( $snapshot['kept_for_refunds'] ) ) {
+		} elseif ( ! empty( $snapshot['kept_for_refunds'] ) && null !== $snapshot['address_before'] ) {
 			$notes[] = $this->get_kept_order_tax_note(
 				$order,
 				__( 'Tax was not updated for the new address, because this order has refunded tax.', 'woocommerce-services' ),
@@ -5919,8 +6265,14 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$notes = array_filter( $notes );
-		if ( $notes ) {
+		if ( $notes && ! $quiet ) {
 			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
+		}
+
+		// The order's tax is told now: by the answer, or by a note that says what the
+		// recorded rates moved it to. A later "Tax recalculated" note starts from it.
+		if ( is_array( $lookup ) || ( null !== $reapplied && $reapplied['moved'] && ! $quiet && 'checkout-draft' !== $order->get_status() ) ) {
+			$this->restart_tax_before_saved_rates( $order );
 		}
 
 		$this->forget_order_tax_edit( $order );
@@ -6055,6 +6407,95 @@ class WC_Connect_TaxJar_Integration {
 			// earlier back as Standard). The line keeps the product's class and its tax.
 			return;
 		}
+	}
+
+	/**
+	 * Remember the tax class a line was taxed in when a save changes its class.
+	 *
+	 * The line's tax, and the rates it carries, still belong to the class it had until a
+	 * recalculation taxes it again. Within the request, find_order_tax_base_changes()
+	 * sees the change; a later request would read those rates as its new class's, and
+	 * give them to a new item in that class. So the old class is kept on the line (see
+	 * TAXED_TAX_CLASS_META) until it is taxed again (see
+	 * forget_order_item_taxed_tax_class()). Only for a line that carries tax, and not
+	 * when the same save sets its tax too, nor when Recalculate moves the line to its
+	 * product's class, which taxes it again in the same request. A line moved on again
+	 * keeps the class it was taxed in.
+	 *
+	 * Hooked to woocommerce_before_order_item_object_save by init().
+	 *
+	 * @param WC_Order_Item|mixed $item The item about to be saved.
+	 */
+	private function remember_order_item_taxed_tax_class( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product || ! $item->get_id() || (int) $item->get_id() === $this->recalculate_moving_item_id ) {
+			return;
+		}
+
+		// get_data() still holds the saved values until the save applies the changes.
+		$saved   = $item->get_data();
+		$changes = $item->get_changes();
+		if ( ! array_key_exists( 'tax_class', $changes ) || (string) $saved['tax_class'] === (string) $item->get_tax_class() ) {
+			return;
+		}
+
+		if ( array_key_exists( 'taxes', $changes ) ) {
+			$item->delete_meta_data( self::TAXED_TAX_CLASS_META );
+			return;
+		}
+
+		if ( ! $item->meta_exists( self::TAXED_TAX_CLASS_META ) && ! empty( $saved['taxes']['total'] ) ) {
+			$item->update_meta_data( self::TAXED_TAX_CLASS_META, (string) $saved['tax_class'] );
+		}
+	}
+
+	/**
+	 * The tax class a line's tax belongs to, when a save changed the line's class without
+	 * taxing it again (see remember_order_item_taxed_tax_class()).
+	 *
+	 * @param WC_Order_Item|mixed $item An order item.
+	 * @return string|null The class, '' for Standard; null when the line was taxed in its own class.
+	 */
+	private function get_order_item_taxed_tax_class( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product || ! $item->meta_exists( self::TAXED_TAX_CLASS_META ) ) {
+			return null;
+		}
+
+		return (string) $item->get_meta( self::TAXED_TAX_CLASS_META, true, 'edit' );
+	}
+
+	/**
+	 * Forget the tax class a line was taxed in once it is taxed again, in its own class.
+	 *
+	 * Saved at once: the recalculation may not save the line again.
+	 *
+	 * @param WC_Order_Item|mixed $item An order item.
+	 */
+	private function forget_order_item_taxed_tax_class( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product || ! $item->meta_exists( self::TAXED_TAX_CLASS_META ) ) {
+			return;
+		}
+
+		$item->delete_meta_data( self::TAXED_TAX_CLASS_META );
+		if ( $item->get_id() ) {
+			$item->save_meta_data();
+		}
+	}
+
+	/**
+	 * Forget the tax class a line was taxed in when WooCommerce has taxed it in its own
+	 * class and that tax stands: not when restore_order_taxes_after_recalculation() then
+	 * decides the line's tax, which forgets it itself when it taxes the line again.
+	 *
+	 * Hooked to woocommerce_order_item_after_calculate_taxes by init().
+	 *
+	 * @param WC_Order_Item|mixed $item The item WooCommerce just taxed.
+	 */
+	private function forget_taxed_tax_class_after_calculate_taxes( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product || isset( $this->pre_recalculation_tax_snapshots[ (int) $item->get_order_id() ] ) ) {
+			return;
+		}
+
+		$this->forget_order_item_taxed_tax_class( $item );
 	}
 
 	/**
@@ -6205,6 +6646,7 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$hidden_keys[] = self::ADDED_AFTER_TAX_CHARGED_META;
+		$hidden_keys[] = self::TAXED_TAX_CLASS_META;
 
 		return $hidden_keys;
 	}
@@ -6442,12 +6884,17 @@ class WC_Connect_TaxJar_Integration {
 	 * added (no id yet, or first saved in this request), and an item removed (still
 	 * saved, but no longer on the order; or deleted or retyped earlier in this request).
 	 *
-	 * @param WC_Order $order The order about to be recalculated.
+	 * @param WC_Order $order  The order about to be recalculated.
+	 * @param bool     $locked Whether the order's tax is locked (see order_tax_is_locked()).
 	 * @return array {
 	 *   @type int[] $known_ids        Items saved before this request, still on the order.
 	 *   @type int[] $changed_ids      Saved items whose taxable amount, tax class or tax status changed.
 	 *   @type array $reclassed        Changed items whose tax class or tax status changed, keyed by item
 	 *                                 id: the tax class they were taxed in.
+	 *   @type array $taxed_in         Lines whose class changed in an earlier request without them being
+	 *                                 taxed again, keyed by item id: the tax class they were taxed in (see
+	 *                                 remember_order_item_taxed_tax_class()). On an order that is not
+	 *                                 locked they are also changed and reclassed: this edit taxes them again.
 	 *   @type array $new_item_taxes   Taxes of new items that arrived already taxed, keyed by spl_object_id().
 	 *   @type array $removed_rate_ids Rate ids of removed items: 'classes' keyed by tax class, and 'shipping';
 	 *                                 'untaxed_shipping' is true when a removed shipping line carried no tax.
@@ -6455,11 +6902,12 @@ class WC_Connect_TaxJar_Integration {
 	 *   @type bool  $has_changes      Whether anything taxable changed, including additions and removals.
 	 * }
 	 */
-	private function find_order_tax_base_changes( $order ) {
+	private function find_order_tax_base_changes( $order, $locked = false ) {
 		$types          = array( 'line_item', 'fee', 'shipping' );
 		$known_ids      = array();
 		$changed_ids    = array();
 		$reclassed      = array();
+		$taxed_in       = array();
 		$new_item_taxes = array();
 		$added          = false;
 		$marked_ids     = array();
@@ -6492,9 +6940,18 @@ class WC_Connect_TaxJar_Integration {
 
 			$known_ids[] = $item_id;
 
-			$moved = $this->order_item_tax_base_moved( $item );
+			$moved       = $this->order_item_tax_base_moved( $item );
+			$taxed_class = $this->get_order_item_taxed_tax_class( $item );
 			if ( array_key_exists( 'tax_class', $moved ) || array_key_exists( 'tax_status', $moved ) ) {
-				$reclassed[ $item_id ] = (string) ( $moved['tax_class'] ?? $item->get_tax_class() );
+				$reclassed[ $item_id ] = $taxed_class ?? (string) ( $moved['tax_class'] ?? $item->get_tax_class() );
+			} elseif ( null !== $taxed_class && $taxed_class !== (string) $item->get_tax_class() ) {
+				// Its class changed in an earlier request and it was not taxed again. A
+				// locked order keeps its tax; any other order taxes it again now.
+				$taxed_in[ $item_id ] = $taxed_class;
+				if ( ! $locked ) {
+					$reclassed[ $item_id ] = $taxed_class;
+					$moved['tax_class']    = $taxed_class;
+				}
 			}
 
 			if ( $moved ) {
@@ -6541,7 +6998,7 @@ class WC_Connect_TaxJar_Integration {
 				$removed_rate_ids['shipping']         = array_unique( array_merge( $removed_rate_ids['shipping'], $rate_ids ) );
 				$removed_rate_ids['untaxed_shipping'] = $removed_rate_ids['untaxed_shipping'] || ( ! $rate_ids && $this->shipping_line_could_carry_tax( $saved_items[ $item_id ] ) );
 			} elseif ( $rate_ids && ! $this->is_negative_fee( $saved_items[ $item_id ] ) ) {
-				$tax_class                                 = $saved_items[ $item_id ]->get_tax_class();
+				$tax_class                                 = $this->get_order_item_taxed_tax_class( $saved_items[ $item_id ] ) ?? $saved_items[ $item_id ]->get_tax_class();
 				$removed_rate_ids['classes'][ $tax_class ] = array_unique( array_merge( $removed_rate_ids['classes'][ $tax_class ] ?? array(), $rate_ids ) );
 			}
 		}
@@ -6550,6 +7007,7 @@ class WC_Connect_TaxJar_Integration {
 			'known_ids'        => $known_ids,
 			'changed_ids'      => $changed_ids,
 			'reclassed'        => $reclassed,
+			'taxed_in'         => $taxed_in,
 			'new_item_taxes'   => $new_item_taxes,
 			'removed_rate_ids' => $removed_rate_ids,
 			'removed_items'    => array_filter(
@@ -6587,8 +7045,13 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * The taxes of an order's taxable negative fees: they take off only the tax the order's
-	 * items are charged.
+	 * The taxes of an order's negative fees: they take off only the tax the order's items
+	 * are charged.
+	 *
+	 * A negative fee that is not taxable is split too, as a taxable one is: WooCommerce
+	 * takes tax off a negative fee whatever its tax status (WC_Order_Item_Fee::
+	 * calculate_taxes(), WC_Cart_Totals::get_fees_from_cart()), so every path gives it the
+	 * same tax (WOOTAX-444).
 	 *
 	 * Uses only the taxes on the order's items (or the ones given), never the rate table,
 	 * so no TaxJar request is made (see split_discounts_by_charged_taxes()).
@@ -6597,8 +7060,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @param array    $taxes_by_item Optional: the taxes ('total', by rate id) each item gets,
 	 *                                by spl_object_id() of the item, where they are not yet set
 	 *                                on it. Default: the item's own.
-	 * @return array Tax by rate id, by spl_object_id() of each taxable negative fee. Empty
-	 *               for a fee that takes no tax off.
+	 * @return array Tax by rate id, by spl_object_id() of each negative fee. Empty for a
+	 *               fee that takes no tax off.
 	 */
 	private function split_negative_fees_taxes( $order, array $taxes_by_item = array() ) {
 		$lines = array();
@@ -6618,7 +7081,7 @@ class WC_Connect_TaxJar_Integration {
 
 		$discounts = array();
 		foreach ( $order->get_fees() as $fee ) {
-			if ( $this->is_negative_fee( $fee ) && 'taxable' === $fee->get_tax_status() ) {
+			if ( $this->is_negative_fee( $fee ) ) {
 				$discounts[ spl_object_id( $fee ) ] = (float) $fee->get_total();
 			}
 		}
@@ -6881,8 +7344,9 @@ class WC_Connect_TaxJar_Integration {
 	 * the ones that add first (WC_Cart_Fees::get_fees(); the woocommerce_sort_fees_callback
 	 * filter can change that). A fee taxed after a discount is not taxed yet when the
 	 * discount is: each time a fee is taxed, the discounts before it are split again, so
-	 * the last split counts every fee, as the order's split does. A fee that is not
-	 * taxable, and a VAT-exempt customer, keep WooCommerce's result, as on the order.
+	 * the last split counts every fee, as the order's split does. A discount fee that is
+	 * not taxable is split too, as WooCommerce splits it whatever its tax status
+	 * (WOOTAX-444). A VAT-exempt customer keeps WooCommerce's result.
 	 *
 	 * The fee being taxed is always split. A discount before it is split again only while
 	 * it still has the taxes this split last gave it in this total. Any change to them
@@ -6934,9 +7398,7 @@ class WC_Connect_TaxJar_Integration {
 		foreach ( $this->cart_fees_taxed as $key => $row ) {
 			$row_total = wc_remove_number_precision( (float) $row->total );
 			if ( $row_total < 0 ) {
-				if ( ! empty( $row->object->taxable ) ) {
-					$discounts[ $key ] = $row_total;
-				}
+				$discounts[ $key ] = $row_total;
 				continue;
 			}
 
@@ -7214,7 +7676,7 @@ class WC_Connect_TaxJar_Integration {
 	 * rates it was charged at (a rate it paid nothing under stays at $0); a new item or
 	 * fee, or one whose tax class or status changed, at the rates of an existing item in
 	 * the same tax class; a new shipping line at the rates of the existing shipping.
-	 * A taxable negative fee takes off only the tax the other items get (see
+	 * A negative fee, taxable or not, takes off only the tax the other items get (see
 	 * split_discounts_by_charged_taxes()), also when the edit left it as it was: its share
 	 * of each item follows what the items cost and are charged now, as on Recalculate.
 	 * If the edit removed the last item of that class (or all the shipping), the rates
@@ -7241,8 +7703,10 @@ class WC_Connect_TaxJar_Integration {
 
 		foreach ( $plan['items'] as $planned ) {
 			$planned['item']->set_taxes( $planned['taxes'] );
+			// Taxed again, in its own class. An item left as it was keeps its tax.
 			if ( $planned['run_hook'] ) {
 				$this->run_order_item_tax_hook( $planned['item'] );
+				$this->forget_order_item_taxed_tax_class( $planned['item'] );
 			}
 		}
 
@@ -7287,8 +7751,9 @@ class WC_Connect_TaxJar_Integration {
 
 			$item_rate_ids = array_keys( $snapshot['item_taxes'][ $item_id ]['total'] );
 
-			// An item moved to another class was taxed in, and leaves its rates to, the old one.
-			$tax_class                       = $snapshot['base_changes']['reclassed'][ (int) $item_id ] ?? $item->get_tax_class();
+			// An item moved to another class was taxed in, and leaves its rates to, the old
+			// one, also when it was moved in an earlier request and not taxed again.
+			$tax_class                       = $snapshot['base_changes']['reclassed'][ (int) $item_id ] ?? $snapshot['base_changes']['taxed_in'][ (int) $item_id ] ?? $item->get_tax_class();
 			$rate_ids_by_class[ $tax_class ] = array_unique( array_merge( $rate_ids_by_class[ $tax_class ] ?? array(), $item_rate_ids ) );
 		}
 
@@ -7357,7 +7822,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @return string[] The lines' and shipping's names, keyed by item id.
 	 */
 	private function find_unrated_lines( $order, array $snapshot ) {
-		if ( empty( $snapshot['tax_lines'] ) || ! empty( $snapshot['locked'] ) || 0.0 !== (float) $order->get_total_tax_refunded() ) {
+		if ( empty( $snapshot['tax_lines'] ) || ! empty( $snapshot['locked'] ) || $this->order_has_refunded_tax( $order ) ) {
 			return array();
 		}
 
@@ -7451,7 +7916,8 @@ class WC_Connect_TaxJar_Integration {
 				$is_rated = 0.0 !== (float) $this->get_order_item_saved_base( $item )['total'] || 0.0 === (float) $item->get_total();
 			}
 
-			$is_discount_fee = $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status();
+			// Taxable or not: WooCommerce takes tax off a negative fee whatever its tax status.
+			$is_discount_fee = $this->is_negative_fee( $item );
 
 			// An item the edit left as it was keeps its tax. Not a discount fee: its tax
 			// follows the other items', split below.
@@ -7476,8 +7942,8 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			// A negative fee takes off the tax the other items get, whether it is new,
-			// changed, moved to another class or made taxable, or left as it was while
-			// the items it is shared over changed: split once they are planned.
+			// changed, moved to another class, made taxable or not taxable, or left as it
+			// was while the items it is shared over changed: split once they are planned.
 			if ( $is_discount_fee ) {
 				$negative_fees[ count( $planned ) ] = $item;
 				$planned[]                          = array(
@@ -7812,6 +8278,499 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Mark an order placed from a cart whose lookup got no answer, so that its next
+	 * recalculation asks the tax service again while it is not locked. See
+	 * LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * Hooked to woocommerce_checkout_order_created and
+	 * woocommerce_store_api_checkout_order_processed by init().
+	 *
+	 * @param WC_Order|mixed $order The order placed.
+	 */
+	private function mark_unanswered_checkout_order( $order ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() ) {
+			return;
+		}
+
+		$this->mark_unanswered_lookup( $order );
+		// Saved now: a checkout does not save the order again after it is placed.
+		$order->save_meta_data();
+	}
+
+	/**
+	 * Record on an order that the tax service did not answer a lookup of its tax. Saved
+	 * with the order. See LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 */
+	private function mark_unanswered_lookup( WC_Order $order ) {
+		$this->orders_unanswered_in_request[ (int) $order->get_id() ] = true;
+		$order->update_meta_data( self::LOOKUP_UNANSWERED_META_KEY, (string) $order->get_id() );
+	}
+
+	/**
+	 * Recalculate an order whose last lookup got no answer, so that TaxJar is asked
+	 * again (see order_needs_tax_lookup()), and save it.
+	 *
+	 * Answers a cart's lookup left in this request are set aside meanwhile: with them
+	 * held, the order would not be looked up (see should_preserve_order_taxes()). The
+	 * order is looked up whatever request this runs in (see $orders_asked_again).
+	 *
+	 * @param WC_Order $order The order.
+	 * @param bool     $quiet Whether a lookup that fails again adds no note: the caller adds its own.
+	 * @return string|false 'answered' when the tax service answered (or there was nothing to
+	 *                      ask), 'unanswered' when it did not answer, 'not_looked_up' when the
+	 *                      order is not looked up (see order_has_refunded_tax()), or, when the
+	 *                      address was refused, what lookup_order_taxes() returned: false (a
+	 *                      400 or 404), ORDER_TAX_LOOKUP_BAD_ADDRESS or
+	 *                      ORDER_TAX_LOOKUP_BAD_STORE_ADDRESS.
+	 */
+	private function look_up_unanswered_order( WC_Order $order, $quiet = false ) {
+		$order_id     = (int) $order->get_id();
+		$cart_answers = array( $this->response_rate_ids, $this->response_line_items, $this->response_cart_item_keys, $this->response_shipping_answer );
+		$this->forget_answers();
+		if ( $quiet ) {
+			$this->quiet_order_lookups[ $order_id ] = true;
+		}
+		$this->orders_asked_again[ $order_id ] = true;
+		unset( $this->order_lookup_outcomes[ $order_id ] );
+
+		try {
+			$order->calculate_totals();
+			$order->save();
+		} finally {
+			unset( $this->quiet_order_lookups[ $order_id ], $this->orders_asked_again[ $order_id ] );
+			list( $this->response_rate_ids, $this->response_line_items, $this->response_cart_item_keys, $this->response_shipping_answer ) = $cart_answers;
+		}
+
+		// Not looked up at all (an order with refunded tax, or one made VAT exempt): it is
+		// still marked when the tax service has not answered for it.
+		$outcome = $this->order_lookup_outcomes[ $order_id ] ?? ( $this->order_records_unanswered_lookup( $order ) ? 'unanswered' : 'answered' );
+		unset( $this->order_lookup_outcomes[ $order_id ] );
+
+		return $outcome;
+	}
+
+	/**
+	 * Whether an order is to be looked up before its customer pays for it.
+	 *
+	 * An order that is not locked (see order_tax_is_locked()), still waits for payment,
+	 * and whose last lookup got no answer in an earlier request. Not one already asked
+	 * about in this request: WooCommerce shows the payment form again after a payment it
+	 * did not take. Not one with refunded tax either: it is not looked up (see
+	 * complete_order_tax_snapshot()), so recalculating it would ask nothing, and would
+	 * only save it again, with an order.updated webhook, on every view of its page.
+	 *
+	 * @param mixed $order The order.
+	 * @return bool
+	 */
+	private function order_awaits_lookup_before_payment( $order ) {
+		return $this->order_is_marked_before_payment( $order ) && ! $this->order_has_refunded_tax( $order );
+	}
+
+	/**
+	 * Whether an order whose last lookup got no answer in an earlier request is about to
+	 * be paid while it is not locked, whether or not it can be looked up. See
+	 * order_awaits_lookup_before_payment().
+	 *
+	 * @param mixed $order The order.
+	 * @return bool
+	 */
+	private function order_is_marked_before_payment( $order ) {
+		return $order instanceof WC_Order
+			&& ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] )
+			&& $this->order_records_unanswered_lookup( $order )
+			&& $order->needs_payment()
+			&& ! $this->order_tax_is_locked( $order );
+	}
+
+	/**
+	 * Whether some of an order's tax was refunded.
+	 *
+	 * Such an order is not looked up: a refund records its tax against the order's rate
+	 * ids, and the rates TaxJar answers can be stored under other ids. See
+	 * complete_order_tax_snapshot().
+	 *
+	 * @param WC_Order $order The order.
+	 * @return bool
+	 */
+	private function order_has_refunded_tax( WC_Order $order ) {
+		return 0.0 !== (float) $order->get_total_tax_refunded();
+	}
+
+	/**
+	 * Ask TaxJar again for the tax of an order whose last lookup got no answer, before
+	 * its payment page shows the total.
+	 *
+	 * The page shows the order passed here, so it shows the new tax. A lookup that gets
+	 * no answer again leaves the order as it is, still marked, with no note: the page can
+	 * be shown many times. An address the tax service refused takes the mark off and adds
+	 * a note once (see get_refused_payment_lookup_note()). See
+	 * look_up_order_before_payment() for the payment itself.
+	 *
+	 * The customer waits on this as on a cart step, so it is treated as one (decision D-5
+	 * on WOOTAX-470): the lookup waits at most the cart's time limit (see
+	 * get_cart_lookup_timeout()), and a lookup of the order that got no answer here or at
+	 * payment is remembered for a minute (see remember_failed_pay_page_lookup()). Views in
+	 * that minute ask nothing, and do not recalculate or save the order, so they send no
+	 * order.updated webhook. While the tax service is down, views make at most one TaxJar
+	 * request per order per minute. The payment still asks, with the full time limit, as
+	 * placing an order does.
+	 *
+	 * Hooked to before_woocommerce_pay_form by init().
+	 *
+	 * @param WC_Order|mixed $order The order the customer is about to pay.
+	 */
+	private function look_up_order_on_pay_page( $order ) {
+		if ( ! $this->order_awaits_lookup_before_payment( $order ) ) {
+			return;
+		}
+
+		if ( false !== get_transient( self::PAY_PAGE_LOOKUP_FAILED_TRANSIENT . (int) $order->get_id() ) ) {
+			// Logged even without debug logging, as a skipped cart step is (see smartcalcs_cache_request()).
+			$this->logger->log( 'Not requesting tax again for order #' . (int) $order->get_id() . ' on its payment page: its lookup failed less than a minute ago.', 'WCS Tax', true );
+
+			return;
+		}
+
+		$this->is_pay_page_lookup = true;
+		try {
+			$outcome = $this->look_up_unanswered_order( $order, true );
+		} finally {
+			$this->is_pay_page_lookup = false;
+		}
+
+		if ( 'unanswered' === $outcome ) {
+			$this->remember_failed_pay_page_lookup( $order );
+			$this->remember_tax_before_saved_rates( $order );
+		} elseif ( 'answered' !== $outcome && 'not_looked_up' !== $outcome ) {
+			$this->add_order_tax_note( $order, $this->get_refused_payment_lookup_note( $order, $outcome ) );
+		}
+	}
+
+	/**
+	 * Keep the tax an order had before the store's saved rates changed it, with no note
+	 * that says the new tax, while the tax service did not answer: before this request,
+	 * for a lookup before its customer pays, or before this recalculation, for an edit.
+	 * See TAX_BEFORE_SAVED_RATES_META_KEY. The first such change is kept: it is the tax
+	 * the order had when its lookup first got no answer, or since its last note.
+	 *
+	 * @param WC_Order   $order  The order, recalculated in this request.
+	 * @param float|null $before The tax before the saved rates changed it. Null for the
+	 *                           tax before this request (see $order_taxes_before_payment).
+	 */
+	private function remember_tax_before_saved_rates( WC_Order $order, $before = null ) {
+		$before = $before ?? $this->order_taxes_before_payment[ (int) $order->get_id() ] ?? null;
+		$now    = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+		if ( null === $before || abs( $before - $now ) < 0.000001 || null !== $this->get_tax_before_saved_rates( $order ) ) {
+			return;
+		}
+
+		$order->update_meta_data(
+			self::TAX_BEFORE_SAVED_RATES_META_KEY,
+			array(
+				'order_id' => (int) $order->get_id(),
+				'tax'      => wc_format_decimal( $before ),
+			)
+		);
+		$order->save_meta_data();
+	}
+
+	/**
+	 * The tax an order whose last lookup got no answer had before the store's saved rates
+	 * changed it with no note, from this request or an earlier one. See
+	 * TAX_BEFORE_SAVED_RATES_META_KEY and $order_taxes_before_payment.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return float|null Null when the saved rates changed nothing unnoted.
+	 */
+	private function get_tax_before_saved_rates( WC_Order $order ) {
+		$kept = $order->get_meta( self::TAX_BEFORE_SAVED_RATES_META_KEY );
+		if ( is_array( $kept ) && isset( $kept['order_id'], $kept['tax'] ) && (int) $kept['order_id'] === (int) $order->get_id() ) {
+			return (float) $kept['tax'];
+		}
+
+		return null;
+	}
+
+	/**
+	 * Start the tax an order whose last lookup got no answer had before the store's saved
+	 * rates changed it from the tax it has now, once that tax is told: a lookup answered
+	 * it, a note said what the recorded rates moved it to, or a note said the payment went
+	 * ahead with it (see ask_again_before_payment()). Without this, the "Tax
+	 * recalculated" note of a later answer would start from the tax before that note and
+	 * contradict it. Clears TAX_BEFORE_SAVED_RATES_META_KEY, and sets the tax remembered
+	 * for this request (see $order_taxes_before_payment) to the order's tax, which a
+	 * long-running process that recalculates the order several times would otherwise
+	 * keep from its first recalculation.
+	 *
+	 * @param WC_Order $order The recalculated order.
+	 */
+	private function restart_tax_before_saved_rates( WC_Order $order ) {
+		$order_id = (int) $order->get_id();
+		if ( isset( $this->order_taxes_before_payment[ $order_id ] ) ) {
+			$this->order_taxes_before_payment[ $order_id ] = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+		}
+
+		if ( $order_id && $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) ) {
+			$order->delete_meta_data( self::TAX_BEFORE_SAVED_RATES_META_KEY );
+			$order->save_meta_data();
+		}
+	}
+
+	/**
+	 * Take an order's mark that its last lookup got no answer off, with the tax kept from
+	 * before the saved rates changed it. See LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 */
+	private function unmark_unanswered_lookup( WC_Order $order ) {
+		$order->delete_meta_data( self::LOOKUP_UNANSWERED_META_KEY );
+		$order->delete_meta_data( self::TAX_BEFORE_SAVED_RATES_META_KEY );
+	}
+
+	/**
+	 * Remember for a minute that a lookup of an order before its customer pays got no
+	 * answer, so that its payment page does not ask again in that minute. See
+	 * look_up_order_on_pay_page(). The payment itself does not read it: it always asks.
+	 *
+	 * @param WC_Order $order The order.
+	 */
+	private function remember_failed_pay_page_lookup( WC_Order $order ) {
+		set_transient( self::PAY_PAGE_LOOKUP_FAILED_TRANSIENT . (int) $order->get_id(), 1, $this->failed_lookup_cache_time );
+	}
+
+	/**
+	 * Ask TaxJar again for the tax of an order whose last lookup got no answer, when its
+	 * customer pays through the order's payment link.
+	 *
+	 * Without this, the $0 tax or the saved rates a failed lookup left would be charged,
+	 * and the order then locked. When the recalculation changes the total, the payment
+	 * does not go ahead: an error notice asks the customer to check the new total and pay
+	 * again, as WooCommerce does when the terms are not accepted, so nobody pays an amount
+	 * they were not shown. That is so whether the tax service answered, or did not and the
+	 * store's saved rates gave the order tax it did not have. When the tax service still
+	 * does not answer and the total stays, the payment goes ahead with the order's tax as
+	 * it is, the order stays marked "Tax not calculated", and a note says so (decision D-4
+	 * on WOOTAX-470: an outage does not stop a payment, as it does not stop a checkout).
+	 * When it refuses the order's address, the mark goes (the service answered), the note
+	 * says the address was not accepted, and the payment goes ahead unless the total
+	 * changed. An order with refunded tax is not looked up (see order_has_refunded_tax()):
+	 * the payment goes ahead with its current tax, it keeps the mark, and a note says why
+	 * (decision D-7 on WOOTAX-470).
+	 *
+	 * Hooked to woocommerce_before_pay_action by init(), which WooCommerce fires before it
+	 * takes the payment. See look_up_order_before_store_api_payment() for the Store API.
+	 *
+	 * @param WC_Order|mixed $order The order being paid.
+	 */
+	private function look_up_order_before_payment( $order ) {
+		if ( $this->ask_again_before_payment( $order ) && function_exists( 'wc_add_notice' ) ) {
+			wc_add_notice( $this->get_order_tax_updated_notice(), 'error' );
+		}
+	}
+
+	/**
+	 * Ask TaxJar again for the tax of an order whose last lookup got no answer, when its
+	 * customer pays for it through the Store API (POST /wc/store/v1/checkout/<id>), as
+	 * look_up_order_before_payment() does for the payment page's form.
+	 *
+	 * When the recalculation changes the total, the request fails with an error that asks
+	 * the customer to check the new total and pay again, before WooCommerce takes the
+	 * payment.
+	 * The Store API turns the exception into an error response.
+	 *
+	 * Hooked to woocommerce_store_api_checkout_order_processed by init(). WooCommerce
+	 * fires it on the checkout route too, for the order a cart places: only the route that
+	 * pays for an existing order is handled here.
+	 *
+	 * @param WC_Order|mixed $order The order being paid.
+	 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When the lookup changed the order's total.
+	 */
+	private function look_up_order_before_store_api_payment( $order ) {
+		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
+		if ( ! is_string( $route ) || 1 !== preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route ) ) {
+			return;
+		}
+
+		if ( $this->ask_again_before_payment( $order ) && class_exists( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException::class ) ) {
+			throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'wc_services_order_tax_updated', esc_html( $this->get_order_tax_updated_notice() ), 409 );
+		}
+	}
+
+	/**
+	 * Look up an order whose last lookup got no answer before its customer pays for it,
+	 * and add the note when it fails again. See look_up_order_before_payment().
+	 *
+	 * Each payment makes one TaxJar request, or none when the same request was answered
+	 * within the hour (see smartcalcs_cache_request()). It waits the API client's full
+	 * time limit, as placing an order does, and asks even when the payment page's lookup
+	 * failed less than a minute ago: the tax charged now is final. A lookup that gets no
+	 * answer here is remembered for the payment page (see look_up_order_on_pay_page()).
+	 *
+	 * @param WC_Order|mixed $order The order being paid.
+	 * @return bool Whether the recalculation changed the order's total, so the payment must not go ahead.
+	 */
+	private function ask_again_before_payment( $order ) {
+		// An order with refunded tax is not looked up (decision D-7 on WOOTAX-470): the
+		// payment goes ahead with its current tax, it keeps its mark, and a note says why.
+		if ( $this->order_is_marked_before_payment( $order ) && $this->order_has_refunded_tax( $order ) ) {
+			$this->add_order_tax_note(
+				$order,
+				sprintf(
+					/* translators: %s: the order's tax. */
+					__( 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of %s. Check the tax on this order.', 'woocommerce-services' ),
+					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
+				)
+			);
+			// The note told the tax: a later answer's "Tax recalculated" note starts from it.
+			$this->restart_tax_before_saved_rates( $order );
+			return false;
+		}
+
+		if ( ! $this->order_awaits_lookup_before_payment( $order ) ) {
+			return false;
+		}
+
+		// The customer was shown the total the order had before this request recalculated
+		// it. A new one, from an answer or from the saved rates a failed lookup fell back
+		// on, is not paid unseen.
+		$total_before = $this->order_totals_before_payment[ (int) $order->get_id() ] ?? wc_format_decimal( $order->get_total(), wc_get_price_decimals() );
+		$outcome      = $this->look_up_unanswered_order( $order, true );
+		if ( 'unanswered' === $outcome ) {
+			$this->remember_tax_before_saved_rates( $order );
+		}
+		unset( $this->order_totals_before_payment[ (int) $order->get_id() ], $this->order_taxes_before_payment[ (int) $order->get_id() ] );
+		$total_changed = wc_format_decimal( $order->get_total(), wc_get_price_decimals() ) !== $total_before;
+
+		if ( 'unanswered' === $outcome ) {
+			$this->remember_failed_pay_page_lookup( $order );
+			if ( $total_changed ) {
+				return true;
+			}
+
+			$this->add_order_tax_note(
+				$order,
+				sprintf(
+					/* translators: %s: the order's tax. */
+					__( 'Tax not calculated: the sales tax service did not answer when the customer paid through the order\'s payment link, so the payment went ahead with the order\'s current tax of %s. Check the tax on this order.', 'woocommerce-services' ),
+					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
+				)
+			);
+			// The note told the tax. An order paid by cheque or bank transfer is on hold
+			// with no payment date, so it is not locked, and its next edit asks again: the
+			// answer's "Tax recalculated" note starts from the tax this note told.
+			$this->restart_tax_before_saved_rates( $order );
+			return false;
+		}
+
+		if ( 'answered' !== $outcome && 'not_looked_up' !== $outcome ) {
+			// The mark is off now, so the payment after a stop asks nothing: the note is added now.
+			$this->add_order_tax_note( $order, $this->get_refused_payment_lookup_note( $order, $outcome ) );
+		}
+
+		return $total_changed;
+	}
+
+	/**
+	 * Remember the total of an order that waits for a lookup before its customer pays, as
+	 * it is before its first recalculation in this request. See
+	 * $order_totals_before_payment.
+	 *
+	 * Hooked to woocommerce_order_before_calculate_taxes by init(), before the order's
+	 * taxes or total change.
+	 *
+	 * @param array                   $args  Args passed to calculate_taxes(). Unused.
+	 * @param WC_Abstract_Order|mixed $order The order being recalculated.
+	 */
+	private function remember_total_before_payment( $args, $order ) {
+		if ( ! $order instanceof WC_Order || isset( $this->order_totals_before_payment[ (int) $order->get_id() ] ) || ! $this->order_awaits_lookup_before_payment( $order ) ) {
+			return;
+		}
+
+		$this->order_totals_before_payment[ (int) $order->get_id() ] = wc_format_decimal( $order->get_total(), wc_get_price_decimals() );
+		$this->order_taxes_before_payment[ (int) $order->get_id() ]  = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+	}
+
+	/**
+	 * What the customer is told when the lookup before their payment changed the total.
+	 *
+	 * @return string
+	 */
+	private function get_order_tax_updated_notice() {
+		return __( 'The tax on this order was updated. Check the new total, then pay again.', 'woocommerce-services' );
+	}
+
+	/**
+	 * The note for a lookup before the customer pays that was refused for the address.
+	 *
+	 * The tax service answered, so this is not "did not answer": it did not accept the
+	 * order's address (a 400 or 404), or the order's or the store's address could not be
+	 * sent. Asking again would get the same answer, so the order's mark is taken off (see
+	 * restore_order_taxes_after_recalculation()) and the order keeps its tax.
+	 *
+	 * @param WC_Order     $order   The order.
+	 * @param string|false $outcome What look_up_unanswered_order() returned.
+	 * @return string
+	 */
+	private function get_refused_payment_lookup_note( WC_Order $order, $outcome ) {
+		if ( self::ORDER_TAX_LOOKUP_BAD_STORE_ADDRESS === $outcome ) {
+			$reason = __( 'the store address has no country or has a ZIP code that is not valid', 'woocommerce-services' );
+			$check  = __( 'Check the store address in WooCommerce > Settings > General, then the tax on this order.', 'woocommerce-services' );
+		} elseif ( self::ORDER_TAX_LOOKUP_BAD_ADDRESS === $outcome ) {
+			$reason = __( 'the order\'s address is incomplete or has a state or ZIP code that is not valid', 'woocommerce-services' );
+			$check  = __( 'Check the order\'s address and its tax.', 'woocommerce-services' );
+		} else {
+			$reason = __( 'the sales tax service did not accept the order\'s address', 'woocommerce-services' );
+			$check  = __( 'Check the order\'s address and its tax.', 'woocommerce-services' );
+		}
+
+		return sprintf(
+			/* translators: 1: why the tax could not be looked up, 2: the order's tax, 3: what to check. */
+			__( 'Tax not calculated: the tax could not be looked up before the customer paid through the order\'s payment link, because %1$s. The order kept its current tax of %2$s. %3$s', 'woocommerce-services' ),
+			$reason,
+			wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) ),
+			$check
+		);
+	}
+
+	/**
+	 * Show "Tax not calculated" in an order's totals while its last lookup got no answer.
+	 *
+	 * The tax the order has came from the store's saved rates, or is $0 when none applied,
+	 * and may be wrong. Shown only while the order is not locked (see
+	 * order_tax_is_locked()): its next recalculation, and its payment page, ask TaxJar
+	 * again. A locked order keeps the tax it was charged, and its notes say so.
+	 *
+	 * The order items box is printed on the order screen and again by the AJAX requests
+	 * that reload it, which both check the user can edit orders before printing it.
+	 *
+	 * Hooked to woocommerce_admin_order_totals_after_tax by init().
+	 *
+	 * @param mixed $order_id The order the box shows.
+	 */
+	private function show_tax_not_calculated( $order_id ) {
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof WC_Order || ! $this->order_records_unanswered_lookup( $order ) || $this->order_tax_is_locked( $order ) ) {
+			return;
+		}
+
+		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
+		// An order with refunded tax is not looked up again on an edit or before payment
+		// (decision D-7 on WOOTAX-470). Recalculate asks TaxJar for every order that is not
+		// locked (see calculate_backend_totals()), this one too.
+		if ( $this->order_has_refunded_tax( $order ) ) {
+			$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays: the refunds are recorded against the tax rates the order has now. Recalculate still looks it up, and can change those rates, so check the tax and the refunds after it.', 'woocommerce-services' );
+		}
+
+		printf(
+			'<tr class="wc-connect-tax-not-calculated"><td class="label">%1$s</td><td width="1%%"></td><td class="total">%2$s</td></tr>',
+			esc_html__( 'Tax not calculated:', 'woocommerce-services' ),
+			function_exists( 'wc_help_tip' ) ? wc_help_tip( $explanation ) : esc_html( $explanation ) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- wc_help_tip() escapes its text.
+		);
+	}
+
+	/**
 	 * Mark a Recalculate whose lookup got no answer as reaching WooCommerce's tax calculation.
 	 *
 	 * WooCommerce totals the order once while it saves its items, before it calculates
@@ -7829,7 +8788,9 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Note an order Recalculate left with no tax because its lookup got no answer.
+	 * Write Recalculate's note: the lines it moved to their product's tax class (see
+	 * move_recalculated_lines_to_product_tax_class()), and whether it left the order, or
+	 * a moved line, with no tax because its lookup got no answer. One note for all.
 	 *
 	 * See calculate_backend_totals().
 	 *
@@ -7838,15 +8799,50 @@ class WC_Connect_TaxJar_Integration {
 	 * @param bool                    $and_taxes Whether taxes were recalculated. Unused: Recalculate passes false.
 	 * @param WC_Abstract_Order|mixed $order     The order whose totals were recalculated.
 	 */
-	private function note_unanswered_recalculation( $and_taxes, $order ) {
-		if ( ! $order instanceof WC_Order || 'calculating' !== ( $this->unanswered_recalculations[ (int) $order->get_id() ] ?? null ) ) {
+	private function note_recalculation( $and_taxes, $order ) {
+		if ( ! $order instanceof WC_Order ) {
 			return;
 		}
 
-		unset( $this->unanswered_recalculations[ (int) $order->get_id() ] );
+		$order_id = (int) $order->get_id();
+		$notes    = $this->recalculate_tax_class_notes[ $order_id ] ?? array();
+		$untaxed  = false;
+		unset( $this->recalculate_tax_class_notes[ $order_id ] );
 
-		if ( $this->order_got_no_tax( $order ) ) {
-			$this->note_untaxed_order( $order );
+		if ( 'calculating' === ( $this->unanswered_recalculations[ $order_id ] ?? null ) ) {
+			unset( $this->unanswered_recalculations[ $order_id ] );
+
+			// Its tax came from the saved rates, or is none: the next recalculation asks again.
+			$this->mark_unanswered_lookup( $order );
+
+			if ( $this->order_got_no_tax( $order ) ) {
+				$untaxed = ! $this->untaxed_order_is_noted( $order );
+			} else {
+				// The order still has tax, so it gets no untaxed-order note: say which moved
+				// line got none, because no saved rate applies in its new class.
+				foreach ( array_keys( $notes ) as $item_id ) {
+					$item = $order->get_item( $item_id );
+					if ( $item instanceof WC_Order_Item_Product && $this->item_got_no_saved_rate( $item ) ) {
+						$notes[ $item_id ] .= ' ' . sprintf(
+							/* translators: 1: product name, 2: tax class, such as "Clothing 20010". */
+							__( '%1$s got no tax, because the sales tax service did not answer and the store has no saved %2$s tax rates for the order\'s address.', 'woocommerce-services' ),
+							wp_strip_all_tags( $item->get_name() ),
+							$this->get_tax_class_label( $item->get_tax_class() )
+						);
+					}
+				}
+			}
+			if ( $untaxed ) {
+				$notes[] = $this->get_untaxed_order_note();
+			}
+		}
+
+		if ( $notes ) {
+			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
+		}
+
+		if ( $untaxed ) {
+			$this->record_untaxed_order( $order );
 		}
 	}
 
@@ -8662,13 +9658,22 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether TaxJar should be asked for this order's rates once it is recalculated.
 	 *
-	 * Asked when the address the order is taxed on changed, or when the order has no
-	 * tax yet and its items changed. A new order counts: its items are first saved in
-	 * the same request. Also when a line gets an amount again with no rates of its own,
-	 * or shipping does and the order has no shipping rates (see find_unrated_lines()).
-	 * Everything else re-uses the rates recorded on the order, with no request.
+	 * Until an order is locked (see order_tax_is_locked()) its tax is not final, and a
+	 * correct tax wins over saving a request, as at checkout. So TaxJar is asked whenever
+	 * the recalculation changes what the tax is based on: a line's amount, quantity, tax
+	 * class or tax status, a line, fee or shipping added or removed (see
+	 * find_order_tax_base_changes()), or the address the order is taxed on. A stored rate
+	 * can be wrong for a new amount (New York taxes clothing only over $110), and a new
+	 * item or shipping may have none. A new order counts: its items are first saved in
+	 * the same request. Also when the tax service did not answer the order's last
+	 * lookup, at checkout or since: the tax that lookup was for is still unknown.
 	 *
-	 * @param array $snapshot Snapshot with base_changes and address_before.
+	 * A recalculation that changes none of these re-uses the order's recorded tax, with
+	 * no request. The same request within the hour is answered from the cache (see
+	 * smartcalcs_cache_request()). A locked order is never asked about (see
+	 * complete_order_tax_snapshot()).
+	 *
+	 * @param array $snapshot Snapshot with base_changes, address_before, unrated_lines and lookup_unanswered.
 	 * @return bool
 	 */
 	private function order_needs_tax_lookup( array $snapshot ) {
@@ -8677,76 +9682,10 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		if ( null !== $snapshot['address_before'] ) {
-			return true;
-		}
-
-		// A line that gets an amount again, with no rates of its own. See
-		// find_unrated_lines().
-		if ( ! empty( $snapshot['unrated_lines'] ) ) {
-			return true;
-		}
-
-		if ( ! empty( $snapshot['tax_lines'] ) ) {
-			return false;
-		}
-
-		// TaxJar already answered for an order with no tax lines, and taxed none of it.
-		// Something taxable it did not answer for is asked about, as on an order with no
-		// tax yet. See find_what_no_tax_record_does_not_cover().
-		if ( ! empty( $snapshot['no_tax_charged'] ) && empty( $snapshot['not_covered_by_record'] ) ) {
-			return false;
-		}
-
-		return ! empty( $snapshot['base_changes']['has_changes'] );
-	}
-
-	/**
-	 * Find the taxable items an order's "no tax charged" record says nothing about.
-	 *
-	 * The record holds TaxJar's answer for the items the order had then. It does not
-	 * cover a line or shipping added since, a line whose tax class or tax status
-	 * changed, or one that was $0 then: TaxJar answers a $0 line as taxing nothing,
-	 * whatever its rate. A line whose amount changed otherwise stays covered. Fees are
-	 * left out: a fee is taxed as the order's products are, which TaxJar answered for.
-	 *
-	 * The order is looked up again for such an item. A locked order is not: it keeps
-	 * the no tax it was charged.
-	 *
-	 * @param WC_Order $order    The order about to be recalculated.
-	 * @param array    $snapshot Snapshot with locked, no_tax_charged and base_changes.
-	 * @return array The snapshot with not_covered_by_record: the items' names, keyed by
-	 *               spl_object_id().
-	 */
-	private function find_what_no_tax_record_does_not_cover( $order, array $snapshot ) {
-		$snapshot['not_covered_by_record'] = array();
-
-		if ( empty( $snapshot['no_tax_charged'] ) || ! empty( $snapshot['locked'] ) ) {
-			return $snapshot;
-		}
-
-		$names = array();
-		foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
-			if ( 'taxable' !== $item->get_tax_status() || 0 >= (float) $item->get_total() ) {
-				continue;
-			}
-
-			$item_id = (int) $item->get_id();
-			$is_new  = ! $item_id || isset( $this->order_items_created_in_request['ids'][ $item_id ] );
-
-			if ( ! $is_new && ! isset( $snapshot['base_changes']['reclassed'][ $item_id ] ) ) {
-				$moved = in_array( $item_id, $snapshot['base_changes']['changed_ids'] ?? array(), true ) ? $this->order_item_tax_base_moved( $item ) : array();
-				if ( ! array_key_exists( 'total', $moved ) || 0.0 !== (float) $moved['total'] ) {
-					continue;
-				}
-			}
-
-			$names[ spl_object_id( $item ) ] = $item->get_name();
-		}
-
-		$snapshot['not_covered_by_record'] = $names;
-
-		return $snapshot;
+		return null !== $snapshot['address_before']
+			|| ! empty( $snapshot['unrated_lines'] )
+			|| ! empty( $snapshot['lookup_unanswered'] )
+			|| ! empty( $snapshot['base_changes']['has_changes'] );
 	}
 
 	/**
@@ -9018,9 +9957,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Every line is re-taxed: the old rates belonged to the old address, or there were
 	 * none. A fee is taxed at the rates of a product in its tax class, or keeps the tax
-	 * WC gave it when no product in that class has rates from the lookup. A taxable
-	 * negative fee (a discount) takes off only the tax the other items now get (see
-	 * split_negative_fees_taxes()), whatever its tax class. The address and the change
+	 * WC gave it when no product in that class has rates from the lookup. A negative fee
+	 * (a discount) takes off only the tax the other items now get (see
+	 * split_negative_fees_taxes()), whatever its tax class and tax status. The address and the change
 	 * are recorded in a note when the address changed or the tax moved.
 	 *
 	 * An answer without rates means the store has no nexus at the address. The tax WC
@@ -9083,15 +10022,16 @@ class WC_Connect_TaxJar_Integration {
 		$untaxed       = array();
 		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_key => $item ) {
-			if ( 'taxable' !== $item->get_tax_status() ) {
-				$item->set_taxes( false );
-				$this->run_order_item_tax_hook( $item );
+			// A negative fee takes off the tax the other items get, whatever its tax status:
+			// split once they are taxed.
+			if ( $this->is_negative_fee( $item ) ) {
+				$negative_fees[] = $item;
 				continue;
 			}
 
-			// A negative fee takes off the tax the other items get: split once they are taxed.
-			if ( $this->is_negative_fee( $item ) ) {
-				$negative_fees[] = $item;
+			if ( 'taxable' !== $item->get_tax_status() ) {
+				$item->set_taxes( false );
+				$this->run_order_item_tax_hook( $item );
 				continue;
 			}
 
@@ -9148,8 +10088,20 @@ class WC_Connect_TaxJar_Integration {
 		$notes   = array();
 		$old_tax = (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'];
 		$new_tax = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
+		// An order whose last lookup got no answer can have been taxed from the store's saved
+		// rates with no note that says the new tax: on an earlier payment page view, stopped
+		// payment or edit (TAX_BEFORE_SAVED_RATES_META_KEY), or by the Store API's route that
+		// pays for it, which recalculates it before the lookup ($order_taxes_before_payment).
+		// The note starts from the tax it had before that.
+		if ( ! empty( $snapshot['lookup_unanswered'] ) ) {
+			$old_tax = $this->get_tax_before_saved_rates( $order ) ?? $this->order_taxes_before_payment[ (int) $order->get_id() ] ?? $old_tax;
+		}
 
-		if ( null !== $snapshot['address_before'] || ( ! empty( $snapshot['tax_lines'] ) && abs( $old_tax - $new_tax ) >= 0.000001 ) ) {
+		// An order with no tax lines gets its first tax here, which says nothing new, unless
+		// its last lookup got no answer: its $0 tax was not what it owed, so the merchant
+		// sees the change, as for an order taxed from saved rates.
+		$tax_was_set = ! empty( $snapshot['tax_lines'] ) || ! empty( $snapshot['lookup_unanswered'] );
+		if ( null !== $snapshot['address_before'] || ( $tax_was_set && abs( $old_tax - $new_tax ) >= 0.000001 ) ) {
 			$notes[] = sprintf(
 				/* translators: 1: address the tax was calculated for, 2: tax before, 3: tax after. */
 				__( 'Tax recalculated from %2$s to %3$s with today\'s rates for %1$s.', 'woocommerce-services' ),
@@ -9368,10 +10320,12 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Record on an order that TaxJar answered for it and taxed none of it.
 	 *
-	 * Such an order has no tax lines, so its next edit would ask TaxJar again as for a
-	 * new order. With this record the edit keeps it at no tax, as its 0% tax lines did
-	 * before items that are not taxed stopped getting them. The record goes once the
-	 * order has tax.
+	 * Such an order has no tax lines, so WooCommerce's rate table would tax it on its
+	 * next recalculation. With this record, a recalculation that changes nothing, or
+	 * whose lookup gets no answer, keeps it at no tax, as its 0% tax lines did before
+	 * items that are not taxed stopped getting them. An edit that changes what the tax
+	 * is based on asks TaxJar, as on any order that is not locked. The record goes once
+	 * the order has tax.
 	 *
 	 * @internal Hooked to woocommerce_order_after_calculate_totals, after
 	 *           restore_order_taxes_after_recalculation().
@@ -9388,7 +10342,13 @@ class WC_Connect_TaxJar_Integration {
 
 		// Kept for the request: the admin Recalculate totals the order once while saving its
 		// items and again after taxing them.
-		$this->update_no_tax_charged( $order, $this->order_was_answered( $order ) );
+		$answered = $this->order_was_answered( $order );
+		$this->update_no_tax_charged( $order, $answered );
+
+		// The tax service answered, so no earlier lookup is left to ask again.
+		if ( $answered && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) && ( $order->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) || $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) ) ) {
+			$this->unmark_unanswered_lookup( $order );
+		}
 	}
 
 	/**
@@ -9413,13 +10373,13 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Record on an order or subscription created at checkout whether TaxJar taxed none of
-	 * it. See record_no_tax_charged().
+	 * Record on an order created at checkout whether TaxJar taxed none of it. See
+	 * record_no_tax_charged(). A subscription records its own recurring cart's lookup
+	 * instead (see record_subscription_lookup_at_checkout()).
 	 *
-	 * @internal Hooked to woocommerce_checkout_create_order and
-	 *           woocommerce_checkout_create_subscription, before the save.
+	 * @internal Hooked to woocommerce_checkout_create_order, before the save.
 	 *
-	 * @param WC_Order $order The order or subscription being created.
+	 * @param WC_Order $order The order being created.
 	 *
 	 * @since 3.7.8
 	 */
@@ -9429,6 +10389,101 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$this->update_no_tax_charged( $order, ! empty( $this->response_line_items ) );
+	}
+
+	/**
+	 * Remember how a WooCommerce Subscriptions recurring cart's lookup went. See
+	 * record_subscription_lookup_at_checkout().
+	 *
+	 * @param string      $recurring_cart_key The recurring cart's key.
+	 * @param array|false $taxes              What calculate_taxes_by_location() returned.
+	 * @param bool        $unanswered         Whether the tax service did not answer.
+	 */
+	private function record_recurring_cart_lookup( $recurring_cart_key, $taxes, $unanswered ) {
+		if ( is_array( $taxes ) && ! empty( $taxes['line_items'] ) ) {
+			$lookup = 'answered';
+		} else {
+			$lookup = $unanswered ? 'unanswered' : 'none';
+		}
+
+		$this->recurring_cart_lookups[ $recurring_cart_key ] = $lookup;
+	}
+
+	/**
+	 * Record on a subscription created at checkout what its own recurring cart's lookup
+	 * gave.
+	 *
+	 * Subscriptions creates a subscription from its recurring cart, which is looked up on
+	 * its own at the renewal price, after copying the order's meta to it. The order's "no
+	 * tax charged" record, and the main cart's answers, say nothing about the
+	 * subscription's lines: with a free trial the order is $0, and the renewals are not.
+	 * So the subscription keeps the record only when its recurring cart was answered with
+	 * no tax (see update_no_tax_charged()). When the tax service did not answer for the
+	 * recurring cart, the subscription is marked so that its next recalculation asks
+	 * again, and each renewal it makes until then is looked up (see
+	 * look_up_renewal_of_unanswered_subscription()).
+	 *
+	 * Hooked to woocommerce_checkout_create_subscription by init(), before the save.
+	 *
+	 * @param WC_Order|mixed $subscription The subscription being created.
+	 * @param mixed          $posted_data  The checkout's posted data. Unused.
+	 * @param mixed          $order        The order placed. Unused.
+	 * @param WC_Cart|mixed  $cart         The recurring cart the subscription is made from.
+	 */
+	private function record_subscription_lookup_at_checkout( $subscription, $posted_data = null, $order = null, $cart = null ) {
+		if ( ! $subscription instanceof WC_Order ) {
+			return;
+		}
+
+		$recurring_cart_key = is_object( $cart ) && ! empty( $cart->recurring_cart_key ) ? (string) $cart->recurring_cart_key : '';
+		$lookup             = $this->recurring_cart_lookups[ $recurring_cart_key ] ?? 'none';
+
+		// A record copied from the order is about the order's lines.
+		if ( 'answered' !== $lookup && $subscription->meta_exists( self::NO_TAX_CHARGED_META_KEY ) ) {
+			$subscription->delete_meta_data( self::NO_TAX_CHARGED_META_KEY );
+		}
+		$this->update_no_tax_charged( $subscription, 'answered' === $lookup );
+
+		if ( 'unanswered' === $lookup ) {
+			$this->mark_unanswered_lookup( $subscription );
+		} elseif ( $subscription->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) || $subscription->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) ) {
+			// A mark copied from the order holds the order's id.
+			$this->unmark_unanswered_lookup( $subscription );
+		}
+	}
+
+	/**
+	 * Look up a renewal order, and its subscription, when the tax service did not answer
+	 * the subscription's last lookup.
+	 *
+	 * Subscriptions copies a renewal's lines and their tax from the subscription and does
+	 * not recalculate them, so every renewal would charge the tax the failed lookup left,
+	 * $0 when no saved rate applied. The subscription is looked up first, so that later
+	 * renewals copy the tax it gets, then the renewal, which is not locked yet. Each is one
+	 * TaxJar request. If the tax service still does not answer, both stay marked: the
+	 * renewal's next recalculation, and its payment page for a manual renewal, ask again.
+	 *
+	 * Hooked to wcs_renewal_order_created by init().
+	 *
+	 * @param WC_Order|mixed $renewal_order The renewal order Subscriptions created.
+	 * @param WC_Order|mixed $subscription  Its subscription.
+	 * @return WC_Order|mixed The renewal order, unchanged as a value.
+	 */
+	private function look_up_renewal_of_unanswered_subscription( $renewal_order, $subscription = null ) {
+		if ( ! $renewal_order instanceof WC_Order || ! $subscription instanceof WC_Order || ! $renewal_order->get_id() || ! $this->order_records_unanswered_lookup( $subscription ) ) {
+			return $renewal_order;
+		}
+
+		$this->look_up_unanswered_order( $subscription );
+
+		$this->mark_unanswered_lookup( $renewal_order );
+		if ( $this->order_tax_is_locked( $renewal_order ) ) {
+			$renewal_order->save_meta_data();
+		} else {
+			$this->look_up_unanswered_order( $renewal_order );
+		}
+
+		return $renewal_order;
 	}
 
 	/**
@@ -9458,5 +10513,16 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function order_records_no_tax_charged( WC_Order $order ) {
 		return 'yes' === $order->get_meta( self::NO_TAX_CHARGED_META_KEY );
+	}
+
+	/**
+	 * Whether the tax service did not answer the last lookup of this order's tax. See
+	 * LOOKUP_UNANSWERED_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return bool
+	 */
+	private function order_records_unanswered_lookup( WC_Order $order ) {
+		return $order->get_id() && (string) $order->get_id() === (string) $order->get_meta( self::LOOKUP_UNANSWERED_META_KEY );
 	}
 }

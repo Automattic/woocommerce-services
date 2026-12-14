@@ -27,7 +27,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 	/**
 	 * How the fake tax service answers: 'answer', 'no_tax' (an answer of 0%, as for an
-	 * exempt product), 'timeout', an HTTP status for an outage, 'unreadable' for a 200
+	 * exempt product), 'timeout', 'timeout_priced' (a timeout for a lookup with a priced
+	 * line only), an HTTP status for an outage, 'unreadable' for a 200
 	 * that is not an answer, or 'zip_not_in_state' (a 400) or 'not_found' (a 404) for
 	 * an answer about the address.
 	 *
@@ -41,6 +42,21 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @var int
 	 */
 	private $lookups = 0;
+
+	/**
+	 * Time limit each lookup was sent with, in seconds, after the http_request_args
+	 * filter WP_Http runs. proxy_request() sends every request with 60.
+	 *
+	 * @var int[]
+	 */
+	private $seen_timeouts = array();
+
+	/**
+	 * Failures the integration remembered with set_transient(), as name => expiration.
+	 *
+	 * @var array<string, int>
+	 */
+	private $remembered_failures = array();
 
 	/**
 	 * The integration, hooked by init() as on a store.
@@ -62,6 +78,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @var WC_Cart[]
 	 */
 	private $failed_carts = array();
+
+	/**
+	 * Hooks a test added to act as WooCommerce Subscriptions, removed on tear down.
+	 *
+	 * @var array[] Hook name, callback, priority.
+	 */
+	private $subscriptions_hooks = array();
 
 	/**
 	 * Load the integration's dependencies.
@@ -94,9 +117,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
 		delete_option( UntaxedOrdersNotice::OPTION_NAME );
 
-		$this->taxjar       = 'answer';
-		$this->lookups      = 0;
-		$this->failed_carts = array();
+		$this->taxjar              = 'answer';
+		$this->lookups             = 0;
+		$this->seen_timeouts       = array();
+		$this->remembered_failures = array();
+		$this->failed_carts        = array();
 
 		$this->integration = $this->make_integration();
 
@@ -158,6 +183,18 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * Remove the fixture rows, products, options and request state.
 	 */
 	public function tear_down() {
+		foreach ( $this->subscriptions_hooks as $hook ) {
+			remove_filter( $hook[0], $hook[1], $hook[2] );
+		}
+		$this->subscriptions_hooks = array();
+		if ( class_exists( 'WC_Subscriptions_Synchroniser' ) ) {
+			WC_Subscriptions_Synchroniser::reset();
+		}
+		if ( class_exists( 'WC_Subscriptions_Cart' ) ) {
+			WC_Subscriptions_Cart::$calculation_type = 'none';
+		}
+		delete_option( 'woocommerce_feature_fulfillments_enabled' );
+		wc_clear_notices();
 		WC()->cart->empty_cart();
 		WC()->session->set( 'order_awaiting_payment', null );
 		WC()->session->set( 'chosen_shipping_methods', array() );
@@ -213,8 +250,22 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		++$this->lookups;
 		$body = json_decode( $args['body'], true );
 
+		// proxy_request() sends every request with a 60 s limit, then WP_Http runs this filter.
+		$sent                  = apply_filters( 'http_request_args', array( 'timeout' => 60 ), 'https://api.woocommerce.com/' . $path );
+		$this->seen_timeouts[] = $sent['timeout'];
+
 		if ( 'timeout' === $this->taxjar ) {
 			return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+		}
+
+		// A lookup with a priced line times out, one of $0 lines is answered: a renewal's
+		// lookup that times out beside a free trial's that gets through.
+		if ( 'timeout_priced' === $this->taxjar ) {
+			foreach ( $body['line_items'] ?? array() as $line_item ) {
+				if ( 0 < (float) $line_item['unit_price'] ) {
+					return new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+				}
+			}
 		}
 
 		if ( is_int( $this->taxjar ) ) {
@@ -912,6 +963,125 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Update an order through the REST API.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $body  Request body.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_update( WC_Order $order, array $body ) {
+		$request = new WP_REST_Request( 'PUT', '/wc/v3/orders/' . $order->get_id() );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( wp_json_encode( $body ) );
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertSame( 200, $response->get_status(), 'REST request failed: ' . wp_json_encode( $response->get_data() ) );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * A REST edit that recalculates the order and changes nothing its tax is based on.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_rename_customer( WC_Order $order ) {
+		return $this->rest_update( $order, array( 'billing' => array( 'first_name' => 'Ann' ) ) );
+	}
+
+	/**
+	 * @testdox An order placed while the tax service did not answer is looked up again on its next recalculation, and not after it is answered.
+	 *
+	 * @dataProvider provide_saved_rate_or_not
+	 *
+	 * @param bool $saved_rate Whether a saved rate taxed it at checkout.
+	 */
+	public function test_checkout_order_during_an_outage_is_looked_up_again_until_locked( $saved_rate ) {
+		if ( $saved_rate ) {
+			$this->save_colorado_rate();
+		}
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$this->assertEqualsWithDelta( $saved_rate ? 6.0 : 0.0, (float) $order->get_total_tax(), 0.001, 'Checkout tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Once answered, it is not asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * Whether a saved rate applies.
+	 *
+	 * @return array
+	 */
+	public function provide_saved_rate_or_not() {
+		return array(
+			'no saved rate' => array( false ),
+			'saved rate'    => array( true ),
+		);
+	}
+
+	/**
+	 * @testdox A paid (locked) order placed while the tax service did not answer keeps the tax it was charged: an edit does not ask again.
+	 */
+	public function test_paid_checkout_order_during_an_outage_is_not_looked_up_again() {
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$order->payment_complete();
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_update(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => current( $order->get_items() )->get_id(),
+						'quantity' => 2,
+						'subtotal' => '200.00',
+						'total'    => '200.00',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( $lookups, $this->lookups, 'The tax service is not asked' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax charged' );
+	}
+
+	/**
+	 * @testdox An order Recalculate taxed from a saved rate because the tax service did not answer is looked up again on its next recalculation.
+	 */
+	public function test_order_recalculated_during_an_outage_is_looked_up_again() {
+		$this->save_colorado_rate();
+		$order        = $this->admin_order();
+		$this->taxjar = 503;
+		$order        = $this->press_recalculate( $order );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the saved rate' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001 );
+	}
+	/**
 	 * @testdox An order taxed since its note is noted again when a later outage leaves it with no tax.
 	 */
 	public function test_order_taxed_since_its_note_is_noted_again_in_a_later_outage() {
@@ -1504,5 +1674,1639 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			),
 			( new UntaxedOrdersNotice() )->get_stored()
 		);
+	}
+
+	// -------------------------------------------------------------------------
+	// An order whose last lookup got no answer: the order screen, and payment
+	// through the order's payment link (George's ask 1 on WOOTAX-470).
+	// -------------------------------------------------------------------------
+
+	/**
+	 * What the order screen prints after the tax rows of an order's totals.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string
+	 */
+	private function order_totals_after_tax( WC_Order $order ) {
+		ob_start();
+		do_action( 'woocommerce_admin_order_totals_after_tax', $order->get_id() );
+
+		return (string) ob_get_clean();
+	}
+
+	/**
+	 * Show the order's payment page, as WooCommerce does just before the form.
+	 *
+	 * @param WC_Order $order The order, which the page shows.
+	 */
+	private function show_pay_page( WC_Order $order ) {
+		do_action( 'before_woocommerce_pay_form', $order, 'Pay for order', array() );
+	}
+
+	/**
+	 * Submit the order's payment form, as WooCommerce does before it takes the payment.
+	 *
+	 * @param WC_Order $order The order being paid.
+	 * @return bool Whether WooCommerce would take the payment: no error notice was added.
+	 */
+	private function submit_payment( WC_Order $order ) {
+		do_action( 'woocommerce_before_pay_action', $order );
+
+		return 0 === wc_notice_count( 'error' );
+	}
+
+	/**
+	 * An order placed while the tax service did not answer, in a later request.
+	 *
+	 * @param bool $saved_rate Whether a saved 6% rate taxed it at checkout.
+	 * @return WC_Order
+	 */
+	private function order_placed_during_an_outage( $saved_rate ) {
+		if ( $saved_rate ) {
+			$this->save_colorado_rate();
+		}
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$this->assertEqualsWithDelta( $saved_rate ? 6.0 : 0.0, (float) $order->get_total_tax(), 0.001, 'Checkout tax' );
+		$this->assertTrue( $order->needs_payment(), 'The order waits for payment' );
+
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Mark a shipment of all the order's lines fulfilled, with WooCommerce's order
+	 * fulfillments, as a store does when it ships an order on account or cash on delivery
+	 * before payment.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function ship( WC_Order $order ) {
+		if ( ! class_exists( Automattic\WooCommerce\Admin\Features\Fulfillments\Fulfillment::class ) ) {
+			$this->markTestSkipped( 'Order fulfillments need WooCommerce 10.2 or later.' );
+		}
+
+		update_option( 'woocommerce_feature_fulfillments_enabled', 'yes' );
+		wc_get_container()->get( Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsController::class )->initialize_fulfillments();
+
+		$items = array();
+		foreach ( $order->get_items() as $item_id => $item ) {
+			$items[] = array(
+				'item_id' => $item_id,
+				'qty'     => $item->get_quantity(),
+			);
+		}
+
+		$fulfillment = new Automattic\WooCommerce\Admin\Features\Fulfillments\Fulfillment();
+		$fulfillment->set_props(
+			array(
+				'entity_type' => WC_Order::class,
+				'entity_id'   => (string) $order->get_id(),
+				'status'      => 'fulfilled',
+			)
+		);
+		$fulfillment->set_items( $items );
+		$fulfillment->save();
+	}
+
+	/**
+	 * @testdox The order screen shows "Tax not calculated" in the totals while the order's last lookup got no answer, and not once it is answered.
+	 */
+	public function test_order_screen_shows_tax_not_calculated_until_the_lookup_is_answered() {
+		$order = $this->order_placed_during_an_outage( false );
+
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $order ) );
+
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: nothing shown' );
+	}
+
+	/**
+	 * @testdox The order screen shows nothing for a locked order whose lookup got no answer: it keeps the tax it was charged.
+	 */
+	public function test_order_screen_shows_nothing_for_a_locked_order() {
+		$order = $this->order_placed_during_an_outage( false );
+		$order->payment_complete();
+
+		$this->assertSame( '', $this->order_totals_after_tax( wc_get_order( $order->get_id() ) ) );
+	}
+
+	/**
+	 * @testdox The payment page of an order placed while the tax service did not answer asks TaxJar first, and shows the tax it answers.
+	 *
+	 * @dataProvider provide_saved_rate_or_not
+	 *
+	 * @param bool $saved_rate Whether a saved rate taxed it at checkout.
+	 */
+	public function test_pay_page_asks_the_tax_service_before_the_customer_pays( $saved_rate ) {
+		$order        = $this->order_placed_during_an_outage( $saved_rate );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The page shows the tax answered' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001, 'Saved' );
+		$this->assertFalse( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = wc_get_order( $order->get_id() );
+		$this->show_pay_page( $order );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups, $this->lookups, 'Once answered, the page and the payment ask nothing' );
+	}
+
+	/**
+	 * @testdox When TaxJar still does not answer, the payment page keeps the order's tax and its mark, adds no note, and asks once per request.
+	 *
+	 * @dataProvider provide_saved_rate_or_not
+	 *
+	 * @param bool $saved_rate Whether a saved rate taxed it at checkout.
+	 */
+	public function test_pay_page_lookup_that_fails_again_keeps_the_order_as_it_is( $saved_rate ) {
+		$order   = $this->order_placed_during_an_outage( $saved_rate );
+		$notes   = $this->notes( $order );
+		$lookups = $this->lookups;
+
+		$this->show_pay_page( $order );
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request in the request' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( $saved_rate ? 6.0 : 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( $notes, $this->notes( $order ), 'No new note' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $order ), 'Still marked' );
+	}
+
+	/**
+	 * @testdox A payment while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so (D-4 on WOOTAX-470).
+	 */
+	public function test_payment_while_the_tax_service_still_does_not_answer_goes_ahead_with_a_note() {
+		$order   = $this->order_placed_during_an_outage( false );
+		$lookups = $this->lookups;
+
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $order ), 'Still marked' );
+		$this->assertStringStartsWith( 'Tax not calculated: the sales tax service did not answer when the customer paid', $this->notes( $order )[0] );
+
+		// Once paid, the order is locked: it keeps the tax it was charged.
+		$order->payment_complete();
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'A paid order is not looked up' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'A locked order shows no mark' );
+	}
+
+	/**
+	 * @testdox A payment whose lookup changes the total does not go ahead: the customer is asked to check the new total and pay again, and then pays it.
+	 */
+	public function test_payment_whose_lookup_changes_the_total_is_stopped_once() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$this->assertFalse( $this->submit_payment( $order ), 'The payment does not go ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$this->assertSame( array( 'The tax on this order was updated. Check the new total, then pay again.' ), wp_list_pluck( wc_get_notices( 'error' ), 'notice' ) );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001, 'The new total is saved' );
+
+		wc_clear_notices();
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The next payment goes ahead' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+	}
+
+	/**
+	 * @testdox A payment whose lookup keeps the total goes ahead, and the order's mark goes.
+	 */
+	public function test_payment_whose_lookup_keeps_the_total_goes_ahead() {
+		$order        = $this->order_placed_during_an_outage( true );
+		$this->taxjar = 'answer';
+
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertFalse( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A payment whose lookup the tax service refuses for the address (a 400 or 404) goes ahead with the order's tax, takes the mark off, and the note says the address was not accepted, not that the service did not answer.
+	 *
+	 * @dataProvider provide_refused_address
+	 *
+	 * @param string $refusal How the tax service refuses the address.
+	 */
+	public function test_payment_whose_lookup_is_refused_for_the_address_goes_ahead_with_a_note( $refusal ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = $refusal;
+		$lookups      = $this->lookups;
+		$notes        = $this->notes( $order );
+
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No "Tax not calculated" row' );
+		$new_notes = array_slice( $this->notes( $order ), 0, count( $this->notes( $order ) ) - count( $notes ) );
+		$this->assertCount( 1, $new_notes, 'One note: ' . wp_json_encode( $new_notes ) );
+		$this->assertStringStartsWith( 'Tax not calculated: the tax could not be looked up before the customer paid through the order\'s payment link, because the sales tax service did not accept the order\'s address. The order kept its current tax of ', $new_notes[0] );
+		$this->assertStringEndsWith( 'Check the order\'s address and its tax.', $new_notes[0] );
+		$this->assertStringNotContainsString( 'did not answer', $new_notes[0] );
+	}
+
+	/**
+	 * @testdox A payment page whose lookup the tax service refuses for the address takes the mark off and adds one note: later views and the payment ask nothing.
+	 *
+	 * @dataProvider provide_refused_address
+	 *
+	 * @param string $refusal How the tax service refuses the address.
+	 */
+	public function test_pay_page_lookup_refused_for_the_address_takes_the_mark_off_with_one_note( $refusal ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = $refusal;
+		$lookups      = $this->lookups;
+		$notes        = count( $this->notes( $order ) );
+
+		$this->show_pay_page( $order );
+
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->show_pay_page( $order );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked once, on the first view' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The mark goes' );
+		$this->assertCount( $notes + 1, $this->notes( $order ), 'One note' );
+		$this->assertStringContainsString( 'because the sales tax service did not accept the order\'s address', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * Record the failures the integration remembers with set_transient().
+	 */
+	private function record_remembered_failures() {
+		add_action(
+			'set_transient',
+			function ( $transient, $value, $expiration ) {
+				if ( 0 === strpos( $transient, 'failed_' ) ) {
+					$this->remembered_failures[ $transient ] = $expiration;
+				}
+			},
+			10,
+			3
+		);
+	}
+
+	/**
+	 * Count the saves of existing orders, which send the order.updated webhook.
+	 *
+	 * @return ArrayObject Its count() is the number of saves since this was called.
+	 */
+	private function count_order_saves() {
+		$saves = new ArrayObject();
+		add_action(
+			'woocommerce_update_order',
+			static function ( $order_id ) use ( $saves ) {
+				$saves[] = $order_id;
+			}
+		);
+
+		return $saves;
+	}
+
+	/**
+	 * @testdox While TaxJar hangs, a payment page view waits at most the cart's time limit (10 s, wc_services_cart_tax_lookup_timeout), not the 60 s of other order lookups (D-5 on WOOTAX-470).
+	 */
+	public function test_pay_page_view_waits_at_most_the_cart_time_limit() {
+		$order               = $this->order_placed_during_an_outage( false );
+		$this->taxjar        = 'timeout';
+		$this->seen_timeouts = array();
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( array( 10 ), $this->seen_timeouts, 'One TaxJar request, with the cart limit' );
+
+		// A store that raised the cart limit raises this one too.
+		$second = $this->order_placed_during_an_outage( false );
+		add_filter(
+			'wc_services_cart_tax_lookup_timeout',
+			static function () {
+				return 25;
+			}
+		);
+		$this->taxjar        = 'timeout';
+		$this->seen_timeouts = array();
+
+		$this->show_pay_page( $second );
+
+		$this->assertSame( array( 25 ), $this->seen_timeouts, 'The filtered limit' );
+	}
+
+	/**
+	 * @testdox A payment page view whose lookup gets no answer is remembered for a minute for that order: views in that minute make no TaxJar request and do not recalculate or save the order (no order.updated webhook); another order still asks, and after the minute the view asks again.
+	 */
+	public function test_pay_page_view_failure_is_remembered_for_a_minute_per_order() {
+		$order = $this->order_placed_during_an_outage( false );
+		$other = $this->order_placed_during_an_outage( false );
+		$this->record_remembered_failures();
+		$this->taxjar = 'timeout';
+		$lookups      = $this->lookups;
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The first view asks' );
+		$this->assertSame( array( 60 ), array_values( $this->remembered_failures ), 'Remembered for one minute' );
+
+		$this->start_new_request();
+		$order    = wc_get_order( $order->get_id() );
+		$modified = $order->get_date_modified()->getTimestamp();
+		$saves    = $this->count_order_saves();
+		$this->show_pay_page( $order );
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Views in that minute ask nothing' );
+		$this->assertCount( 0, $saves, 'Nor save the order' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( $modified, $order->get_date_modified()->getTimestamp(), 'Not modified' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+
+		$this->show_pay_page( wc_get_order( $other->get_id() ) );
+		$this->assertSame( $lookups + 2, $this->lookups, 'Another order\'s view asks' );
+
+		foreach ( array_keys( $this->remembered_failures ) as $transient ) {
+			delete_transient( $transient );
+		}
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = wc_get_order( $order->get_id() );
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 3, $this->lookups, 'After the minute, the view asks again' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'And shows the tax answered' );
+	}
+
+	/**
+	 * @testdox Pay after a payment page view whose lookup got no answer still asks TaxJar, with the full 60 s limit as placing an order does, and a view after it in that minute asks nothing.
+	 */
+	public function test_payment_after_a_failed_pay_page_view_asks_with_the_full_time_limit() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'timeout';
+		add_filter(
+			'wc_services_cart_tax_lookup_timeout',
+			static function () {
+				return 3;
+			}
+		);
+		$this->show_pay_page( $order );
+		$lookups             = $this->lookups;
+		$this->seen_timeouts = array();
+
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Pay asks although the view failed less than a minute ago' );
+		$this->assertSame( array( 60 ), $this->seen_timeouts, 'With the full limit, not the cart one' );
+		$this->assertStringStartsWith( 'Tax not calculated: the sales tax service did not answer when the customer paid', $this->notes( wc_get_order( $order->get_id() ) )[0] );
+
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'A view in the minute after Pay failed asks nothing' );
+	}
+
+	/**
+	 * Pay for an order through the Store API (POST /wc/store/v1/checkout/<id>), with the
+	 * cheque gateway, as a guest with the order's key.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return WP_REST_Response
+	 */
+	private function pay_through_store_api( WC_Order $order ) {
+		update_option(
+			'woocommerce_cheque_settings',
+			array(
+				'enabled' => 'yes',
+				'title'   => 'Check payments',
+			)
+		);
+		WC()->payment_gateways()->init();
+		add_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+
+		$route = '/wc/store/v1/checkout/' . $order->get_id();
+		// What WordPress sets for a REST request, which rest_get_server()->dispatch() does not.
+		$GLOBALS['wp']->query_vars['rest_route'] = $route;
+
+		$address = array_merge(
+			self::address(),
+			array(
+				'first_name' => 'Ann',
+				'last_name'  => 'Lee',
+				'phone'      => '5555555555',
+			)
+		);
+		unset( $address['email'] );
+
+		$request = new WP_REST_Request( 'POST', $route );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body(
+			wp_json_encode(
+				array(
+					'key'              => $order->get_order_key(),
+					'billing_email'    => $order->get_billing_email(),
+					'billing_address'  => array_merge( $address, array( 'email' => $order->get_billing_email() ) ),
+					'shipping_address' => $address,
+					'payment_method'   => 'cheque',
+				)
+			)
+		);
+
+		try {
+			return rest_get_server()->dispatch( $request );
+		} finally {
+			remove_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+			unset( $GLOBALS['wp']->query_vars['rest_route'] );
+			delete_option( 'woocommerce_cheque_settings' );
+			WC()->payment_gateways()->init();
+		}
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route for an order asks TaxJar first, as the payment page does: a new total stops the payment once, then it goes through.
+	 */
+	public function test_store_api_payment_asks_the_tax_service_and_stops_once_for_a_new_total() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$this->assertSame( 'The tax on this order was updated. Check the new total, then pay again.', $response->get_data()['message'] );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+
+		$this->start_new_request();
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so.
+	 */
+	public function test_store_api_payment_while_the_tax_service_still_does_not_answer_goes_ahead_with_a_note() {
+		$order   = $this->order_placed_during_an_outage( false );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$payment_notes = array_filter(
+			$this->notes( $order ),
+			static function ( $note ) {
+				return 0 === strpos( $note, 'Tax not calculated: the sales tax service did not answer when the customer paid through the order\'s payment link' );
+			}
+		);
+		$this->assertCount( 1, $payment_notes, 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+	}
+
+	/**
+	 * The order's notes as plain text, newest first.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function plain_notes( WC_Order $order ) {
+		return array_map(
+			static function ( $note ) {
+				return html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES, 'UTF-8' );
+			},
+			$this->notes( $order )
+		);
+	}
+
+	/**
+	 * The notes that say the order's tax was recalculated, as plain text.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function recalculated_notes( WC_Order $order ) {
+		return array_values(
+			array_filter(
+				$this->plain_notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax recalculated from ' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * The notes that say a payment went ahead while the tax service did not answer.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function paid_without_answer_notes( WC_Order $order ) {
+		return array_values(
+			array_filter(
+				$this->notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax not calculated: the sales tax service did not answer when the customer paid through the order\'s payment link' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * @testdox A payment whose lookup gets no answer but whose total the saved rates change does not go ahead: the customer is asked to check the new total and pay again, and then pays it with the note (Abdalsalaam, Boulder $100 charged $106).
+	 */
+	public function test_payment_whose_failed_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+		$lookups = $this->lookups;
+
+		$this->assertFalse( $this->submit_payment( $order ), 'The payment does not go ahead' );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$this->assertSame( array( 'The tax on this order was updated. Check the new total, then pay again.' ), wp_list_pluck( wc_get_notices( 'error' ), 'notice' ) );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked: the tax service did not answer' );
+		$this->assertSame( array(), $this->paid_without_answer_notes( $order ), 'No note that the payment went ahead' );
+
+		wc_clear_notices();
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $this->submit_payment( $order ), 'The next payment goes ahead' );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'At the total the customer was shown' );
+		$this->assertCount( 1, $this->paid_without_answer_notes( $order ), 'The note says the payment went ahead without an answer' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route whose lookup gets no answer but whose total the saved rates change is stopped once, then goes through (Abdalsalaam, $400 charged $424).
+	 */
+	public function test_store_api_payment_whose_failed_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+
+		$this->start_new_request();
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox A payment whose lookup the tax service refuses for the address, but whose total the saved rates change, is stopped once with the note, and the next payment goes ahead without another request.
+	 */
+	public function test_payment_whose_refused_lookup_changes_the_total_is_stopped_once() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->taxjar = 'zip_not_in_state';
+		$lookups      = $this->lookups;
+
+		$this->assertFalse( $this->submit_payment( $order ), 'The payment does not go ahead' );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertStringContainsString( 'because the sales tax service did not accept the order\'s address', $this->notes( $order )[0] );
+
+		wc_clear_notices();
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The next payment goes ahead' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+	}
+
+	/**
+	 * @testdox An order at $0 tax whose lookup got no answer gets a "Tax recalculated" note when a lookup gives it tax: on its payment page, at payment, and on an edit (Abdalsalaam).
+	 *
+	 * @dataProvider provide_how_a_marked_order_is_looked_up
+	 *
+	 * @param string $how How the order is looked up again.
+	 */
+	public function test_marked_order_at_no_tax_that_gets_tax_is_noted( $how ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+
+		if ( 'pay page' === $how ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $how ) {
+			$this->submit_payment( $order );
+		} else {
+			$this->rest_rename_customer( $order );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * Ways an order whose lookup got no answer is looked up again.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_marked_order_is_looked_up() {
+		return array(
+			'pay page'  => array( 'pay page' ),
+			'payment'   => array( 'payment' ),
+			'REST edit' => array( 'REST edit' ),
+		);
+	}
+
+	/**
+	 * @testdox An order at $0 tax whose lookup got no answer gets the "Tax recalculated" note from $0 when a saved rate taxed it before the lookup gave it tax: on the Store API's route, and after a payment page view or a payment during the outage (Abdalsalaam, Boulder $400 charged $424).
+	 *
+	 * @dataProvider provide_how_a_saved_rate_taxes_a_marked_order_first
+	 *
+	 * @param string $first How a saved rate taxes the order before the answer.
+	 * @param string $then  How the order is then looked up with an answer.
+	 */
+	public function test_marked_order_at_no_tax_taxed_from_a_saved_rate_first_is_noted_from_no_tax( $first, $then ) {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+
+		if ( 'pay page' === $first ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $first ) {
+			$this->assertFalse( $this->submit_payment( $order ), 'The new total stops the payment' );
+			wc_clear_notices();
+		} elseif ( 'Store API' === $first ) {
+			$this->assertSame( 409, $this->pay_through_store_api( $order )->get_status(), 'The new total stops the payment' );
+		}
+		if ( 'none' !== $first ) {
+			$this->assertEqualsWithDelta( 6.0, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001, 'Taxed from the saved rate' );
+			$this->assertSame( (string) $order->get_id(), wc_get_order( $order->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+			$this->assertSame( array(), $this->recalculated_notes( wc_get_order( $order->get_id() ) ), 'No note yet' );
+			delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+			$this->start_new_request();
+		}
+
+		$this->taxjar = 'answer';
+		$order        = wc_get_order( $order->get_id() );
+		if ( 'pay page' === $then ) {
+			$this->show_pay_page( $order );
+		} elseif ( 'payment' === $then ) {
+			$this->submit_payment( $order );
+		} else {
+			$this->pay_through_store_api( $order );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rates goes with the mark' );
+		// The Store API's route sends the street too.
+		$address = 'Store API' === $then ? '1 Test St, Denver, CO, 80202, US' : 'Denver, CO, 80202, US';
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for ' . $address . '.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * How a saved rate taxes an order whose lookup got no answer before a lookup is
+	 * answered, and how that lookup is made.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_saved_rate_taxes_a_marked_order_first() {
+		return array(
+			'Store API route, the same request'           => array( 'none', 'Store API' ),
+			'pay page during the outage, then pay page'   => array( 'pay page', 'pay page' ),
+			'pay page during the outage, then payment'    => array( 'pay page', 'payment' ),
+			'pay page during the outage, then Store API'  => array( 'pay page', 'Store API' ),
+			'payment during the outage, then payment'     => array( 'payment', 'payment' ),
+			'Store API during the outage, then Store API' => array( 'Store API', 'Store API' ),
+		);
+	}
+
+	/**
+	 * @testdox An order a saved rate taxed at checkout during the outage gets no "Tax recalculated" note when the answer gives it the same tax.
+	 */
+	public function test_marked_order_taxed_from_a_saved_rate_at_checkout_and_answered_the_same_is_not_noted() {
+		$order        = $this->order_placed_during_an_outage( true );
+		$this->taxjar = 'answer';
+
+		$this->show_pay_page( $order );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ) );
+	}
+
+	/**
+	 * Set the quantity of the order's $100 line through the REST API.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $quantity New quantity.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_set_quantity( WC_Order $order, $quantity ) {
+		$amount = wc_format_decimal( 100 * $quantity, 2 );
+
+		return $this->rest_update(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => current( $order->get_items() )->get_id(),
+						'quantity' => $quantity,
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * @testdox A marked order whose saved-rate tax a later edit during the outage noted gets no "Tax recalculated" note when the answer gives it the noted tax (Cezary).
+	 */
+	public function test_answer_after_a_noted_edit_starts_from_the_noted_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The page view taxed it from the saved rate' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+		$this->start_new_request();
+		$order = $this->rest_set_quantity( $order, 2 );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'The recorded rate taxes the edit' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertStringContainsString( 'Tax updated from $6.00 to $12.00 because the order changed.', $this->plain_notes( $order )[0] );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The note told the tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$this->show_pay_page( $order );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox A marked order at $0 tax that a saved rate taxed on a REST edit during the outage, with only the "Tax could not be calculated" note, gets the "Tax recalculated" note from $0 when the answer gives it the same tax (Abdalsalaam).
+	 */
+	public function test_answer_after_an_unnoted_saved_rate_edit_starts_from_no_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+
+		// Only the billing phone changes, as in Abdalsalaam's test.
+		$order = $this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertStringStartsWith( 'Tax could not be calculated for this order', $this->plain_notes( $order )[0], 'The edit\'s note' );
+		$this->assertStringNotContainsString( '$6.00', implode( ' ', $this->plain_notes( $order ) ), 'No note says the new tax' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate goes with the mark' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox A new REST order a saved rate taxed during the outage gets no "Tax recalculated" note when the answer gives it the same tax: it had no tax before.
+	 */
+	public function test_new_rest_order_taxed_from_a_saved_rate_is_not_noted_from_no_tax() {
+		$this->save_colorado_rate();
+		$this->taxjar = 503;
+		$order        = $this->rest_create();
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'Nothing kept for a new order' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox Recalculations of a marked order in one long-running process note each answer from the tax the order was last told to have, as separate requests do (Cezary).
+	 */
+	public function test_answers_in_one_process_start_from_the_tax_last_told() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+
+		$this->taxjar = 503;
+		$order        = $this->rest_set_quantity( $order, 2 );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'The recorded rates tax the edit' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked again' );
+		$this->assertStringContainsString( 'Tax updated from $6.00 to $12.00 because the order changed.', $this->plain_notes( $order )[0] );
+
+		// The service is back. The same process failed the two-item request, so the next edit
+		// sends another one.
+		$this->taxjar = 'answer';
+		$order        = $this->rest_set_quantity( $order, 3 );
+
+		$this->assertEqualsWithDelta( 18.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame(
+			array(
+				'Tax recalculated from $12.00 to $18.00 with today\'s rates for Denver, CO, 80202, US.',
+				'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.',
+			),
+			$this->recalculated_notes( $order ),
+			'The second answer starts from the noted $12: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox A copy of another order's tax before the saved rates does not count: the order's answer with the same tax gets no "Tax recalculated" note (Cezary).
+	 */
+	public function test_copied_tax_before_saved_rates_does_not_count() {
+		$order = $this->order_placed_during_an_outage( true );
+		// As Subscriptions copies an order's meta to a renewal.
+		$order->update_meta_data(
+			'_wc_connect_taxjar_tax_before_saved_rates',
+			array(
+				'order_id' => $order->get_id() + 1,
+				'tax'      => '0',
+			)
+		);
+		$order->save();
+
+		$this->taxjar = 'answer';
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox A lookup refused for the address takes the tax before the saved rates off with the mark, so a later mark does not start from it (Cezary).
+	 */
+	public function test_refused_lookup_takes_the_tax_before_saved_rates_off() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$this->assertTrue( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+		$this->start_new_request();
+		$this->taxjar = 'zip_not_in_state';
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate goes with it' );
+	}
+
+	/**
+	 * @testdox A marked order at $0 tax that a saved rate taxed during the outage, then paid by cheque during the outage with the note of its current tax, gets no "Tax recalculated" note when a later edit's answer gives it that tax (Cezary).
+	 *
+	 * @dataProvider provide_how_a_saved_rate_taxes_a_marked_order_before_its_payment
+	 *
+	 * @param string $first How a saved rate taxes the order before the payment.
+	 */
+	public function test_answer_after_a_payment_during_the_outage_starts_from_the_paid_tax( $first ) {
+		$order = $this->order_placed_during_an_outage( false );
+		// Another checkout saved a rate for the address since the order was placed.
+		$this->save_colorado_rate();
+		if ( 'pay page' === $first ) {
+			$this->show_pay_page( $order );
+		} else {
+			$this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+		}
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		// The customer pays by cheque, still during the outage.
+		delete_transient( 'failed_tj_tax_order_' . $order->get_id() );
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertStringContainsString( 'the payment went ahead with the order\'s current tax of $6.00.', $this->plain_notes( $order )[0] );
+		// A cheque leaves the order on hold with no payment date, so it is not locked.
+		$order->update_status( 'on-hold' );
+		$this->assertNull( $order->get_date_paid(), 'Not paid yet' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The order is not locked: the edit asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * How a saved rate taxes an order whose lookup got no answer, during the outage,
+	 * before its customer pays.
+	 *
+	 * @return array
+	 */
+	public function provide_how_a_saved_rate_taxes_a_marked_order_before_its_payment() {
+		return array(
+			'pay page'  => array( 'pay page' ),
+			'REST edit' => array( 'REST edit' ),
+		);
+	}
+
+	/**
+	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage no longer keeps the tax before the saved rate once its payment's note told its current tax, and Recalculate still answers it.
+	 */
+	public function test_payment_note_with_refunded_tax_restarts_the_tax_before_saved_rates() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+		$this->refund_some_tax( $order );
+
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertCount( 1, $this->paid_with_refunded_tax_notes( $order ), 'The note' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The note told the tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->press_recalculate( $order );
+
+		// Recalculate adds no "Tax recalculated" note here before or after the fix, so the
+		// note is tested where a merchant sees it: after the refund is deleted (below).
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage, paid by cheque during the outage with the note of its current tax, gets no "Tax recalculated" note when the refund is deleted and a later REST edit's answer gives it that tax (Cezary).
+	 */
+	public function test_answer_after_a_deleted_refund_starts_from_the_paid_tax() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+		$this->refund_some_tax( $order );
+
+		// The customer pays by cheque, still during the outage.
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertStringContainsString( 'the payment went ahead with the order\'s current tax of $6.00.', $this->paid_with_refunded_tax_notes( $order )[0] ?? '' );
+		// A cheque leaves the order on hold with no payment date, so it is not locked.
+		$order->update_status( 'on-hold' );
+		$this->assertNull( $order->get_date_paid(), 'Not paid yet' );
+
+		// The merchant deletes the refund on the order screen, as WC_AJAX::delete_refund() does.
+		$refunds = $order->get_refunds();
+		$this->assertCount( 1, $refunds, 'One refund' );
+		$refund_id = $refunds[0]->get_id();
+		$refunds[0]->delete( true );
+		do_action( 'woocommerce_refund_deleted', $refund_id, $order->get_id() );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( array(), $order->get_refunds(), 'The refund is gone' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'No refunded tax and not locked: the edit asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox An untaxed line (a gift card) added during the outage to a marked order at $0 tax that a saved rate taxed keeps the tax before the saved rate: no note told the tax, so the answer is noted from $0 (Cezary).
+	 */
+	public function test_untaxed_line_added_during_the_outage_keeps_the_tax_before_saved_rates() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->show_pay_page( $order );
+		$this->assertTrue( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
+
+		$gift_card = $this->create_product();
+		$gift_card->set_tax_status( 'none' );
+		$gift_card->save();
+		$this->start_new_request();
+		$order = $this->rest_update(
+			wc_get_order( $order->get_id() ),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $gift_card->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The gift card adds no tax' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'No note told the tax' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame(
+			array( 'Tax recalculated from $0.00 to $6.00 with today\'s rates for Denver, CO, 80202, US.' ),
+			$this->recalculated_notes( $order ),
+			'Notes: ' . wp_json_encode( $this->plain_notes( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox An edit whose lookup is refused for the address does not keep the tax before the saved rates: the tax service answered (Cezary).
+	 */
+	public function test_refused_edit_lookup_keeps_no_tax_before_saved_rates() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->save_colorado_rate();
+		$this->taxjar = 'zip_not_in_state';
+
+		$order = $this->rest_update( $order, array( 'billing' => array( 'phone' => '555-0100' ) ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The saved rate taxes it' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The tax service answered: the mark goes' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'Nothing kept' );
+	}
+
+	/**
+	 * @testdox An order's first tax from a lookup gets no "Tax recalculated" note: it had no tax to recalculate.
+	 */
+	public function test_first_tax_of_a_new_order_is_not_noted_as_recalculated() {
+		$order = $this->rest_create();
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertSame( array(), $this->recalculated_notes( $order ) );
+	}
+
+	/**
+	 * Refund $1 of the tax of the order's first line, as a REST refund can on an unpaid order.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function refund_some_tax( WC_Order $order ) {
+		$items = $order->get_items();
+		$taxes = $order->get_taxes();
+		$this->assertNotEmpty( $taxes, 'The order has tax to refund' );
+
+		$refund = wc_create_refund(
+			array(
+				'order_id'   => $order->get_id(),
+				'amount'     => 1.00,
+				'line_items' => array(
+					key( $items ) => array(
+						'qty'          => 0,
+						'refund_total' => 0,
+						'refund_tax'   => array( reset( $taxes )->get_rate_id() => 1.00 ),
+					),
+				),
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+	}
+
+	/**
+	 * The notes that say a payment went ahead without a lookup because the order has refunded tax.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function paid_with_refunded_tax_notes( WC_Order $order ) {
+		return array_values(
+			array_filter(
+				$this->plain_notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of ' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * @testdox The payment page and Pay of an order whose lookup got no answer and which has refunded tax ask nothing and do not recalculate or save it; Pay goes ahead with one note that says why, the mark stays, and the order screen's tip says the tax is not looked up again (D-7 on WOOTAX-470, Abdalsalaam).
+	 */
+	public function test_order_with_refunded_tax_is_not_recalculated_before_payment() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+
+		$this->start_new_request();
+		$order   = wc_get_order( $order->get_id() );
+		$tax     = (float) $order->get_total_tax();
+		$notes   = $this->notes( $order );
+		$lookups = $this->lookups;
+		$saves   = $this->count_order_saves();
+
+		$this->show_pay_page( $order );
+		$this->start_new_request();
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $notes, $this->notes( wc_get_order( $order->get_id() ) ), 'A view adds no note' );
+
+		$this->start_new_request();
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+
+		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
+		$this->assertCount( 0, $saves, 'The order is not saved, so no order.updated webhook' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertCount( count( $notes ) + 1, $this->notes( $order ), 'One new note' );
+		$this->assertSame(
+			array( 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of $6.00. Check the tax on this order.' ),
+			$this->paid_with_refunded_tax_notes( $order )
+		);
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
+		$this->assertStringContainsString( 'Tax not calculated:', $tip );
+		$this->assertStringContainsString( 'Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays', $tip );
+	}
+
+	/**
+	 * @testdox Recalculate on an order whose lookup got no answer and which has refunded tax still asks TaxJar, as it does for every order that is not locked, and the order screen's tip says so (Abdalsalaam).
+	 */
+	public function test_recalculate_of_an_order_with_refunded_tax_asks_and_the_tip_says_so() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+
+		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
+		$this->assertStringContainsString( 'Recalculate still looks it up', $tip );
+
+		$lookups = $this->lookups;
+		$order   = $this->press_recalculate( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Recalculate asks TaxJar' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: no tip' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route of an order whose lookup got no answer and which has refunded tax asks nothing, goes through, and gets the note (D-7 on WOOTAX-470).
+	 */
+	public function test_store_api_payment_of_an_order_with_refunded_tax_goes_ahead_with_a_note() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
+		$this->assertCount( 1, $this->paid_with_refunded_tax_notes( wc_get_order( $order->get_id() ) ), 'The note' );
+	}
+
+	/**
+	 * @testdox A recalculation that skips the lookup of an order whose lookup got no answer, because it has refunded tax, leaves the mark: nothing was asked.
+	 */
+	public function test_recalculation_that_skips_the_lookup_for_refunded_tax_keeps_the_mark() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+	}
+
+	/**
+	 * @testdox An order shipped before payment (on account, cash on delivery) is locked: it keeps its tax, is not looked up on its payment page, at payment or on an edit, and shows no mark (George's ask 2).
+	 */
+	public function test_order_shipped_before_payment_is_locked_and_not_looked_up() {
+		$order = $this->order_placed_during_an_outage( false );
+		$this->ship( $order );
+		$order        = wc_get_order( $order->get_id() );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$notes        = $this->notes( $order );
+
+		$this->show_pay_page( $order );
+		$this->assertTrue( $this->submit_payment( $order ), 'The payment goes ahead' );
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( $notes, $this->notes( $order ), 'No note' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
+	}
+
+	// -------------------------------------------------------------------------
+	// WooCommerce Subscriptions: a free trial, its subscription and its renewals
+	// (George's ask 3 on WOOTAX-470, the AI review's secondary finding).
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Recurring cart key Subscriptions gives a monthly product.
+	 */
+	const RECURRING_CART_KEY = '2026_12_02_monthly';
+
+	/**
+	 * Add a hook, removed on tear down.
+	 *
+	 * @param string   $hook     Hook name.
+	 * @param callable $callback Callback.
+	 * @param int      $priority Priority.
+	 * @param int      $args     Accepted args.
+	 */
+	private function add_subscriptions_hook( $hook, $callback, $priority = 10, $args = 1 ) {
+		add_filter( $hook, $callback, $priority, $args );
+		$this->subscriptions_hooks[] = array( $hook, $callback, $priority );
+	}
+
+	/**
+	 * Act as WooCommerce Subscriptions (8.5) does for a $100 monthly product with a free
+	 * trial, and fill the cart with it at checkout.
+	 *
+	 * While a cart is totalled, the product costs $0 in the initial cart (the free trial)
+	 * and $100 in the recurring cart; the price filter is taken off again on
+	 * woocommerce_after_calculate_totals at priority 10. The recurring cart is a copy of
+	 * the cart, totalled inside the cart's total on woocommerce_calculated_total, and a
+	 * copy of it is kept for checkout. The initial cart goes to TaxJar at the first
+	 * payment through the doubles: $0.
+	 *
+	 * @return WC_Cart The recurring cart Subscriptions keeps.
+	 */
+	private function fill_cart_with_a_free_trial() {
+		require_once __DIR__ . '/class-wc-subscription-test-double.php';
+		require_once __DIR__ . '/wcs-functions-test-double.php';
+		require_once __DIR__ . '/class-wc-subscriptions-cart-test-double.php';
+		require_once __DIR__ . '/class-wc-subscriptions-synchroniser-test-double.php';
+
+		WC_Subscriptions_Synchroniser::$deferred_first_payment = true;
+		WC_Subscriptions_Cart::$calculation_type               = 'none';
+
+		$product        = $this->create_product();
+		$pricing        = false;
+		$recurring_cart = null;
+
+		$this->add_subscriptions_hook(
+			'woocommerce_before_calculate_totals',
+			static function () use ( &$pricing ) {
+				$pricing = true;
+			}
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_after_calculate_totals',
+			static function () use ( &$pricing ) {
+				$pricing = false;
+			}
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_product_get_price',
+			static function ( $price, $priced ) use ( &$pricing, $product ) {
+				return $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && $priced->get_id() === $product->get_id() ? '0' : $price;
+			},
+			100,
+			2
+		);
+		$this->add_subscriptions_hook(
+			'woocommerce_calculated_total',
+			static function ( $total, $cart ) use ( &$recurring_cart ) {
+				if ( WC()->cart !== $cart || 'none' !== WC_Subscriptions_Cart::$calculation_type ) {
+					return $total;
+				}
+				WC_Subscriptions_Cart::$calculation_type = 'recurring_total';
+				$cart_copy                               = clone $cart;
+				$cart_copy->recurring_cart_key           = self::RECURRING_CART_KEY;
+				$cart_copy->calculate_totals();
+				$recurring_cart                          = clone $cart_copy;
+				WC_Subscriptions_Cart::$calculation_type = 'none';
+
+				return $total;
+			},
+			1000,
+			2
+		);
+
+		WC()->cart->empty_cart();
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->customer->set_billing_location( 'US', 'CO', '80202', 'Denver' );
+		WC()->customer->set_shipping_location( 'US', 'CO', '80202', 'Denver' );
+		WC()->customer->set_billing_address_1( '1 Test St' );
+		WC()->customer->set_shipping_address_1( '1 Test St' );
+		add_filter( 'woocommerce_is_checkout', '__return_true' );
+
+		WC()->cart->calculate_totals();
+		$this->assertInstanceOf( WC_Cart::class, $recurring_cart, 'The recurring cart was totalled' );
+
+		return $recurring_cart;
+	}
+
+	/**
+	 * Create the subscription from its recurring cart, as Subscriptions' checkout does
+	 * (WC_Subscriptions_Checkout::create_subscription()): the order's meta is copied to
+	 * it first, then its lines and tax lines come from the recurring cart, and
+	 * woocommerce_checkout_create_subscription fires before the save.
+	 *
+	 * @param WC_Order $order          The order placed.
+	 * @param WC_Cart  $recurring_cart The recurring cart.
+	 * @param bool     $untaxed        Whether to take the tax off its lines, as when no
+	 *                                 saved rate applied to its recurring cart.
+	 * @return WC_Order The subscription.
+	 */
+	private function create_subscription( WC_Order $order, WC_Cart $recurring_cart, $untaxed = false ) {
+		$subscription = new WC_Subscription();
+		$subscription->set_address( self::address(), 'billing' );
+		$subscription->set_address( self::address(), 'shipping' );
+		$subscription->save();
+
+		foreach ( $order->get_meta_data() as $meta ) {
+			$subscription->update_meta_data( $meta->key, $meta->value );
+		}
+		WC()->checkout()->create_order_line_items( $subscription, $recurring_cart );
+		if ( $untaxed ) {
+			foreach ( $subscription->get_items() as $item ) {
+				$item->set_taxes( false );
+			}
+			$subscription->set_total( $recurring_cart->get_subtotal() );
+		} else {
+			WC()->checkout()->create_order_tax_lines( $subscription, $recurring_cart );
+			$subscription->set_cart_tax( $recurring_cart->get_cart_contents_tax() );
+			$subscription->set_shipping_tax( $recurring_cart->get_shipping_tax() );
+			$subscription->set_total( $recurring_cart->get_total( 'edit' ) );
+		}
+
+		do_action( 'woocommerce_checkout_create_subscription', $subscription, array(), $order, $recurring_cart );
+		$subscription->save();
+
+		return $subscription;
+	}
+
+	/**
+	 * Create a renewal order, as Subscriptions does (wcs_create_order_from_subscription()):
+	 * the subscription's meta, lines and tax lines are copied with their tax, nothing is
+	 * recalculated, and wcs_renewal_order_created filters the order.
+	 *
+	 * @param WC_Order $subscription The subscription.
+	 * @return WC_Order The renewal order, read back.
+	 */
+	private function create_renewal( WC_Order $subscription ) {
+		$renewal = wc_create_order();
+		$renewal->set_address( self::address(), 'billing' );
+		$renewal->set_address( self::address(), 'shipping' );
+		foreach ( $subscription->get_meta_data() as $meta ) {
+			$renewal->update_meta_data( $meta->key, $meta->value );
+		}
+		foreach ( $subscription->get_items() as $item ) {
+			$copy = new WC_Order_Item_Product();
+			$copy->set_props(
+				array(
+					'name'       => $item->get_name(),
+					'product_id' => $item->get_product_id(),
+					'quantity'   => $item->get_quantity(),
+					'tax_class'  => $item->get_tax_class(),
+					'subtotal'   => $item->get_subtotal(),
+					'total'      => $item->get_total(),
+					'taxes'      => $item->get_taxes(),
+				)
+			);
+			$renewal->add_item( $copy );
+		}
+		foreach ( $subscription->get_taxes() as $tax ) {
+			$copy = new WC_Order_Item_Tax();
+			$copy->set_props(
+				array(
+					'rate_id'            => $tax->get_rate_id(),
+					'rate_code'          => $tax->get_rate_code(),
+					'label'              => $tax->get_label(),
+					'compound'           => $tax->get_compound(),
+					'tax_total'          => $tax->get_tax_total(),
+					'shipping_tax_total' => $tax->get_shipping_tax_total(),
+					'rate_percent'       => $tax->get_rate_percent(),
+				)
+			);
+			$renewal->add_item( $copy );
+		}
+		$renewal->set_cart_tax( $subscription->get_cart_tax() );
+		$renewal->set_total( $subscription->get_total() );
+		$renewal->save();
+
+		$renewal = apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
+		$this->assertInstanceOf( WC_Order::class, $renewal );
+
+		return wc_get_order( $renewal->get_id() );
+	}
+
+	/**
+	 * @testdox A free-trial subscription of a taxable product whose recurring cart TaxJar answered: the trial order is $0, the subscription and its renewals are taxed.
+	 */
+	public function test_free_trial_subscription_renews_with_tax() {
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = $this->create_subscription( $order, $recurring_cart );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The free trial order is $0' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed at 6% of $100' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'No no tax record' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$renewal = $this->create_renewal( $subscription );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertSame( $lookups, $this->lookups, 'A renewal copies the tax: no TaxJar request' );
+	}
+
+	/**
+	 * @testdox A subscription whose recurring cart got no answer is taxed from the saved rates the trial order's answer left, is marked, and its next recalculation asks TaxJar.
+	 *
+	 * The recurring cart is totalled first, gets no answer, and is totalled again after
+	 * the trial order's answer saved the Denver rates, so WooCommerce taxes it from them.
+	 */
+	public function test_subscription_whose_recurring_cart_got_no_answer_is_looked_up_again() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = wc_get_order( $this->create_subscription( $order, $recurring_cart )->get_id() );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The free trial order is $0' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered for the trial order' );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The saved rates' );
+		$this->assertSame( (string) $subscription->get_id(), $subscription->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Its own mark' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$subscription->calculate_totals();
+		$subscription->save();
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'A recalculation that changes nothing asks TaxJar' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'Taxed from the answer' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A subscription left with no tax because its recurring cart got no answer does not record "no tax charged" from the main cart's answer: it is marked, and its next recalculation asks TaxJar and taxes it.
+	 */
+	public function test_untaxed_subscription_does_not_take_the_main_cart_answer_as_its_record() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = wc_get_order( $this->create_subscription( $order, $recurring_cart, true )->get_id() );
+
+		$this->assertSame( array(), $subscription->get_taxes(), 'No tax lines' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar did not answer for the subscription' );
+		$this->assertSame( (string) $subscription->get_id(), $subscription->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Its own mark' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$subscription->calculate_totals();
+		$subscription->save();
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'A recalculation that changes nothing asks TaxJar' );
+		$this->assertEqualsWithDelta( 6.0, (float) wc_get_order( $subscription->get_id() )->get_total_tax(), 0.001, 'Taxed from the answer' );
+	}
+
+	/**
+	 * @testdox A renewal of a subscription whose recurring cart got no answer asks TaxJar for the subscription and the renewal, instead of copying the $0 tax.
+	 *
+	 * The renewal's request is the subscription's again, so it is answered from the cache.
+	 */
+	public function test_renewal_of_a_subscription_whose_lookup_got_no_answer_is_looked_up() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$renewal      = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request for the subscription; the renewal\'s is answered from the cache' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertFalse( $renewal->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal was answered' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription was answered' );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$renewal = $this->create_renewal( $subscription );
+
+		$this->assertSame( $lookups, $this->lookups, 'The next renewal copies the tax: no TaxJar request' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox A renewal created in an AJAX request, as the Action Scheduler's async runner creates it, asks TaxJar for the subscription and the renewal too.
+	 */
+	public function test_renewal_created_in_an_ajax_request_is_looked_up() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			$renewal = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request for the subscription; the renewal\'s is answered from the cache' );
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertFalse( $renewal->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal was answered' );
+		$subscription = wc_get_order( $subscription->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription is taxed' );
+		$this->assertFalse( $subscription->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription was answered' );
+	}
+
+	/**
+	 * @testdox A renewal while TaxJar still does not answer is taxed from the saved rates, and the renewal and the subscription stay marked.
+	 *
+	 * The trial order's answer saved the Denver rates, so WooCommerce taxes the renewal
+	 * from them, as any order whose lookup gets no answer.
+	 */
+	public function test_renewal_while_the_tax_service_still_does_not_answer_stays_marked() {
+		$this->taxjar   = 'timeout_priced';
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$this->taxjar = 503;
+		$renewal      = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The saved rates' );
+		$this->assertSame( (string) $renewal->get_id(), $renewal->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal is marked' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $renewal ) );
+		$this->assertSame( (string) $subscription->get_id(), wc_get_order( $subscription->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription stays marked' );
 	}
 }
