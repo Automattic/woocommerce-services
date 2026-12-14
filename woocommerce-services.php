@@ -773,6 +773,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 
 			$tos_accepted = WC_Connect_Options::get_option( 'tos_accepted' );
 
+			// Automated taxes already on while the opt-in waits (saved before the terms on 3.7.8, or
+			// on before the terms were reset) get their rates backed up once the terms are accepted.
+			// Before the acceptance below, so the request that accepts the terms remembers it too.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				$this->taxjar->remember_automated_taxes_on_while_opt_in_waits();
+			}
+
 			// Prevent presenting users with TOS they've already
 			// accepted in the core WC Setup Wizard or on WP.com.
 			if ( ! $tos_accepted &&

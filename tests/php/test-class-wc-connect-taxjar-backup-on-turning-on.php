@@ -527,19 +527,58 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
-	 * Automated taxes that were on before the terms were reset keep the rates added since,
-	 * once the terms are accepted again.
+	 * A store that saved "yes" through the tax task before the terms were accepted, on 3.7.8,
+	 * which stored no note. Automated taxes are on while the setup opt-in waits, so its rates
+	 * are backed up and cleared once the terms are accepted.
 	 */
-	public function test_already_on_before_terms_keeps_rates_once_terms_are_accepted() {
+	public function test_store_that_saved_yes_before_terms_on_3_7_8_backs_up_rates_once_terms_are_accepted() {
 		update_option( self::AUTOMATED_TAXES, 'yes' );
 		$this->wait_for_owner();
-		$this->run_request_as( $this->shop_manager );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Precondition: 3.7.8 stored no note.' );
 
+		$this->run_request_as( $this->shop_manager );
 		$this->run_full_request_as( $this->owner );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+
 		$this->run_full_request_as( 0 );
 
-		$this->assertSame( 1, $this->count_rates(), 'Nothing turned automated taxes on: the rate must stay.' );
-		$this->assertCount( 0, $this->backups() );
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * The same 3.7.8 store, when the first request after the update is the owner's, which
+	 * accepts the terms.
+	 */
+	public function test_store_that_saved_yes_before_terms_on_3_7_8_backs_up_rates_when_the_owner_comes_first() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		$this->wait_for_owner();
+
+		$this->run_full_request_as( $this->owner );
+		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+	}
+
+	/**
+	 * Automated taxes on while the terms are not accepted and no setup opt-in waits: no note,
+	 * so nothing is backed up once the terms are accepted another way.
+	 */
+	public function test_already_on_without_opt_in_gets_no_note() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		$this->wait_for_owner();
+		delete_option( self::OPT_IN );
+
+		$this->run_full_request_as( $this->shop_manager );
+		$this->run_full_request_as( $this->owner );
+
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Without a waiting opt-in there must be no note.' );
+		$this->assertSame( 1, $this->count_rates() );
 	}
 
 	/**

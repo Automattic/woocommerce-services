@@ -5387,6 +5387,34 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Remember that automated taxes are already on while the setup opt-in waits for the Terms of
+	 * Service, so the rates are backed up and cleared once the terms are accepted.
+	 *
+	 * 3.7.8 saved the tax task's "Yes please" before the terms were accepted without a note, and a
+	 * store whose terms were reset while automated taxes were on has none either. Automated taxes
+	 * do not run until the terms are accepted, so such a store still charges its own rates. Once
+	 * they run, the rates are backed up and cleared, as turning automated taxes on does.
+	 *
+	 * @internal Called by WC_Connect_Loader::pre_wc_init() while the terms are not accepted and the
+	 *           setup opt-in waits.
+	 *
+	 * @since 3.7.9
+	 */
+	public function remember_automated_taxes_on_while_opt_in_waits() {
+		if ( 'yes' !== get_option( self::OPTION_NAME ) ) {
+			return;
+		}
+
+		// A note that is already there, also one that holds the time of a failed backup, stays as it is.
+		$alloptions = wp_load_alloptions();
+		if ( isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
+			return;
+		}
+
+		WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+	}
+
+	/**
 	 * Leave the backup of rates turned on before the Terms of Service were accepted to the next
 	 * request, which starts with the terms accepted.
 	 *
