@@ -178,17 +178,26 @@ final class SubscriptionTaxLineCorrection {
 
 		// Take each $0 entry under a lookup's rate off the items that have it.
 		$taxed_items     = $this->get_taxed_items( $subscription );
-		$changed_taxes   = array();
+		$item_taxes      = array();
+		$changed_items   = array();
 		$entries_removed = array();
+		$blank_entries   = array();
 		$rates_with_tax  = array();
 		foreach ( $taxed_items as $item_id => $item ) {
 			$taxes    = $item->get_taxes();
 			$total    = is_array( $taxes['total'] ?? null ) ? $taxes['total'] : array();
 			$subtotal = is_array( $taxes['subtotal'] ?? null ) ? $taxes['subtotal'] : array();
-			$changed  = false;
 
 			foreach ( array_unique( array_merge( array_keys( $total ), array_keys( $subtotal ) ) ) as $rate_id ) {
 				if ( ! isset( $lookup_rate_ids[ (int) $rate_id ] ) ) {
+					continue;
+				}
+
+				// Update on the order screen writes '' under every tax line of the order for
+				// an item with no tax there. That is no tax entry, not a lookup's $0: it is
+				// left as it is, and goes only with its tax line (below).
+				if ( '' === ( $total[ $rate_id ] ?? '' ) && '' === ( $subtotal[ $rate_id ] ?? '' ) ) {
+					$blank_entries[ (int) $rate_id ][] = $item_id;
 					continue;
 				}
 
@@ -199,17 +208,13 @@ final class SubscriptionTaxLineCorrection {
 
 				unset( $total[ $rate_id ], $subtotal[ $rate_id ] );
 				$entries_removed[ (int) $rate_id ][] = $item;
-				$changed                             = true;
+				$changed_items[ $item_id ]           = true;
 			}
 
-			if ( $changed ) {
-				$changed_taxes[ $item_id ] = $item instanceof WC_Order_Item_Product
-					? array(
-						'total'    => $total,
-						'subtotal' => $subtotal,
-					)
-					: array( 'total' => $total );
-			}
+			$item_taxes[ $item_id ] = array(
+				'total'    => $total,
+				'subtotal' => $subtotal,
+			);
 		}
 
 		// A lookup's tax line with no tax on any item, shipping line or fee goes.
@@ -220,6 +225,20 @@ final class SubscriptionTaxLineCorrection {
 			}
 
 			$lines_removed[ $line_id ] = $tax_line;
+
+			// The order screen's '' entries under it go with it.
+			$rate_id = (int) $tax_line->get_rate_id();
+			foreach ( $blank_entries[ $rate_id ] ?? array() as $item_id ) {
+				unset( $item_taxes[ $item_id ]['total'][ $rate_id ], $item_taxes[ $item_id ]['subtotal'][ $rate_id ] );
+				$changed_items[ $item_id ] = true;
+			}
+		}
+
+		$changed_taxes = array();
+		foreach ( array_keys( $changed_items ) as $item_id ) {
+			$changed_taxes[ $item_id ] = $taxed_items[ $item_id ] instanceof WC_Order_Item_Product
+				? $item_taxes[ $item_id ]
+				: array( 'total' => $item_taxes[ $item_id ]['total'] );
 		}
 
 		if ( array() === $changed_taxes && array() === $lines_removed ) {
@@ -304,7 +323,8 @@ final class SubscriptionTaxLineCorrection {
 			$sentences[] = sprintf(
 				/* translators: %s: list of tax lines, such as "City Tax (4.875%), State Tax (4%)". */
 				__( 'Removed tax lines that charged no tax from this subscription: %s.', 'woocommerce-services' ),
-				implode( ', ', array_map( array( __CLASS__, 'describe_tax_line' ), $lines_removed ) )
+				// Rows of two tax classes can have the same label and rate: each is named once.
+				implode( ', ', array_unique( array_map( array( __CLASS__, 'describe_tax_line' ), $lines_removed ) ) )
 			);
 		}
 
@@ -313,25 +333,27 @@ final class SubscriptionTaxLineCorrection {
 			$removed_rate_ids[ (int) $tax_line->get_rate_id() ] = true;
 		}
 
+		// One sentence for each tax line as the note names it: rows of two tax classes can
+		// have the same label and rate.
+		$entry_names = array();
 		foreach ( $entries_removed as $rate_id => $entry_items ) {
 			// The note already says the whole line went.
 			if ( isset( $removed_rate_ids[ $rate_id ] ) ) {
 				continue;
 			}
 
+			$tax_line = self::describe_tax_line( $lookup_rate_ids[ $rate_id ] );
+			foreach ( $entry_items as $item ) {
+				$entry_names[ $tax_line ][ spl_object_id( $item ) ] = $item->get_name();
+			}
+		}
+
+		foreach ( $entry_names as $tax_line => $names ) {
 			$sentences[] = sprintf(
 				/* translators: 1: a tax line, such as "State Tax (4%)". 2: list of item names. */
 				__( 'Removed %1$s from the items it charged no tax on: %2$s.', 'woocommerce-services' ),
-				self::describe_tax_line( $lookup_rate_ids[ $rate_id ] ),
-				implode(
-					', ',
-					array_map(
-						static function ( WC_Order_Item $item ) {
-							return $item->get_name();
-						},
-						$entry_items
-					)
-				)
+				$tax_line,
+				implode( ', ', $names )
 			);
 		}
 

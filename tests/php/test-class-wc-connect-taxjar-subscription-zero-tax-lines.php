@@ -331,13 +331,14 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 	// -------------------------------------------------------------------------
 
 	/**
-	 * The rate rows a lookup before 3.7.8 left for a place, in the clothing class: one per
-	 * tax TaxJar answered, limited to the place's postcode and city.
+	 * The rate rows a lookup before 3.7.8 left for a place, in one tax class: one per tax
+	 * TaxJar answered, limited to the place's postcode and city.
 	 *
-	 * @param string $place 'manhattan' or 'albany'.
+	 * @param string $place     'manhattan' or 'albany'.
+	 * @param string $tax_class Tax class: the clothing class, or '' for the standard class.
 	 * @return int[] Rate id by component.
 	 */
-	private function lookup_rows( $place ) {
+	private function lookup_rows( $place, $tax_class = self::CLOTHING ) {
 		$place = self::place( $place );
 		$ids   = array();
 
@@ -352,7 +353,7 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 					'tax_rate_compound' => 0,
 					'tax_rate_shipping' => 1,
 					'tax_rate_order'    => 0,
-					'tax_rate_class'    => sanitize_title( self::CLOTHING ),
+					'tax_rate_class'    => sanitize_title( $tax_class ),
 				)
 			);
 			WC_Tax::_update_tax_rate_postcodes( $id, $place['address']['postcode'] );
@@ -388,17 +389,18 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 	}
 
 	/**
-	 * A clothing product.
+	 * A product, clothing unless another tax class is given.
 	 *
-	 * @param string $name  Name.
-	 * @param float  $price Price.
+	 * @param string $name      Name.
+	 * @param float  $price     Price.
+	 * @param string $tax_class Tax class: the clothing class, or '' for the standard class.
 	 * @return WC_Product
 	 */
-	private function clothing( $name, $price ) {
+	private function product( $name, $price, $tax_class = self::CLOTHING ) {
 		$product = WC_Helper_Product::create_simple_product();
 		$product->set_name( $name );
 		$product->set_regular_price( (string) $price );
-		$product->set_tax_class( sanitize_title( self::CLOTHING ) );
+		$product->set_tax_class( sanitize_title( $tax_class ) );
 		$product->save();
 		$this->products[] = $product;
 
@@ -410,7 +412,8 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 	 * entries too, and one tax line for each rate any item has an entry under.
 	 *
 	 * @param string $place    'manhattan' or 'albany'.
-	 * @param array  $lines    Each: name, price, and tax by rate id.
+	 * @param array  $lines    Each: name, price, tax by rate id, and optionally the tax
+	 *                         class (clothing when not given).
 	 * @param array  $shipping Shipping cost and its tax by rate id, or an empty array.
 	 * @return WC_Order The subscription, read back.
 	 */
@@ -425,7 +428,7 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 		$cart_tax   = 0.0;
 		$subtotal   = 0.0;
 		foreach ( $lines as $line ) {
-			$product = $this->clothing( $line['name'], $line['price'] );
+			$product = $this->product( $line['name'], $line['price'], $line['class'] ?? self::CLOTHING );
 			$item    = new WC_Order_Item_Product();
 			$item->set_props(
 				array(
@@ -654,6 +657,55 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 	}
 
 	/**
+	 * Press Update on the subscription's order screen: wc_save_order_items() with the
+	 * fields the browser posts (html-order-item.php, html-order-shipping.php). Every line
+	 * has a tax field for each tax line of the order, holding the tax the line carries
+	 * under that rate, or nothing; WooCommerce saves an empty field as ''.
+	 *
+	 * @param WC_Order $order The subscription.
+	 * @return WC_Order The subscription read back.
+	 */
+	private function update_on_order_screen( WC_Order $order ) {
+		$order    = wc_get_order( $order->get_id() );
+		$rate_ids = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+
+		$form = array();
+		foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item_id => $item ) {
+			$taxes = $item->get_taxes();
+
+			$form['order_item_id'][]                  = $item_id;
+			$form['order_item_name'][ $item_id ]      = $item->get_name();
+			$form['order_item_qty'][ $item_id ]       = (string) $item->get_quantity();
+			$form['order_item_tax_class'][ $item_id ] = $item->get_tax_class();
+			$form['line_subtotal'][ $item_id ]        = (string) $item->get_subtotal();
+			$form['line_total'][ $item_id ]           = (string) $item->get_total();
+			foreach ( $rate_ids as $rate_id ) {
+				$form['line_tax'][ $item_id ][ $rate_id ]          = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+				$form['line_subtotal_tax'][ $item_id ][ $rate_id ] = (string) ( $taxes['subtotal'][ $rate_id ] ?? '' );
+			}
+		}
+
+		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
+			$taxes = $item->get_taxes();
+
+			$form['shipping_method_id'][]              = $item_id;
+			$form['shipping_method'][ $item_id ]       = $item->get_method_id();
+			$form['shipping_method_title'][ $item_id ] = $item->get_method_title();
+			$form['shipping_cost'][ $item_id ]         = (string) $item->get_total();
+			foreach ( $rate_ids as $rate_id ) {
+				$form['shipping_taxes'][ $item_id ][ $rate_id ] = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+			}
+		}
+
+		wc_save_order_items( $order->get_id(), $form );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
 	 * The notes the correction added to an order.
 	 *
 	 * @param WC_Order $order Order.
@@ -703,6 +755,60 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 		return array(
 			'subscription' => $subscription,
 			'rows'         => $rows,
+		);
+	}
+
+	/**
+	 * An Albany subscription a checkout before 3.7.8 left: a $150 Box in the standard
+	 * class and a $50 clothing T-shirt, with $10 Flat rate shipping. Each is taxed under
+	 * the rows of its own class, so the two classes have a County Tax and a State Tax row
+	 * each, with the same labels. The T-shirt has "State Tax 4% $0". Total $224.80.
+	 *
+	 * @param bool $zero_entry Whether the T-shirt has the $0 State entry, as before 3.7.8;
+	 *                         false for a subscription bought since.
+	 * @return array{subscription: WC_Order, standard: int[], clothing: int[]}
+	 */
+	private function albany_box_subscription( $zero_entry = true ) {
+		$standard = $this->lookup_rows( 'albany', '' );
+		$clothing = $this->lookup_rows( 'albany' );
+
+		$subscription = $this->existing_subscription(
+			'albany',
+			array(
+				array(
+					'name'  => 'Box',
+					'price' => 150,
+					'class' => '',
+					'taxes' => array(
+						$standard['county'] => 6,
+						$standard['state']  => 6,
+					),
+				),
+				array(
+					'name'  => 'T-shirt',
+					'price' => 50,
+					'taxes' => $zero_entry
+						? array(
+							$clothing['county'] => 2,
+							$clothing['state']  => 0,
+						)
+						: array( $clothing['county'] => 2 ),
+				),
+			),
+			array(
+				'total' => 10,
+				'taxes' => array(
+					$standard['county'] => 0.4,
+					$standard['state']  => 0.4,
+				),
+			)
+		);
+		$this->assertSame( '224.80', $subscription->get_total() );
+
+		return array(
+			'subscription' => $subscription,
+			'standard'     => $standard,
+			'clothing'     => $clothing,
 		);
 	}
 
@@ -1181,5 +1287,119 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 		$this->assertSame( array(), $renewal->get_taxes() );
 		$this->assertSame( '60.00', $renewal->get_total() );
 		$this->assertSame( 0, $this->lookups, 'No TaxJar request' );
+	}
+
+	// -------------------------------------------------------------------------
+	// Review: the order screen's Update, and the note
+	// -------------------------------------------------------------------------
+
+	/**
+	 * @testdox Update on the order screen writes '' under every tax line for a line with no tax there; a renewal after it neither changes the subscription nor adds a note, for a corrected subscription and for one bought since 3.7.8.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $corrected Whether the subscription was corrected before (else bought since 3.7.8, with no $0 entry).
+	 */
+	public function test_update_on_order_screen_adds_no_note_at_the_next_renewal( $corrected ) {
+		$fixture      = $this->albany_box_subscription( $corrected );
+		$subscription = $fixture['subscription'];
+		if ( $corrected ) {
+			$this->start_new_request();
+			$this->renew( $subscription );
+		}
+		$notes_before = $this->correction_notes( $subscription );
+		$this->assertCount( $corrected ? 1 : 0, $notes_before );
+
+		for ( $round = 1; $round <= 2; $round++ ) {
+			$this->start_new_request();
+			$subscription = $this->update_on_order_screen( $subscription );
+			$box_taxes    = current( $subscription->get_items() )->get_taxes();
+			$this->assertSame( '', $box_taxes['total'][ $fixture['clothing']['county'] ] ?? null, 'The order screen wrote \'\' under the T-shirt\'s County Tax row on the Box' );
+			$expected_lines = self::tax_lines( $subscription );
+			$expected_taxes = array();
+			foreach ( $subscription->get_items( array( 'line_item', 'shipping' ) ) as $item_id => $item ) {
+				$expected_taxes[ $item_id ] = $item->get_taxes();
+			}
+
+			$this->start_new_request();
+			$renewal = $this->renew( $subscription );
+
+			$subscription = wc_get_order( $subscription->get_id() );
+			$this->assertSame( $notes_before, $this->correction_notes( $subscription ), 'Round ' . $round . ': no new note' );
+			$this->assertSame( $expected_lines, self::tax_lines( $subscription ), 'Round ' . $round . ': the tax lines stay' );
+			foreach ( $subscription->get_items( array( 'line_item', 'shipping' ) ) as $item_id => $item ) {
+				$this->assertSame( $expected_taxes[ $item_id ], $item->get_taxes(), 'Round ' . $round . ': ' . $item->get_name() . ' keeps its entries' );
+			}
+			$this->assertSame( '224.80', $renewal->get_total(), 'Round ' . $round . ': the renewal\'s total' );
+			$this->assertSame( array( 'County Tax: 2.00', 'County Tax: 6.40', 'State Tax: 6.40' ), self::tax_lines( $renewal ) );
+		}
+		$this->assertSame( 0, $this->lookups, 'No TaxJar request' );
+	}
+
+	/**
+	 * @testdox An Albany subscription from before 3.7.8, updated on the order screen and then renewed: the note names the $0 State Tax line it removed, and not the Box or the shipping, which still pay County Tax; the '' entries under the removed line go with it, and the total does not change.
+	 */
+	public function test_note_after_update_on_order_screen_names_only_the_zero_entries() {
+		$fixture      = $this->albany_box_subscription();
+		$subscription = $this->update_on_order_screen( $fixture['subscription'] );
+
+		$this->start_new_request();
+		$renewal = $this->renew( $subscription );
+
+		$subscription = wc_get_order( $subscription->get_id() );
+		$notes        = $this->correction_notes( $subscription );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Removed tax lines that charged no tax from this subscription: State Tax (4%).', $notes[0] );
+		$this->assertStringNotContainsString( 'from the items it charged no tax on', $notes[0] );
+		$this->assertStringNotContainsString( 'Box', $notes[0] );
+		$this->assertStringNotContainsString( 'Flat rate', $notes[0] );
+
+		foreach ( array( $subscription, $renewal ) as $order ) {
+			$this->assertSame( array( 'County Tax: 2.00', 'County Tax: 6.40', 'State Tax: 6.40' ), self::tax_lines( $order ) );
+			$this->assertSame( '224.80', $order->get_total() );
+			foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
+				$this->assertNotContains( $fixture['clothing']['state'], self::entry_rate_ids( $item )['total'], $item->get_name() . ' has no entry under the removed line' );
+			}
+		}
+		$this->assertSame( 0, $this->lookups, 'No TaxJar request' );
+	}
+
+	/**
+	 * @testdox A subscription whose clothing and shipping were taxed under the rows of two classes, with the same labels: the note names each removed label once.
+	 */
+	public function test_note_names_each_removed_label_once() {
+		$standard     = $this->lookup_rows( 'manhattan', '' );
+		$clothing     = $this->lookup_rows( 'manhattan' );
+		$subscription = $this->existing_subscription(
+			'manhattan',
+			array(
+				array(
+					'name'  => 'T-shirt',
+					'price' => 50,
+					'taxes' => array(
+						$clothing['city']  => 0,
+						$clothing['state'] => 0,
+					),
+				),
+			),
+			array(
+				'total' => 10,
+				'taxes' => array(
+					$standard['city']  => 0,
+					$standard['state'] => 0,
+				),
+			)
+		);
+		$this->assertCount( 4, $subscription->get_taxes() );
+
+		$this->start_new_request();
+		$renewal = $this->renew( $subscription );
+
+		$this->assertSame( array(), $renewal->get_taxes() );
+		$this->assertSame( '60.00', $renewal->get_total() );
+		$notes = $this->correction_notes( $subscription );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Removed tax lines that charged no tax from this subscription: City Tax (4.875%), State Tax (4%).', $notes[0] );
 	}
 }
