@@ -75,7 +75,9 @@ This plugin relies on the following external services:
 == Changelog ==
 
 = 3.7.9 - 2026-xx-xx =
+* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
 * Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
 * Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
 * Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
 * Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
