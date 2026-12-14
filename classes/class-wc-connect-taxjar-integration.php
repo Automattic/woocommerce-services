@@ -6655,8 +6655,13 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * The taxes of an order's taxable negative fees: they take off only the tax the order's
-	 * items are charged.
+	 * The taxes of an order's negative fees: they take off only the tax the order's items
+	 * are charged.
+	 *
+	 * A negative fee that is not taxable is split too, as a taxable one is: WooCommerce
+	 * takes tax off a negative fee whatever its tax status (WC_Order_Item_Fee::
+	 * calculate_taxes(), WC_Cart_Totals::get_fees_from_cart()), so every path gives it the
+	 * same tax (WOOTAX-444).
 	 *
 	 * Uses only the taxes on the order's items (or the ones given), never the rate table,
 	 * so no TaxJar request is made (see split_discounts_by_charged_taxes()).
@@ -6665,8 +6670,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @param array    $taxes_by_item Optional: the taxes ('total', by rate id) each item gets,
 	 *                                by spl_object_id() of the item, where they are not yet set
 	 *                                on it. Default: the item's own.
-	 * @return array Tax by rate id, by spl_object_id() of each taxable negative fee. Empty
-	 *               for a fee that takes no tax off.
+	 * @return array Tax by rate id, by spl_object_id() of each negative fee. Empty for a
+	 *               fee that takes no tax off.
 	 */
 	private function split_negative_fees_taxes( $order, array $taxes_by_item = array() ) {
 		$lines = array();
@@ -6686,7 +6691,7 @@ class WC_Connect_TaxJar_Integration {
 
 		$discounts = array();
 		foreach ( $order->get_fees() as $fee ) {
-			if ( $this->is_negative_fee( $fee ) && 'taxable' === $fee->get_tax_status() ) {
+			if ( $this->is_negative_fee( $fee ) ) {
 				$discounts[ spl_object_id( $fee ) ] = (float) $fee->get_total();
 			}
 		}
@@ -6949,8 +6954,9 @@ class WC_Connect_TaxJar_Integration {
 	 * the ones that add first (WC_Cart_Fees::get_fees(); the woocommerce_sort_fees_callback
 	 * filter can change that). A fee taxed after a discount is not taxed yet when the
 	 * discount is: each time a fee is taxed, the discounts before it are split again, so
-	 * the last split counts every fee, as the order's split does. A fee that is not
-	 * taxable, and a VAT-exempt customer, keep WooCommerce's result, as on the order.
+	 * the last split counts every fee, as the order's split does. A discount fee that is
+	 * not taxable is split too, as WooCommerce splits it whatever its tax status
+	 * (WOOTAX-444). A VAT-exempt customer keeps WooCommerce's result.
 	 *
 	 * The fee being taxed is always split. A discount before it is split again only while
 	 * it still has the taxes this split last gave it in this total. Any change to them
@@ -7002,9 +7008,7 @@ class WC_Connect_TaxJar_Integration {
 		foreach ( $this->cart_fees_taxed as $key => $row ) {
 			$row_total = wc_remove_number_precision( (float) $row->total );
 			if ( $row_total < 0 ) {
-				if ( ! empty( $row->object->taxable ) ) {
-					$discounts[ $key ] = $row_total;
-				}
+				$discounts[ $key ] = $row_total;
 				continue;
 			}
 
@@ -7282,7 +7286,7 @@ class WC_Connect_TaxJar_Integration {
 	 * rates it was charged at (a rate it paid nothing under stays at $0); a new item or
 	 * fee, or one whose tax class or status changed, at the rates of an existing item in
 	 * the same tax class; a new shipping line at the rates of the existing shipping.
-	 * A taxable negative fee takes off only the tax the other items get (see
+	 * A negative fee, taxable or not, takes off only the tax the other items get (see
 	 * split_discounts_by_charged_taxes()), also when the edit left it as it was: its share
 	 * of each item follows what the items cost and are charged now, as on Recalculate.
 	 * If the edit removed the last item of that class (or all the shipping), the rates
@@ -7519,7 +7523,8 @@ class WC_Connect_TaxJar_Integration {
 				$is_rated = 0.0 !== (float) $this->get_order_item_saved_base( $item )['total'] || 0.0 === (float) $item->get_total();
 			}
 
-			$is_discount_fee = $this->is_negative_fee( $item ) && 'taxable' === $item->get_tax_status();
+			// Taxable or not: WooCommerce takes tax off a negative fee whatever its tax status.
+			$is_discount_fee = $this->is_negative_fee( $item );
 
 			// An item the edit left as it was keeps its tax. Not a discount fee: its tax
 			// follows the other items', split below.
@@ -7544,8 +7549,8 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			// A negative fee takes off the tax the other items get, whether it is new,
-			// changed, moved to another class or made taxable, or left as it was while
-			// the items it is shared over changed: split once they are planned.
+			// changed, moved to another class, made taxable or not taxable, or left as it
+			// was while the items it is shared over changed: split once they are planned.
 			if ( $is_discount_fee ) {
 				$negative_fees[ count( $planned ) ] = $item;
 				$planned[]                          = array(
@@ -9520,9 +9525,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Every line is re-taxed: the old rates belonged to the old address, or there were
 	 * none. A fee is taxed at the rates of a product in its tax class, or keeps the tax
-	 * WC gave it when no product in that class has rates from the lookup. A taxable
-	 * negative fee (a discount) takes off only the tax the other items now get (see
-	 * split_negative_fees_taxes()), whatever its tax class. The address and the change
+	 * WC gave it when no product in that class has rates from the lookup. A negative fee
+	 * (a discount) takes off only the tax the other items now get (see
+	 * split_negative_fees_taxes()), whatever its tax class and tax status. The address and the change
 	 * are recorded in a note when the address changed or the tax moved.
 	 *
 	 * An answer without rates means the store has no nexus at the address. The tax WC
@@ -9585,15 +9590,16 @@ class WC_Connect_TaxJar_Integration {
 		$untaxed       = array();
 		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_key => $item ) {
-			if ( 'taxable' !== $item->get_tax_status() ) {
-				$item->set_taxes( false );
-				$this->run_order_item_tax_hook( $item );
+			// A negative fee takes off the tax the other items get, whatever its tax status:
+			// split once they are taxed.
+			if ( $this->is_negative_fee( $item ) ) {
+				$negative_fees[] = $item;
 				continue;
 			}
 
-			// A negative fee takes off the tax the other items get: split once they are taxed.
-			if ( $this->is_negative_fee( $item ) ) {
-				$negative_fees[] = $item;
+			if ( 'taxable' !== $item->get_tax_status() ) {
+				$item->set_taxes( false );
+				$this->run_order_item_tax_hook( $item );
 				continue;
 			}
 

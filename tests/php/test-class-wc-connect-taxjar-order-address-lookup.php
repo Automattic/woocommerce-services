@@ -762,11 +762,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	 * Create through the REST API, at Denver, the order of WOOTAX-442: a $20 taxable
 	 * product, a $10 product that is not taxable and a taxable -$10 fee.
 	 *
-	 * @param array $shipping_lines Shipping lines. Default none.
-	 * @param array $more           More body keys, such as coupon_lines. Default none.
+	 * @param array  $shipping_lines Shipping lines. Default none.
+	 * @param array  $more           More body keys, such as coupon_lines. Default none.
+	 * @param string $fee_tax_status Optional: the fee's tax status. Default taxable
+	 *                               ('none' gives the order of WOOTAX-444).
 	 * @return array{order: WC_Order, taxable: int, untaxed: int, fee: int}
 	 */
-	private function rest_create_with_discount_fee( array $shipping_lines = array(), array $more = array() ) {
+	private function rest_create_with_discount_fee( array $shipping_lines = array(), array $more = array(), $fee_tax_status = 'taxable' ) {
 		$untaxed = $this->create_product( '10' );
 		$untaxed->set_tax_status( 'none' );
 		$untaxed->save();
@@ -789,7 +791,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 					array(
 						'name'       => 'Discount',
 						'total'      => '-10.00',
-						'tax_status' => 'taxable',
+						'tax_status' => $fee_tax_status,
 						'tax_class'  => '',
 					),
 				),
@@ -850,6 +852,67 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 		$this->assert_order_tax( $recalculated, 0.80, 0.0, 20.80 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: a REST-created order with a discount fee that is not taxable takes off only the tax its items are charged, as Recalculate does: $20.80 on both.
+	 */
+	public function test_rest_created_not_taxable_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee( array(), array(), 'none' );
+		$order   = $created['order'];
+
+		// As for a taxable fee: Denver, 2.9% + 3.1%, the $20 product 0.58 + 0.62, the fee
+		// over 20 + 10 = 30: -0.193333 and -0.206667. Cart tax 0.80; total 20.80.
+		// Trunk gave the fee no tax: cart tax 1.20, total 21.20; Recalculate then 20.80.
+		$expected = array(
+			array( 0.58, -0.193333 ),
+			array( 0.62, -0.206667 ),
+		);
+		$this->assertSame( 'none', $order->get_item( $created['fee'] )->get_tax_status(), 'the fee stays not taxable' );
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 0.80, 0.0, 20.80 );
+		$this->assertCount( 1, $this->requests, 'one lookup; the split asks nothing more' );
+
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 0.80, 0.0, 20.80 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: an address change on an order with a discount fee that is not taxable takes off only the tax charged at the new address.
+	 */
+	public function test_address_change_with_not_taxable_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+			),
+			array(),
+			'none'
+		);
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update( $created['order']->get_id(), array( 'shipping' => self::address( '80301', 'Boulder' ) ) );
+
+		// As for a taxable fee: Boulder, 2.9% + 5.1%, the fee over 20 + 10 + 10 = 40:
+		// -0.2175 and -0.3825. Cart tax 1.60 - 0.60 = 1.00, shipping tax 0.80, total 31.80.
+		// Trunk gave the fee no tax: cart tax 1.60, total 32.40.
+		$this->assert_fee_taxes_by_charged_rate(
+			$order,
+			$created['fee'],
+			$created['taxable'],
+			array(
+				array( 0.58, -0.2175 ),
+				array( 1.02, -0.3825 ),
+			)
+		);
+		$this->assert_order_tax( $order, 1.00, 0.80, 31.80 );
+		$this->assertCount( 2, $this->requests, 'one lookup to create, one for the new address' );
 	}
 
 	/**
