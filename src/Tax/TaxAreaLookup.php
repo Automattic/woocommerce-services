@@ -26,7 +26,12 @@ defined( 'ABSPATH' ) || exit;
  * The key is salted with a version that changes when the store's address or nexus does
  * (see sync_origin()). In states taxed at the store's location TaxJar answers with the
  * store's tax area, so a store move has to forget every entry, which a new salt does
- * without deleting anything: the old entries expire.
+ * without deleting anything: the old entries expire. Emptying the rate table forgets
+ * them the same way (see forget_all()).
+ *
+ * A lookup also holds a lock for its tax area while it picks the area's set and saves its
+ * rows (see lock()), so two lookups in one area at the same moment do not both read the
+ * area as having no set yet.
  *
  * @internal Not part of the plugin's public API.
  */
@@ -41,6 +46,34 @@ class TaxAreaLookup {
 	 * Option holding the version the keys are salted with. Not autoloaded.
 	 */
 	public const VERSION_OPTION = 'wc_connect_tax_area_lookup_version';
+
+	/**
+	 * Option holding a second salt, changed when every entry is forgotten (see forget_all()). Not autoloaded.
+	 */
+	public const GENERATION_OPTION = 'wc_connect_tax_area_lookup_generation';
+
+	/**
+	 * How long lock() waits for another lookup's lock, in seconds.
+	 *
+	 * @var int
+	 */
+	private $lock_timeout;
+
+	/**
+	 * The lock this object holds, see lock().
+	 *
+	 * @var string|null
+	 */
+	private $held_lock = null;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param int $lock_timeout How long lock() waits for another lookup's lock, in seconds.
+	 */
+	public function __construct( int $lock_timeout = 5 ) {
+		$this->lock_timeout = max( 0, $lock_timeout );
+	}
 
 	/**
 	 * How long an entry is kept, in seconds.
@@ -115,6 +148,84 @@ class TaxAreaLookup {
 	}
 
 	/**
+	 * Forget every entry, as when the rate table is emptied: a set saved again under the
+	 * same label can hold other taxes.
+	 *
+	 * Nothing is deleted: a new salt makes the old entries unread, and they expire.
+	 */
+	public function forget_all(): void {
+		update_option( self::GENERATION_OPTION, wp_generate_password( 12, false ), false );
+	}
+
+	/**
+	 * Take the lock for a tax area, so no other lookup picks the area's set and saves its
+	 * rows until unlock().
+	 *
+	 * Waits up to the lock timeout for another lookup that holds it. A MySQL named lock: it
+	 * is released when the database connection closes, also when a request ends before
+	 * unlock(). Holds one lock at a time: taking another releases the one held.
+	 *
+	 * @param string $country Country code.
+	 * @param string $state   State code, as stored.
+	 * @param string $area    Tax area, as in the rows' names.
+	 * @return bool Whether the lock was taken. False when another lookup held it for the
+	 *              whole timeout, or the database does not support named locks.
+	 */
+	public function lock( string $country, string $state, string $area ): bool {
+		global $wpdb;
+
+		$this->unlock();
+
+		$name = self::lock_name( $country, $state, $area );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+		$taken = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', $name, $this->lock_timeout ) );
+
+		if ( '1' !== (string) $taken ) {
+			return false;
+		}
+
+		$this->held_lock = $name;
+
+		return true;
+	}
+
+	/**
+	 * Release the lock lock() took, if any.
+	 */
+	public function unlock(): void {
+		global $wpdb;
+
+		if ( null === $this->held_lock ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+		$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $this->held_lock ) );
+
+		$this->held_lock = null;
+	}
+
+	/**
+	 * The name of a tax area's lock, see lock().
+	 *
+	 * Named locks are shared by every database on the server, so the name carries the
+	 * site's database and table prefix. At most 64 characters, as MySQL allows.
+	 *
+	 * @param string $country Country code.
+	 * @param string $state   State code, as stored.
+	 * @param string $area    Tax area, as in the rows' names.
+	 * @return string
+	 */
+	public static function lock_name( string $country, string $state, string $area ): string {
+		global $wpdb;
+
+		$database = defined( 'DB_NAME' ) ? (string) DB_NAME : '';
+
+		return 'wc_connect_tax_area_' . md5( implode( '|', array( $database, $wpdb->prefix, $country, $state, TaxAreaRates::location( $area ) ) ) );
+	}
+
+	/**
 	 * The transient an address is remembered in.
 	 *
 	 * The address is keyed as the rate table stores it (postcode without its hyphen and
@@ -131,7 +242,7 @@ class TaxAreaLookup {
 			return null;
 		}
 
-		$version = (string) get_option( self::VERSION_OPTION, '' );
+		$version = (string) get_option( self::VERSION_OPTION, '' ) . (string) get_option( self::GENERATION_OPTION, '' );
 
 		return self::TRANSIENT_PREFIX . md5( $version . '|' . implode( '|', array( $args['country'], $args['state'], $args['postcode'], $args['city'] ) ) );
 	}

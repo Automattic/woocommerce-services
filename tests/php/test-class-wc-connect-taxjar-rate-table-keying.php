@@ -292,7 +292,21 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	 * @return array calculate_tax() result.
 	 */
 	private function look_up( array $answer, $zip, $city, $state = 'CO', array $store = array(), $country = 'US' ) {
-		$taxes = $this->integration( $answer, $store )->calculate_tax(
+		return $this->look_up_with( $this->integration( $answer, $store ), $zip, $city, $state, $country );
+	}
+
+	/**
+	 * Look up the tax on the product at an address with a given integration, as checkout does.
+	 *
+	 * @param WC_Connect_TaxJar_Integration $integration Integration, see integration().
+	 * @param string                        $zip         Postcode as typed.
+	 * @param string                        $city        City as typed.
+	 * @param string                        $state       State.
+	 * @param string                        $country     Country.
+	 * @return array calculate_tax() result.
+	 */
+	private function look_up_with( $integration, $zip, $city, $state = 'CO', $country = 'US' ) {
+		$taxes = $integration->calculate_tax(
 			array(
 				'to_country'      => $country,
 				'to_state'        => $state,
@@ -1429,12 +1443,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->assertSame( 7.3, $this->table_rate( '813239733', 'DOLORES' ), 'In town, typed without the hyphen' );
 		$this->assertSame( 7.3, $this->table_rate( '81323', ' dolores' ), 'The plain ZIP' );
 		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'Outside town' );
-		$this->assertSame( 0.0, $this->table_rate( '81323-9600', 'Dolores' ), 'Never looked up' );
+		// From WooCommerce 11.3.1 a ZIP+4 never looked up is taxed as its plain ZIP, as on
+		// trunk, see test_by_tax_area_a_zip_plus_4_never_looked_up_is_taxed_as_its_plain_zip().
+		$never = self::zip_plus_4_matches_its_zip() ? 7.3 : 0.0;
+		$this->assertSame( $never, $this->table_rate( '81323-9600', 'Dolores' ), 'Never looked up' );
 		$this->assertSame( 0.0, $this->table_rate( '81323-9733', 'Dolores Town' ), 'Another spelling, never looked up' );
 
 		$this->assertSame( 7.3, $this->matched_rate( array( 'US', 'CO', '81323-9733', 'Dolores' ) ), 'Matched, in town' );
 		$this->assertSame( 3.3, $this->matched_rate( array( 'US', 'CO', '81323-9704', 'Dolores' ) ), 'Matched, outside town' );
-		$this->assertSame( 0.0, $this->matched_rate( array( 'US', 'CO', '81323-9600', 'Dolores' ) ), 'Matched, never looked up' );
+		$this->assertSame( $never, $this->matched_rate( array( 'US', 'CO', '81323-9600', 'Dolores' ) ), 'Matched, never looked up' );
 	}
 
 	/**
@@ -2211,5 +2228,209 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->save_rates_by_tax_area();
 
 		$this->assertSame( array( 'wc_connect_preview_tax_area_merge', 'wc_connect_merge_tax_area_rates' ), array_keys( $integration->add_tax_area_tools( array() ) ) );
+	}
+
+	/**
+	 * Montezuma, CO 80435, a town in Summit County: a made-up 3.65% answer (County 0.75%,
+	 * State 2.9%).
+	 *
+	 * @return array{jurisdictions: array, rates: array}
+	 */
+	private static function montezuma_town() {
+		return array(
+			'jurisdictions' => array(
+				'county' => 'SUMMIT',
+				'city'   => 'MONTEZUMA',
+			),
+			'rates'         => array(
+				'combined_tax_rate'    => 0.0365,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0075,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => 0.029,
+			),
+		);
+	}
+
+	/**
+	 * By tax area, an answer with a county and no city saves its set at the county alone
+	 * (MONTEZUMA), which is also how a customer types the town of Montezuma, CO 80435. The
+	 * table taxes an address only from the set it was matched to, never from another
+	 * area's set whose label is the city typed: Montezuma is charged nothing before it is
+	 * looked up, as before, and its own 3.65% after, without the rural set's Special Tax.
+	 * The rural address keeps its set, and a second rural lookup reuses its rows.
+	 */
+	public function test_by_tax_area_a_set_is_used_only_for_the_addresses_matched_to_it() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_rural_county_only(), '81323-9308', 'Dolores' );
+		$this->assertCount( 2, $this->rates_at_area( 'MONTEZUMA' ) );
+
+		$this->assertSame( 0.0, $this->table_rate( '80435', 'Montezuma' ), 'Never looked up' );
+		$this->assertSame( 0.0, $this->matched_rate( array( 'US', 'CO', '80435', 'Montezuma' ) ), 'Matched, never looked up' );
+
+		$this->look_up( self::montezuma_town(), '80435', 'Montezuma' );
+
+		$this->assertSame(
+			array(
+				'2 SUMMIT MONTEZUMA : County Tax'      => 0.75,
+				'4 SUMMIT MONTEZUMA : State Sales Tax' => 2.9,
+			),
+			$this->rates_at_area( 'SUMMIT MONTEZUMA' )
+		);
+		$this->assertSame( 3.65, $this->table_rate( '80435', 'Montezuma' ), 'Montezuma' );
+		$this->assertSame( 3.65, $this->matched_rate( array( 'US', 'CO', '80435', 'Montezuma' ) ), 'Matched, Montezuma' );
+		$this->assertSame( 3.3, $this->table_rate( '81323-9308', 'Dolores' ), 'The rural address' );
+
+		$rows = $this->rows();
+		$this->look_up( self::dolores_rural_county_only(), '81323-9308', 'Dolores' );
+		$this->look_up( self::montezuma_town(), '80435', 'Montezuma' );
+		$this->assertSame( $rows, $this->rows(), 'A second lookup added rows.' );
+	}
+
+	/**
+	 * By tax area, from WooCommerce 11.3.1, a ZIP+4 never looked up is taxed from the set
+	 * of its plain ZIP in the same city, as the plain ZIP's rows tax it on trunk (see
+	 * test_today_from_wc_11_3_1_the_plain_zips_rows_also_tax_its_zip_plus_4s()). Before
+	 * 11.3.1 it is charged nothing, as on trunk. A ZIP+4 a lookup answered keeps its own
+	 * set, and another city in the plain ZIP is not matched.
+	 */
+	public function test_by_tax_area_a_zip_plus_4_never_looked_up_is_taxed_as_its_plain_zip() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$never = self::zip_plus_4_matches_its_zip() ? 7.3 : 0.0;
+		$this->assertSame( $never, $this->table_rate( '81323-9601', 'Dolores' ), 'Never looked up' );
+		$this->assertSame( $never, $this->matched_rate( array( 'US', 'CO', '81323-9601', 'Dolores' ) ), 'Matched, never looked up' );
+		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ), 'Looked up' );
+		$this->assertSame( 0.0, $this->table_rate( '81323-9601', 'Cahone' ), 'Another city' );
+	}
+
+	/**
+	 * By tax area, a lookup holds a lock for its tax area while it picks the area's set and
+	 * saves its rows, so two first lookups in one area at the same moment do not both save
+	 * at the area itself. A lookup that cannot get the lock saves at the typed address, as
+	 * with the filter off, and matches it to no set. The lock is released after each
+	 * lookup.
+	 */
+	public function test_by_tax_area_a_lookup_saves_at_the_typed_address_while_another_saves_the_area() {
+		$this->save_rates_by_tax_area();
+
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock  = \Automattic\WCServices\Tax\TaxAreaLookup::lock_name( 'US', 'CO', 'MONTEZUMA DOLORES' );
+
+		$integration = $this->integration( self::dolores_outside_town() );
+		$property    = new ReflectionProperty( 'WC_Connect_TaxJar_Integration', 'tax_area_lookup' );
+		$property->setAccessible( true );
+		$property->setValue( $integration, new \Automattic\WCServices\Tax\TaxAreaLookup( 0 ) );
+
+		try {
+			$this->assertSame( '1', $other->get_var( $other->prepare( 'SELECT GET_LOCK( %s, 0 )', $lock ) ), 'The test could not take the lock.' );
+
+			$this->look_up_with( $integration, '81323-9704', 'Dolores' );
+
+			$this->assertSame( array(), $this->rates_at_area( 'MONTEZUMA DOLORES' ) );
+			$this->assertSame(
+				array(
+					'3 MONTEZUMA DOLORES : Special Tax' => 0.4,
+					'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+				),
+				$this->rates_located_at( '813239704', 'DOLORES' )
+			);
+			$this->assertNull( $this->tax_area_of( '81323-9704', 'Dolores' ) );
+
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
+
+			$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+			$this->assertCount( 3, $this->rates_at_area( 'MONTEZUMA DOLORES' ) );
+			$this->assertSame( '1', $other->get_var( $other->prepare( 'SELECT GET_LOCK( %s, 0 )', $lock ) ), 'The lookup kept the lock.' );
+		} finally {
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
+			$other->close();
+		}
+	}
+
+	/**
+	 * Turning automated taxes on backs up the rate table and empties it. The addresses
+	 * matched to the sets it held are forgotten with them: a set saved again under the
+	 * same label can hold other taxes. Outside town, looked up first after that, is saved
+	 * at MONTEZUMA DOLORES, and in town is not taxed from it.
+	 */
+	public function test_by_tax_area_emptying_the_rate_table_forgets_the_matches() {
+		$this->save_rates_by_tax_area();
+
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ) );
+
+		// TRUNCATE would end the test's transaction.
+		$truncate = static function ( $query ) {
+			return preg_replace( '/^TRUNCATE /', 'DELETE FROM ', $query );
+		};
+		add_filter( 'query', $truncate );
+		try {
+			$this->integration( self::dolores_in_town() )->backup_existing_tax_rates();
+		} finally {
+			remove_filter( 'query', $truncate );
+		}
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+		$this->assertSame( array(), $this->rows() );
+
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$this->assertCount( 2, $this->rates_at_area( 'MONTEZUMA DOLORES' ) );
+		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ) );
+		$this->assertNull( $this->tax_area_of( '81323-9733', 'Dolores' ) );
+		$this->assertSame( 0.0, $this->table_rate( '81323-9733', 'Dolores' ) );
+	}
+
+	/**
+	 * The merge tool matches each address to its set before it moves or deletes a row, so a
+	 * merge stopped part way (a timeout, a killed request) leaves no address with its rows
+	 * deleted and no match.
+	 */
+	public function test_merge_tool_matches_the_addresses_before_it_changes_a_row() {
+		$this->look_up( self::dolores_in_town(), '81323', 'Dolores' );
+		$this->look_up( self::dolores_in_town(), '81323-9733', 'Dolores' );
+		$this->look_up( self::dolores_outside_town(), '81323-9704', 'Dolores' );
+
+		$this->save_rates_by_tax_area();
+
+		$seen   = array();
+		$record = function () use ( &$seen ) {
+			if ( array() === $seen ) {
+				foreach ( array( '81323', '81323-9733', '81323-9704' ) as $postcode ) {
+					$seen[ $postcode ] = $this->tax_area_of( $postcode, 'Dolores' );
+				}
+			}
+		};
+		add_action( 'woocommerce_tax_rate_updated', $record );
+		add_action( 'woocommerce_tax_rate_deleted', $record );
+		try {
+			$report = $this->merge( false );
+		} finally {
+			remove_action( 'woocommerce_tax_rate_updated', $record );
+			remove_action( 'woocommerce_tax_rate_deleted', $record );
+		}
+
+		$this->assertTrue( $report['backed_up'] );
+		$this->assertSame(
+			array(
+				'81323'      => array(
+					'area'  => 'MONTEZUMA DOLORES',
+					'label' => 'MONTEZUMA DOLORES',
+				),
+				'81323-9733' => array(
+					'area'  => 'MONTEZUMA DOLORES',
+					'label' => 'MONTEZUMA DOLORES',
+				),
+				'81323-9704' => array(
+					'area'  => 'MONTEZUMA DOLORES',
+					'label' => self::OUTSIDE_TOWN_SET,
+				),
+			),
+			$seen
+		);
 	}
 }

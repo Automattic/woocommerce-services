@@ -319,6 +319,32 @@ final class TaxAreaRates {
 	}
 
 	/**
+	 * The set a row belongs to, when it is a lookup's row saved by tax area.
+	 *
+	 * Such a row has a name a lookup gives (`MONTEZUMA : Special Tax`), no postcode, and
+	 * one City location that is one of its area's labels. WooCommerce matches it for any
+	 * customer who types that label as their city (MONTEZUMA is also a town), so the table
+	 * uses it only for the addresses matched to the set (see
+	 * WC_Connect_TaxJar_Integration::add_tax_area_rates()).
+	 *
+	 * @param string   $name      Row name.
+	 * @param float    $rate      Row rate.
+	 * @param string[] $postcodes The row's postcode locations.
+	 * @param string[] $cities    The row's City locations, as stored.
+	 * @return string|null The set's label, null when the row is not one.
+	 */
+	public function set_of_row( string $name, float $rate, array $postcodes, array $cities ): ?string {
+		if ( array() !== $postcodes || 1 !== count( $cities ) ) {
+			return null;
+		}
+
+		$parsed = $this->parse_name( $name, $rate );
+		$label  = (string) reset( $cities );
+
+		return null !== $parsed && self::is_label( $parsed['area'], $label ) ? $label : null;
+	}
+
+	/**
 	 * Merge the rows saved per typed address into the sets of their tax area.
 	 *
 	 * Before rates were saved by tax area, each typed address (postcode with its +4 digits,
@@ -332,7 +358,9 @@ final class TaxAreaRates {
 	 *   a row for the area, the kept row takes its rate, the latest answer. The others are
 	 *   deleted. Orders keep the tax lines (rate id, name, amounts) they were charged.
 	 * - Each typed address is matched to its variant (see TaxAreaLookup), so the rate table
-	 *   still taxes it when TaxJar does not answer.
+	 *   still taxes it when TaxJar does not answer. The addresses are matched before any
+	 *   row is changed, so a run stopped part way leaves no address with its rows deleted
+	 *   and no match, and a second run finishes it.
 	 * - Rows saved before a 0% answer stopped changing a row (WOOTAX-416) get the old rule
 	 *   once, as a lookup gives them (see WC_Connect_TaxJar_Integration::get_old_rule_rows()):
 	 *   a row named after a tax at 0% is deleted and does not count as one of the address's
@@ -436,6 +464,29 @@ final class TaxAreaRates {
 			return $report;
 		}
 
+		// The addresses are matched first, so a run stopped part way leaves none with its
+		// rows deleted and no match. A match to a set with no rows yet changes nothing:
+		// the table keeps the rows WooCommerce matched for the address.
+		$origin = call_user_func( $this->origin );
+		if ( is_string( $origin ) && '' !== $origin ) {
+			$this->lookup->sync_origin( $origin );
+		}
+
+		foreach ( $plan['addresses'] as $address ) {
+			$this->lookup->set(
+				Address::from_options(
+					array(
+						'to_country' => $address['country'],
+						'to_state'   => $address['state'],
+						'to_zip'     => $address['postcode'],
+						'to_city'    => $address['city'],
+					)
+				),
+				$address['area'],
+				$address['label']
+			);
+		}
+
 		foreach ( $plan['groups'] as $group ) {
 			$update = array();
 			if ( $group['priority'] !== $group['keep_priority'] ) {
@@ -458,26 +509,6 @@ final class TaxAreaRates {
 
 		foreach ( $plan['zero'] as $row ) {
 			WC_Tax::_delete_tax_rate( $row['id'] );
-		}
-
-		$origin = call_user_func( $this->origin );
-		if ( is_string( $origin ) && '' !== $origin ) {
-			$this->lookup->sync_origin( $origin );
-		}
-
-		foreach ( $plan['addresses'] as $address ) {
-			$this->lookup->set(
-				Address::from_options(
-					array(
-						'to_country' => $address['country'],
-						'to_state'   => $address['state'],
-						'to_zip'     => $address['postcode'],
-						'to_city'    => $address['city'],
-					)
-				),
-				$address['area'],
-				$address['label']
-			);
 		}
 
 		$report['nullified'] = $this->nullify_sets( $plan['sets'], false );
