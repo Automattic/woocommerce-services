@@ -2348,6 +2348,39 @@ class WP_Test_WC_Connect_TaxJar_Shipping_Tax_Lines extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox WOOTAX-444 at checkout: a $20 Standard line at 4%, $10 untaxed shipping and a -$10 fee that is not taxable: the fee takes off -0.266667, $20.53, on the cart, both checkouts and Recalculate, as a taxable one does.
+	 */
+	public function test_checkout_not_taxable_discount_fee_takes_off_only_charged_tax_beside_untaxed_shipping() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+
+		list( $results, $requests ) = $this->discount_fee_on_every_path( 'C4', array( $this->priced_product( '20' ) ), array( array( 'Discount', -10, false ) ) );
+		$rate                       = self::cart_line_rate_id();
+
+		// Trunk kept WooCommerce's -10 x 4% = -0.40 ($20.40) in the cart and at checkout.
+		$this->assert_same_on_every_path( $results, array( array( $rate => -0.266667 ), 0.53, 20.53 ) );
+		$this->assertSame( 0, $requests['block'] + $requests['classic'], 'checkout asks TaxJar nothing more' );
+	}
+
+	/**
+	 * @testdox WOOTAX-444 at checkout: a $20 line at 4%, a $10 product that is not taxable, $10 untaxed shipping and a -$10 fee that is not taxable: -10 x 0.80 / 40 = -0.20, $30.60, on the cart, both checkouts and Recalculate.
+	 */
+	public function test_checkout_not_taxable_discount_fee_beside_a_product_that_is_not_taxable() {
+		update_option( 'woocommerce_shipping_tax_class', '' );
+		$untaxed = $this->priced_product( '10' );
+		$untaxed->set_tax_status( 'none' );
+		$untaxed->save();
+
+		list( $results, $requests ) = $this->discount_fee_on_every_path( 'C4', array( $this->priced_product( '20' ), $untaxed ), array( array( 'Discount', -10, false ) ) );
+		$rate                       = self::cart_line_rate_id();
+
+		// The order costs 20 + 10 + 10 = $40 and was charged 0.80, all on the $20 line.
+		// Tax 0.80 - 0.20 = 0.60; total 40 - 10 + 0.60 = 30.60. Trunk kept WooCommerce's
+		// split, -10 x 30 / 40 x 4% = -0.30 ($30.50), in the cart and at checkout.
+		$this->assert_same_on_every_path( $results, array( array( $rate => -0.20 ), 0.60, 30.60 ) );
+		$this->assertSame( 0, $requests['block'] + $requests['classic'], 'checkout asks TaxJar nothing more' );
+	}
+
+	/**
 	 * @testdox A discount fee added before a taxable $5 fee counts that fee's tax at checkout, as Recalculate does: -10 x (0.80 + 0.20) / 35 = -0.285714, $25.71.
 	 */
 	public function test_checkout_discount_fee_counts_a_positive_fee_added_after_it() {
