@@ -587,9 +587,19 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * WC_Connect_Options name of the note that automated taxes were turned on before the Terms
-	 * of Service were accepted, so the rates still need their backup.
+	 * of Service were accepted, so the rates still need their backup. It is an option of its own
+	 * (wc_connect_automated_taxes_backup_pending), autoloaded while it exists. Its value is the
+	 * time of the last backup that could not be written, or 0 before the first try.
 	 */
 	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
+
+	/**
+	 * Whether this request leaves the backup of rates turned on before the terms were accepted
+	 * to a later request. Set on the request that accepts the terms.
+	 *
+	 * @var bool
+	 */
+	private $defer_backup_turned_on_before_tos = false;
 
 	/**
 	 * Returned by lookup_order_taxes() when it failed because the order's address
@@ -5337,7 +5347,7 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * @internal
 	 *
-	 * @since 3.7.8
+	 * @since 3.7.9
 	 *
 	 * @param string $option Option name.
 	 * @param mixed  $value  The value saved.
@@ -5353,7 +5363,7 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * @internal
 	 *
-	 * @since 3.7.8
+	 * @since 3.7.9
 	 *
 	 * @param mixed $old_value The value before.
 	 * @param mixed $value     The value saved.
@@ -5372,24 +5382,73 @@ class WC_Connect_TaxJar_Integration {
 		if ( 'yes' !== $value ) {
 			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
 		} elseif ( 'yes' !== $old_value ) {
-			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, true );
+			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
 		}
+	}
+
+	/**
+	 * Leave the backup of rates turned on before the Terms of Service were accepted to the next
+	 * request, which starts with the terms accepted.
+	 *
+	 * When two requests overlap as the terms get accepted, the acceptance can be lost again, and
+	 * then automated taxes do not run. The rates must stay then, so the request that accepts the
+	 * terms does not clear them.
+	 *
+	 * @internal Called by WC_Connect_Loader::pre_wc_init() on the request that accepts the terms.
+	 *
+	 * @since 3.7.9
+	 */
+	public function defer_backup_turned_on_before_tos() {
+		$this->defer_backup_turned_on_before_tos = true;
 	}
 
 	/**
 	 * Back up and clear the rates of a store that turned automated taxes on before the Terms of
 	 * Service were accepted, once, now that the integration runs.
+	 *
+	 * The note is dropped only once the rates are backed up and cleared. When the backup cannot
+	 * be written, the rates are kept, the failure is logged, and the backup is tried again an
+	 * hour later.
 	 */
 	private function back_up_rates_turned_on_before_tos() {
-		if ( ! WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME ) ) {
+		// The note is autoloaded while it exists, so on a store without it this reads nothing
+		// from the database. get_option() would query for the missing option on every request.
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) || $this->defer_backup_turned_on_before_tos ) {
+			return;
+		}
+
+		if ( 'yes' !== get_option( self::OPTION_NAME ) ) {
+			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+			return;
+		}
+
+		$last_failed_backup = (int) WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		if ( time() - $last_failed_backup < HOUR_IN_SECONDS ) {
+			return;
+		}
+
+		$this->backup_existing_tax_rates();
+
+		if ( $this->has_tax_rates() ) {
+			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, time() );
+			$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
 			return;
 		}
 
 		WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+	}
 
-		if ( 'yes' === get_option( self::OPTION_NAME ) ) {
-			$this->backup_existing_tax_rates();
-		}
+	/**
+	 * Whether WooCommerce's tax rate table has a rate.
+	 *
+	 * @return bool
+	 */
+	private function has_tax_rates() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Checks the table backup_existing_tax_rates() just emptied with TRUNCATE; a cached answer would be from before that.
+		return (bool) $wpdb->get_var( "SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rates LIMIT 1" );
 	}
 
 	/**

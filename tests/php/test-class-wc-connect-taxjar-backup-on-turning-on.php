@@ -32,6 +32,21 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	const OPT_IN = 'woocommerce_setup_jetpack_opted_in';
 
 	/**
+	 * The note that the rates still need their backup, an option of its own.
+	 *
+	 * @var string
+	 */
+	const BACKUP_PENDING = 'wc_connect_automated_taxes_backup_pending';
+
+	/**
+	 * A new REST server for each test. WooCommerce 11.4's WC_REST_Unit_Test_Case keeps one per
+	 * class, which would keep the routes and settings of the first test's request.
+	 *
+	 * @var bool
+	 */
+	protected static $reuse_rest_server = false;
+
+	/**
 	 * The Jetpack connection owner, an administrator.
 	 *
 	 * @var int
@@ -51,6 +66,13 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	 * @var array<string, mixed>
 	 */
 	private $saved_options = array();
+
+	/**
+	 * A file that a test gives as the uploads folder, so no backup can be written.
+	 *
+	 * @var string|null
+	 */
+	private $not_a_folder;
 
 	/**
 	 * Load the classes under test.
@@ -76,7 +98,7 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	public function set_up() {
 		parent::set_up();
 
-		foreach ( array( 'woocommerce_default_country', 'woocommerce_calc_taxes', self::AUTOMATED_TAXES, WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, self::OPT_IN, 'wc_connect_options' ) as $option ) {
+		foreach ( array( 'woocommerce_default_country', 'woocommerce_calc_taxes', self::AUTOMATED_TAXES, WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, self::OPT_IN, self::BACKUP_PENDING, 'wc_connect_options' ) as $option ) {
 			$this->saved_options[ $option ] = get_option( $option );
 		}
 
@@ -117,6 +139,11 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->delete_backups();
 		wp_set_current_user( 0 );
 
+		if ( $this->not_a_folder ) {
+			wp_delete_file( $this->not_a_folder );
+			$this->not_a_folder = null;
+		}
+
 		parent::tear_down();
 	}
 
@@ -134,12 +161,13 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	/**
 	 * An integration that has run init(), as it has on every request once the terms are accepted.
 	 *
+	 * @param WC_Connect_Logger|null $logger Logger, or null for a mock that expects nothing.
 	 * @return WC_Connect_TaxJar_Integration
 	 */
-	private function init_integration() {
+	private function init_integration( $logger = null ) {
 		$integration = new WC_Connect_TaxJar_Integration(
 			$this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock(),
-			$this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock(),
+			$logger ? $logger : $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock(),
 			'https://example.com',
 			$this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock()
 		);
@@ -365,14 +393,81 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 	/**
 	 * Run the integration's init() of the given loader, as woocommerce_init does once the
-	 * terms are accepted.
+	 * terms are accepted. A request whose terms are not accepted does not run it.
 	 *
 	 * @param WC_Connect_Loader $loader Loader that ran pre_wc_init().
 	 */
 	private function init_loader_integration( $loader ) {
+		if ( false === has_action( 'woocommerce_init', array( $loader, 'after_wc_init' ) ) ) {
+			return;
+		}
+
 		$property = new ReflectionProperty( $loader, 'taxjar' );
 		$property->setAccessible( true );
 		$property->getValue( $loader )->init();
+	}
+
+	/**
+	 * Run a whole request as the given user: pre_wc_init(), then init() when the terms are
+	 * accepted.
+	 *
+	 * @param int $user_id User ID.
+	 */
+	private function run_full_request_as( $user_id ) {
+		$this->init_loader_integration( $this->run_request_as( $user_id ) );
+	}
+
+	/**
+	 * Whether the terms are accepted in the database, not in this request's cached copy.
+	 *
+	 * @return bool
+	 */
+	private function terms_accepted_in_database() {
+		global $wpdb;
+
+		$options = maybe_unserialize( $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", 'wc_connect_options' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		return is_array( $options ) && ! empty( $options['tos_accepted'] );
+	}
+
+	/**
+	 * Shop manager chooses "Yes please" while the opt-in waits for the owner.
+	 */
+	private function shop_manager_turns_on_while_opt_in_waits() {
+		$this->wait_for_owner();
+		$this->run_request_as( $this->shop_manager );
+		$this->save_choice_over_rest( 'yes' );
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the choice must be saved.' );
+	}
+
+	/**
+	 * Give a file as the uploads folder, so the backup cannot be written.
+	 *
+	 * @param array $uploads wp_upload_dir() values.
+	 * @return array
+	 */
+	public function uploads_in_a_file( $uploads ) {
+		$uploads['basedir'] = $this->not_a_folder . '/uploads';
+
+		return $uploads;
+	}
+
+	/**
+	 * Run init() with the uploads folder not writable. Writing there fails with PHP warnings,
+	 * which this test does not check.
+	 *
+	 * @param WC_Connect_Logger|null $logger Logger.
+	 */
+	private function init_integration_without_writable_uploads( $logger = null ) {
+		$this->not_a_folder = wp_tempnam( 'wcs-not-a-folder' );
+		add_filter( 'upload_dir', array( $this, 'uploads_in_a_file' ) );
+		set_error_handler( '__return_true', E_WARNING ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler
+		try {
+			$this->init_integration( $logger );
+		} finally {
+			restore_error_handler();
+			remove_filter( 'upload_dir', array( $this, 'uploads_in_a_file' ) );
+		}
 	}
 
 	/**
@@ -386,27 +481,29 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 	/**
 	 * Before the terms are accepted, the tax task's choice keeps the rates, as automated taxes
-	 * do not run yet. Once the owner accepts the terms, the rates are backed up and cleared.
+	 * do not run yet. The owner's request that accepts the terms keeps them too. The next
+	 * request, which starts with the terms accepted, backs them up and clears them.
 	 */
 	public function test_choice_saved_while_opt_in_waits_backs_up_rates_once_terms_are_accepted() {
-		$this->wait_for_owner();
-		$this->run_request_as( $this->shop_manager );
-		$this->save_choice_over_rest( 'yes' );
-		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the choice must be saved.' );
+		$this->shop_manager_turns_on_while_opt_in_waits();
 		$this->assertSame( 1, $this->count_rates(), 'Before the terms are accepted the store keeps its rates.' );
 		$this->assertCount( 0, $this->backups() );
 
-		$loader = $this->run_request_as( $this->owner );
+		$this->run_full_request_as( $this->owner );
 		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
-		$this->init_loader_integration( $loader );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+		$this->assertCount( 0, $this->backups() );
+
+		$this->run_full_request_as( 0 );
 
 		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
 		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
 
 		// The next request does not back up again.
 		$this->delete_backups();
 		$this->add_manual_rate();
-		$this->init_loader_integration( $this->run_request_as( $this->owner ) );
+		$this->run_full_request_as( $this->owner );
 
 		$this->assertSame( 1, $this->count_rates(), 'A rate added after the backup must stay.' );
 		$this->assertCount( 0, $this->backups(), 'Nothing must be backed up again.' );
@@ -421,7 +518,8 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->save_choice_over_rest( 'yes' );
 		$this->save_choice_over_rest( 'no' );
 
-		$this->init_loader_integration( $this->run_request_as( $this->owner ) );
+		$this->run_full_request_as( $this->owner );
+		$this->run_full_request_as( 0 );
 
 		$this->assertSame( 'no', get_option( self::AUTOMATED_TAXES ) );
 		$this->assertSame( 1, $this->count_rates(), 'Automated taxes are off: the rate must stay.' );
@@ -437,9 +535,145 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->wait_for_owner();
 		$this->run_request_as( $this->shop_manager );
 
-		$this->init_loader_integration( $this->run_request_as( $this->owner ) );
+		$this->run_full_request_as( $this->owner );
+		$this->run_full_request_as( 0 );
 
 		$this->assertSame( 1, $this->count_rates(), 'Nothing turned automated taxes on: the rate must stay.' );
 		$this->assertCount( 0, $this->backups() );
+	}
+
+	/**
+	 * Saving "no" over REST while automated taxes are off keeps the rates.
+	 */
+	public function test_rest_save_of_off_while_off_keeps_rates() {
+		wp_set_current_user( $this->owner );
+		$this->init_integration();
+
+		$this->save_choice_over_rest( 'no' );
+
+		$this->assertSame( 'no', get_option( self::AUTOMATED_TAXES ) );
+		$this->assertSame( 1, $this->count_rates(), 'Automated taxes stay off: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+	}
+
+	/**
+	 * Saving "no" on the settings page while automated taxes are off keeps the rates.
+	 */
+	public function test_settings_page_save_of_off_while_off_keeps_rates() {
+		$this->init_integration();
+
+		$this->save_choice_from_settings_page( 'no' );
+
+		$this->assertSame( 'no', get_option( self::AUTOMATED_TAXES ) );
+		$this->assertSame( 1, $this->count_rates(), 'Automated taxes stay off: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+	}
+
+	/**
+	 * A store that never saved the automated taxes option: the tax task's "Yes please" before the
+	 * terms are accepted adds it, and the rates are backed up once the terms are accepted.
+	 */
+	public function test_choice_added_while_opt_in_waits_backs_up_rates_once_terms_are_accepted() {
+		delete_option( self::AUTOMATED_TAXES );
+		$this->shop_manager_turns_on_while_opt_in_waits();
+
+		$this->run_full_request_as( $this->owner );
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+	}
+
+	/**
+	 * Two owner requests overlap as the terms get accepted. The first stores the acceptance. The
+	 * second read the options before that, so its own write of the same value changes no row,
+	 * and its cached copy still says the terms are not accepted. That request must not write
+	 * that copy back, and must not clear the rates.
+	 */
+	public function test_overlapping_owner_request_keeps_the_terms_accepted_and_the_rates() {
+		global $wpdb;
+
+		$this->shop_manager_turns_on_while_opt_in_waits();
+
+		// The second request has read the options. Then the first one stores the acceptance.
+		$options = get_option( 'wc_connect_options' );
+		$this->assertEmpty( $options['tos_accepted'], 'Precondition: the second request has read the terms as not accepted.' );
+		$options['tos_accepted'] = true;
+		$wpdb->update( $wpdb->options, array( 'option_value' => maybe_serialize( $options ) ), array( 'option_name' => 'wc_connect_options' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		$this->run_full_request_as( $this->owner );
+
+		$this->assertTrue( $this->terms_accepted_in_database(), 'The terms must stay accepted.' );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+		$this->assertCount( 0, $this->backups() );
+	}
+
+	/**
+	 * The terms accepted by the owner's request are lost before the next request (another
+	 * request overwrote them). Automated taxes do not run then, so the rates stay, and the
+	 * note waits for the terms.
+	 */
+	public function test_rates_stay_when_the_terms_acceptance_does_not_stick() {
+		$this->shop_manager_turns_on_while_opt_in_waits();
+		$this->run_full_request_as( $this->owner );
+		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
+
+		WC_Connect_Options::update_option( 'tos_accepted', false );
+		$this->run_full_request_as( 0 );
+		$this->run_full_request_as( $this->owner );
+
+		$this->assertSame( 1, $this->count_rates(), 'The terms are not accepted: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'The note must wait for the terms.' );
+	}
+
+	/**
+	 * Dropping the note after the backup does not write wc_connect_options, so it cannot write
+	 * back a copy of the terms that another request changed.
+	 */
+	public function test_dropping_the_note_does_not_write_wc_connect_options() {
+		$this->shop_manager_turns_on_while_opt_in_waits();
+		$this->run_full_request_as( $this->owner );
+
+		$writes = 0;
+		$count  = function ( $value ) use ( &$writes ) {
+			++$writes;
+			return $value;
+		};
+		add_filter( 'pre_update_option_wc_connect_options', $count );
+		$this->run_full_request_as( 0 );
+		remove_filter( 'pre_update_option_wc_connect_options', $count );
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: the rates must be backed up and cleared.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Precondition: the note must be dropped.' );
+		$this->assertSame( 0, $writes, 'wc_connect_options must not be written.' );
+	}
+
+	/**
+	 * When the backup cannot be written, the rates are kept, the failure is logged and the note
+	 * stays. The backup is tried again an hour later, not on every request.
+	 */
+	public function test_failed_backup_keeps_rates_and_is_tried_again_an_hour_later() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be backed up' ) );
+		$this->init_integration_without_writable_uploads( $logger );
+
+		$this->assertSame( 1, $this->count_rates(), 'Without a backup the rates must stay.' );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'The note must stay, so the backup is tried again.' );
+
+		// The folder is writable again, but within the hour nothing is tried.
+		$this->init_integration();
+		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again within the hour.' );
+		$this->assertCount( 0, $this->backups() );
+
+		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS - 1 );
+		$this->init_integration();
+
+		$this->assertSame( 0, $this->count_rates(), 'An hour later the rates must be backed up and cleared.' );
+		$this->assertCount( 1, $this->backups() );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
 	}
 }

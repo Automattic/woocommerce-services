@@ -782,6 +782,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				delete_option( 'woocommerce_setup_jetpack_opted_in' );
 
 				$tos_accepted = true;
+
+				// Rates turned on before the terms are backed up by the next request, which starts
+				// with the terms accepted. Two requests that overlap here can lose the acceptance
+				// again, and the rates must stay then.
+				$this->taxjar->defer_backup_turned_on_before_tos();
 			}
 
 			add_action( 'admin_init', array( $this, 'admin_enqueue_scripts' ) );
@@ -791,7 +796,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
 
 			// Automated taxes turned on before the terms are accepted do not run yet, so the store's
-			// rates are backed up and cleared once the terms are accepted (the integration's init()).
+			// rates are backed up and cleared once the terms are accepted (the integration's init()
+			// on the first request that starts with them accepted).
 			if ( ! $tos_accepted ) {
 				add_action( 'add_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_added_before_tos' ), 10, 2 );
 				add_action( 'update_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_updated_before_tos' ), 10, 2 );

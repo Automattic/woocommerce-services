@@ -28,6 +28,18 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 		);
 
 		/**
+		 * Non-compact options always stored with autoload on.
+		 *
+		 * WC_Connect_TaxJar_Integration looks for the backup note among the autoloaded options,
+		 * so a store without it runs no query for it.
+		 *
+		 * @var array
+		 */
+		private static $autoloaded = array(
+			'automated_taxes_backup_pending',
+		);
+
+		/**
 		 * Returns an array of option names for a given type.
 		 *
 		 * @param string $type The type of option to return. Defaults to 'compact'.
@@ -46,6 +58,7 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 						'last_rate_request',
 						'services_last_result_code',
 						'only_tax',
+						'automated_taxes_backup_pending',
 					);
 				case 'shipping_method':
 					return array(
@@ -69,7 +82,6 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 				'should_display_nux_after_jp_cxn_banner',
 				'needs_tax_environment_setup',
 				'banner_ppec',
-				'automated_taxes_backup_pending',
 			);
 		}
 
@@ -133,6 +145,9 @@ if ( ! class_exists( 'WC_Connect_Options' ) ) {
 			if ( self::is_valid( $name, 'non_compact' ) ) {
 				if ( in_array( $name, self::$not_autoloaded, true ) ) {
 					return update_option( "wc_connect_$name", $value, false );
+				}
+				if ( in_array( $name, self::$autoloaded, true ) ) {
+					return update_option( "wc_connect_$name", $value, true );
 				}
 				return update_option( "wc_connect_$name", $value );
 			}
