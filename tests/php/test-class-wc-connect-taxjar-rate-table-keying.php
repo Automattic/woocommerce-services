@@ -1487,7 +1487,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 
 		$this->assertSame( $before, $this->rows() );
 		$this->assertSame( array(), $taxes['rate_ids'][ $this->line_id() ] );
-		$this->assertSame( 0.0, $this->table_rate( '81323-9733', 'Dolores' ), 'The exempt answer matched the address to a set.' );
+		$this->assertNull( $this->tax_area_of( '81323-9733', 'Dolores' ), 'The exempt answer matched the address to a set.' );
+		// From WooCommerce 11.3.1 the ZIP+4 gets its plain ZIP's set, as on trunk.
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 0.0, $this->table_rate( '81323-9733', 'Dolores' ) );
 	}
 
 	/**
@@ -1544,7 +1546,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 		$this->assertSame( array( array( array(), array( 'MONTEZUMA DOLORES' ) ) ), $nullified );
 		$this->assertSame( 7.3, $this->table_rate( '81323', 'Dolores' ), 'The state-wide rate added to the town.' );
 		$this->assertSame( 7.3, $this->table_rate( '81323-9733', 'Dolores' ), 'The state-wide rate added to the town.' );
-		$this->assertSame( 1.0, $this->table_rate( '81323-9704', 'Dolores' ), 'An address never looked up gets the merchant rate.' );
+		// From WooCommerce 11.3.1 a ZIP+4 never looked up gets its plain ZIP's set, as on trunk.
+		$this->assertSame( self::zip_plus_4_matches_its_zip() ? 7.3 : 1.0, $this->table_rate( '81323-9704', 'Dolores' ), 'An address never looked up gets the merchant rate.' );
+		$this->assertSame( 1.0, $this->table_rate( '81324', 'Dove Creek' ), 'An address never looked up gets the merchant rate.' );
 
 		$merchant = WC_Tax::_get_tax_rate( $merchant_id );
 		$this->assertSame( array( 'Colorado', '1.0000', '5' ), array( $merchant['tax_rate_name'], $merchant['tax_rate'], (string) $merchant['tax_rate_priority'] ) );
