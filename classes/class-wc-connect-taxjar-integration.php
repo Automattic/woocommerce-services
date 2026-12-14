@@ -5043,7 +5043,7 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * What a successful lookup charges does not change.
 		 *
-		 * @since 3.7.8
+		 * @since 3.7.9
 		 *
 		 * @param bool $by_tax_area Whether rates are saved by tax area. Default false.
 		 */
