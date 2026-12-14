@@ -333,6 +333,63 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	}
 
 	/**
+	 * Press the order screen's Recalculate button: the wp_ajax_woocommerce_calc_line_taxes
+	 * action, with WooCommerce's handler (nonce, HTML, wp_die) swapped for the call it makes,
+	 * and the order's saved lines and address posted as the screen posts them.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_recalculate( WC_Order $order ) {
+		global $wp_filter;
+
+		$form = array();
+		foreach ( $order->get_items() as $item_id => $item ) {
+			$form['order_item_id'][]                  = $item_id;
+			$form['order_item_name'][ $item_id ]      = $item->get_name();
+			$form['order_item_qty'][ $item_id ]       = (string) $item->get_quantity();
+			$form['order_item_tax_class'][ $item_id ] = $item->get_tax_class();
+			$form['line_subtotal'][ $item_id ]        = (string) $item->get_subtotal();
+			$form['line_total'][ $item_id ]           = (string) $item->get_total();
+		}
+
+		$post = array(
+			'order_id' => $order->get_id(),
+			'items'    => http_build_query( $form ),
+			'country'  => $order->get_shipping_country(),
+			'state'    => $order->get_shipping_state(),
+			'postcode' => $order->get_shipping_postcode(),
+			'city'     => $order->get_shipping_city(),
+			'street'   => $order->get_shipping_address_1(),
+		);
+
+		$saved_hook = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
+		remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
+		add_action(
+			'wp_ajax_woocommerce_calc_line_taxes',
+			static function () use ( $post ) {
+				wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+			}
+		);
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Saved to restore after the simulated request.
+		$_POST      = $post;
+
+		try {
+			do_action( 'wp_ajax_woocommerce_calc_line_taxes' );
+		} finally {
+			$_POST = $saved_post;
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
+			if ( null !== $saved_hook ) {
+				$wp_filter['wp_ajax_woocommerce_calc_line_taxes'] = $saved_hook; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restores the hook this helper swapped.
+			}
+		}
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
 	 * Forget what this request remembers, as in a later request: the integration's
 	 * validator, with its in-request results, and the orders created in this request.
 	 */
@@ -688,6 +745,52 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertCount( 1, $this->sent( 'taxes' ) );
 		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
 		$this->assertEqualsWithDelta( 7.3, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox Recalculate on an order that is not locked asks about a line moved to its product's new tax class at the address the order keeps, without a check.
+	 */
+	public function test_recalculate_moving_line_to_product_tax_class_uses_kept_address() {
+		$created  = WC_Tax::create_tax_class( 'Clothing 20010' );
+		$clothing = is_wp_error( $created ) ? 'clothing-20010' : $created['slug'];
+
+		try {
+			$this->look_up();
+			$order = $this->create_order();
+			do_action( 'woocommerce_checkout_order_created', $order );
+
+			// A later request, with the shared cache gone and TaxJar's check down.
+			global $wpdb;
+			$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%wcs_tax_addr_%' OR option_name LIKE '_transient%tj_tax_%'" );
+			wp_cache_flush();
+			$this->forget_request_memory();
+			$this->validation = 'down';
+			$this->requests   = array();
+
+			// The product moves to the clothing class after the order was placed.
+			$this->product->set_tax_class( $clothing );
+			$this->product->save();
+
+			$order   = $this->press_recalculate( wc_get_order( $order->get_id() ) );
+			$item_id = key( $order->get_items() );
+			$item    = $order->get_item( $item_id );
+
+			$this->assertSame( $clothing, $item->get_tax_class(), 'the line follows its product' );
+			$this->assertCount( 0, $this->sent( 'validate' ), 'the kept address is used, without a check' );
+			$taxes_sent = $this->sent( 'taxes' );
+			$this->assertCount( 1, $taxes_sent, 'Recalculate asks the tax service once' );
+			$this->assertSame( '81323-9733', $taxes_sent[0]['to_zip'], 'at the checked address' );
+			$this->assertSame( '20010', (string) $taxes_sent[0]['line_items'][0]['product_tax_code'], 'in the new class' );
+
+			$rate_ids = array_keys( $item->get_taxes()['total'] );
+			$this->assertNotEmpty( $rate_ids );
+			foreach ( $rate_ids as $rate_id ) {
+				$this->assertSame( $clothing, WC_Tax::_get_tax_rate( $rate_id )['tax_rate_class'], 'taxed at a Clothing 20010 rate' );
+			}
+			$this->assertEqualsWithDelta( 7.3, (float) $order->get_total_tax(), 0.001, 'taxed in town, at the checked address' );
+		} finally {
+			WC_Tax::delete_tax_class_by( 'slug', $clothing );
+		}
 	}
 
 	/**
