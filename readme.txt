@@ -79,6 +79,8 @@ This plugin relies on the following external services:
 * Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
 * Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
 * Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
+* Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
+* Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
 
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
