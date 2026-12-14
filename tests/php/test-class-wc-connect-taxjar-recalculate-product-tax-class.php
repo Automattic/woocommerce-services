@@ -566,6 +566,46 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 	}
 
 	/**
+	 * @testdox When the tax service doesn't answer and the store has no saved rate for a moved line's new tax class, the note also says that line got no tax, though the order still has tax.
+	 */
+	public function test_recalculate_without_answer_notes_moved_line_that_got_no_tax() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$this->taxjar_down = true;
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		// The store has a saved Standard 6% rate and no Clothing 20010 rate.
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: no saved Clothing 20010 rate' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['mug'] ), 0.001, 'Mug: the saved Standard 6%' );
+		$this->assertEqualsWithDelta( 31.20, (float) $order->get_total(), 0.001, 'order total' );
+
+		$this->assertSame(
+			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product. T-shirt got no tax, because the sales tax service did not answer and the store has no saved Clothing 20010 tax rates for the order\'s address.' ),
+			$this->class_notes( $order ),
+			'one note: ' . implode( ' | ', $this->note_texts( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox Recalculate on a VAT exempt order moves the line and leaves it no hidden tax class meta: WooCommerce takes the line's tax off.
+	 */
+	public function test_recalculate_on_vat_exempt_order_leaves_no_taxed_tax_class_meta() {
+		$fixture = $this->create_placed_order();
+		$fixture['order']->update_meta_data( 'is_vat_exempt', 'yes' );
+		$fixture['order']->save();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $fixture['order'] );
+		$shirt = $order->get_item( $fixture['shirt'] );
+
+		$this->assertSame( $this->clothing_slug, $shirt->get_tax_class(), 'the T-shirt line follows its product' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'VAT exempt: no tax' );
+		$this->assertFalse( $shirt->meta_exists( '_wc_connect_taxed_tax_class' ), 'the line is taxed in its own class: no tax' );
+	}
+
+	/**
 	 * @testdox Recalculate leaves a line whose product is in its class as it is, with no note.
 	 */
 	public function test_recalculate_without_class_change_writes_no_class_note() {

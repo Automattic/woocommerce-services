@@ -561,11 +561,20 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * What Recalculate's note says about the lines it moved to their product's tax class,
-	 * by order id. Written with the rest of the recalculation's note, see note_recalculation().
+	 * by order id, then line id. Written with the rest of the recalculation's note, see
+	 * note_recalculation().
 	 *
-	 * @var array<int, string[]>
+	 * @var array<int, array<int, string>>
 	 */
 	private $recalculate_tax_class_notes = array();
+
+	/**
+	 * The line Recalculate is moving to its product's tax class while it saves it. See
+	 * move_recalculated_lines_to_product_tax_class().
+	 *
+	 * @var int|null
+	 */
+	private $recalculate_moving_item_id = null;
 
 	/**
 	 * Orders noted in this request as having no tax because the lookup got no answer, by order id.
@@ -1890,9 +1899,19 @@ class WC_Connect_TaxJar_Integration {
 			} catch ( WC_Data_Exception $e ) {
 				continue;
 			}
-			$item->save();
 
-			$notes[] = sprintf(
+			// WooCommerce taxes the line again right after, in its new class: the class it
+			// was taxed in is not kept (see remember_order_item_taxed_tax_class()). On a
+			// VAT exempt order WooCommerce takes its tax off without firing the hook that
+			// would forget it.
+			$this->recalculate_moving_item_id = (int) $item_id;
+			try {
+				$item->save();
+			} finally {
+				$this->recalculate_moving_item_id = null;
+			}
+
+			$notes[ (int) $item_id ] = sprintf(
 				/* translators: 1: product name, 2: tax class before, 3: tax class after, such as "Clothing 20010". */
 				__( 'Tax class of %1$s changed from %2$s to %3$s to match the product.', 'woocommerce-services' ),
 				wp_strip_all_tags( $item->get_name() ),
@@ -6271,15 +6290,16 @@ class WC_Connect_TaxJar_Integration {
 	 * give them to a new item in that class. So the old class is kept on the line (see
 	 * TAXED_TAX_CLASS_META) until it is taxed again (see
 	 * forget_order_item_taxed_tax_class()). Only for a line that carries tax, and not
-	 * when the same save sets its tax too. A line moved on again keeps the class it was
-	 * taxed in.
+	 * when the same save sets its tax too, nor when Recalculate moves the line to its
+	 * product's class, which taxes it again in the same request. A line moved on again
+	 * keeps the class it was taxed in.
 	 *
 	 * Hooked to woocommerce_before_order_item_object_save by init().
 	 *
 	 * @param WC_Order_Item|mixed $item The item about to be saved.
 	 */
 	private function remember_order_item_taxed_tax_class( $item ) {
-		if ( ! $item instanceof WC_Order_Item_Product || ! $item->get_id() ) {
+		if ( ! $item instanceof WC_Order_Item_Product || ! $item->get_id() || (int) $item->get_id() === $this->recalculate_moving_item_id ) {
 			return;
 		}
 
@@ -8641,8 +8661,8 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Write Recalculate's note: the lines it moved to their product's tax class (see
-	 * move_recalculated_lines_to_product_tax_class()), and whether it left the order with
-	 * no tax because its lookup got no answer. One note for both.
+	 * move_recalculated_lines_to_product_tax_class()), and whether it left the order, or
+	 * a moved line, with no tax because its lookup got no answer. One note for all.
 	 *
 	 * See calculate_backend_totals().
 	 *
@@ -8667,7 +8687,23 @@ class WC_Connect_TaxJar_Integration {
 			// Its tax came from the saved rates, or is none: the next recalculation asks again.
 			$this->mark_unanswered_lookup( $order );
 
-			$untaxed = $this->order_got_no_tax( $order ) && ! $this->untaxed_order_is_noted( $order );
+			if ( $this->order_got_no_tax( $order ) ) {
+				$untaxed = ! $this->untaxed_order_is_noted( $order );
+			} else {
+				// The order still has tax, so it gets no untaxed-order note: say which moved
+				// line got none, because no saved rate applies in its new class.
+				foreach ( array_keys( $notes ) as $item_id ) {
+					$item = $order->get_item( $item_id );
+					if ( $item instanceof WC_Order_Item_Product && $this->item_got_no_saved_rate( $item ) ) {
+						$notes[ $item_id ] .= ' ' . sprintf(
+							/* translators: 1: product name, 2: tax class, such as "Clothing 20010". */
+							__( '%1$s got no tax, because the sales tax service did not answer and the store has no saved %2$s tax rates for the order\'s address.', 'woocommerce-services' ),
+							wp_strip_all_tags( $item->get_name() ),
+							$this->get_tax_class_label( $item->get_tax_class() )
+						);
+					}
+				}
+			}
 			if ( $untaxed ) {
 				$notes[] = $this->get_untaxed_order_note();
 			}
