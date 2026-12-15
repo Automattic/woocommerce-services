@@ -4,9 +4,10 @@
  *
  * Until 3.7.1 (WOOTAX-342), a lookup could reuse a merchant's rate that covers a whole
  * state for one town: it renamed the row after the town's taxes ("WAYNE DETROIT : City
- * Tax") and set its rate, often to 0%, but left it covering the whole state. Such a row
- * still taxes every order from that state the rate table decides, which is every order
- * the tax service does not answer for. That fix stopped new damage. It did not repair
+ * Tax") and gave it the town's rate, often 0%, but left it covering the whole state. Such
+ * a row still taxes every order from that state the rate table decides: every order the
+ * tax service does not answer for, and every order once automated taxes are turned off.
+ * That fix stopped new damage. It did not repair
  * rows already damaged, and the merchant's old rate cannot be read from them.
  *
  * So this only tells the merchant, on the Tax settings screen, and sends them to support.
@@ -15,7 +16,8 @@
  * it is at a priority a lookup writes (1 to 4). Its rate does not matter: a lookup's own
  * rows always have a ZIP code or city, and the reused row took the town's rate, 0% only
  * where the town has no such tax. The one exception is a 0% row in the Zero rate class.
- * A merchant's own row fails the name test.
+ * A row named after the tax alone ("City Tax"), as lookups named them before 3.3.0, is
+ * flagged only at 0%. A merchant's own row fails the name test.
  *
  * The result is stored, and checked again when a rate row changes, when the rate table is
  * emptied, or after a day. The check reads the rate table only: it makes no tax lookups.
@@ -75,6 +77,22 @@ final class DamagedRatesNotice {
 	const SUPPORT_URL = 'https://woocommerce.com/my-account/contact-support/';
 
 	/**
+	 * Whether automated taxes are on, which decides what the notice says the rows do.
+	 *
+	 * @var bool
+	 */
+	private $automated_taxes_on;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param bool $automated_taxes_on Whether automated taxes are on.
+	 */
+	public function __construct( $automated_taxes_on = true ) {
+		$this->automated_taxes_on = (bool) $automated_taxes_on;
+	}
+
+	/**
 	 * Register hooks.
 	 */
 	public function init() {
@@ -128,30 +146,36 @@ final class DamagedRatesNotice {
 				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
 				WHERE rates.tax_rate_country IN ( 'US', '' )
 				AND rates.tax_rate_priority BETWEEN %d AND %d
-				AND rates.tax_rate_name LIKE %s
+				AND ( rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s )
 				AND NOT EXISTS ( SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS locations WHERE locations.tax_rate_id = rates.tax_rate_id )
 				ORDER BY rates.tax_rate_id",
 				min( self::LOOKUP_PRIORITIES ),
 				max( self::LOOKUP_PRIORITIES ),
-				'%' . $wpdb->esc_like( ' : ' ) . '%'
+				'%' . $wpdb->esc_like( ' : ' ) . '%',
+				'City %',
+				'County %',
+				'Special %'
 			),
 			ARRAY_A
 		);
 
 		$rows = array();
 		foreach ( is_array( $results ) ? $results : array() as $result ) {
-			if ( ! self::is_lookup_name( (string) $result['tax_rate_name'] ) ) {
+			$name = (string) $result['tax_rate_name'];
+			$zero = 0.0 === (float) $result['tax_rate'];
+
+			if ( ! self::is_lookup_name( $name ) && ! ( $zero && self::is_plain_lookup_name( $name ) ) ) {
 				continue;
 			}
 
 			// 0% was the merchant's own rate in the Zero rate class, so only the name changed.
-			if ( self::ZERO_RATE_CLASS === (string) $result['tax_rate_class'] && 0.0 === (float) $result['tax_rate'] ) {
+			if ( self::ZERO_RATE_CLASS === (string) $result['tax_rate_class'] && $zero ) {
 				continue;
 			}
 
 			$rows[] = array(
 				'id'       => (int) $result['tax_rate_id'],
-				'name'     => (string) $result['tax_rate_name'],
+				'name'     => $name,
 				'country'  => (string) $result['tax_rate_country'],
 				'state'    => (string) $result['tax_rate_state'],
 				'class'    => (string) $result['tax_rate_class'],
@@ -168,14 +192,27 @@ final class DamagedRatesNotice {
 	 * "<COUNTY> <CITY> : <Tax> <word>", where Tax is City, County, Special or State Sales
 	 * (never translated) and the last word is "Tax" in the site's language. Before WOOTAX-274
 	 * County Tax had only the county before " : ", which this also matches. Rows named
-	 * before 3.3.0, or State Sales Tax rows from before WOOTAX-274, have no county or city
-	 * and are not matched: a merchant could have named a row that way.
+	 * before 3.3.0 have no county or city: see is_plain_lookup_name().
 	 *
 	 * @param string $name Row name.
 	 * @return bool
 	 */
 	private static function is_lookup_name( $name ) {
 		return 1 === preg_match( '/^\S.* : (City|County|Special|State Sales) \S+$/u', $name );
+	}
+
+	/**
+	 * Is this the name a lookup gave a local tax's row before 3.3.0, the tax alone?
+	 *
+	 * "City <word>", "County <word>" or "Special <word>". Lookups still name a row that way
+	 * where TaxJar returns no county or city. "State Sales Tax" is not matched: merchants
+	 * name their own state rate that way.
+	 *
+	 * @param string $name Row name.
+	 * @return bool
+	 */
+	private static function is_plain_lookup_name( $name ) {
+		return 1 === preg_match( '/^(City|County|Special) \S+$/u', $name );
 	}
 
 	/**
@@ -246,7 +283,7 @@ final class DamagedRatesNotice {
 			<a href="<?php echo esc_url( $dismiss_url ); ?>" style="text-decoration: none;" class="notice-dismiss" title="<?php esc_attr_e( 'Dismiss this notice', 'woocommerce-services' ); ?>"><span class="screen-reader-text"><?php esc_html_e( 'Dismiss this notice.', 'woocommerce-services' ); ?></span></a>
 			<p>
 				<strong><?php esc_html_e( 'Some of your tax rates may have been changed by an earlier tax lookup.', 'woocommerce-services' ); ?></strong>
-				<?php esc_html_e( 'Each of these covers a whole state but is named after one town or county, so it may hold that place\'s rate instead of yours:', 'woocommerce-services' ); ?>
+				<?php esc_html_e( 'Each of these covers a whole state but carries the name of a local tax, so it may hold one town\'s or county\'s rate instead of yours:', 'woocommerce-services' ); ?>
 			</p>
 			<ul style="list-style: disc; padding-left: 2em;">
 				<?php foreach ( $listed as $row ) : ?>
@@ -261,7 +298,11 @@ final class DamagedRatesNotice {
 					</li>
 				<?php endif; ?>
 			</ul>
-			<p><?php esc_html_e( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', 'woocommerce-services' ); ?></p>
+			<?php if ( $this->automated_taxes_on ) : ?>
+				<p><?php esc_html_e( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', 'woocommerce-services' ); ?></p>
+			<?php else : ?>
+				<p><?php esc_html_e( 'Automated taxes are off, so these rates can charge orders from the places they cover the wrong tax, or no tax.', 'woocommerce-services' ); ?></p>
+			<?php endif; ?>
 			<p>
 				<?php esc_html_e( 'Contact WooCommerce support before you delete or change them.', 'woocommerce-services' ); ?>
 				<?php esc_html_e( 'The rate you had before cannot be read from them, and support can help you put the right rate back.', 'woocommerce-services' ); ?>

@@ -290,11 +290,65 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Names lookups gave a row before 3.3.0, and still give one where TaxJar returns no
+	 * county or city: the tax alone.
+	 *
+	 * @return array
+	 */
+	public function provide_plain_lookup_names() {
+		return array(
+			'city tax'    => array( 'City Tax', 1 ),
+			'county tax'  => array( 'County Tax', 2 ),
+			'special tax' => array( 'Special Tax', 3 ),
+		);
+	}
+
+	/**
+	 * @testdox A 0% row named only after a local tax, with no ZIP code or city, at a lookup's priority, is flagged: lookups named rows that way before 3.3.0.
+	 *
+	 * @dataProvider provide_plain_lookup_names
+	 *
+	 * @param string $name     Row name.
+	 * @param int    $priority Row priority.
+	 */
+	public function test_flags_a_state_wide_zero_row_named_only_after_a_local_tax( $name, $priority ) {
+		$id = $this->add_rate(
+			array(
+				'tax_rate_name'     => $name,
+				'tax_rate_priority' => $priority,
+			)
+		);
+
+		$this->assertSame( array( $id ), $this->flagged_ids() );
+	}
+
+	/**
+	 * @testdox A row named only after a local tax is not flagged above 0%, nor in the Zero rate class: a merchant could have named their own rate that way.
+	 */
+	public function test_does_not_flag_a_row_named_only_after_a_local_tax_above_zero() {
+		$this->add_rate(
+			array(
+				'tax_rate_name' => 'City Tax',
+				'tax_rate'      => '2.0000',
+			)
+		);
+		$this->add_rate(
+			array(
+				'tax_rate_name'  => 'City Tax',
+				'tax_rate_class' => 'zero-rate',
+			)
+		);
+
+		$this->assertSame( array(), $this->flagged_ids() );
+	}
+
+	/**
 	 * @testdox Names without the county and city, or not a lookup's tax, are not flagged.
 	 */
 	public function test_does_not_flag_other_names() {
-		$this->add_rate( array( 'tax_rate_name' => 'City Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'State Sales Tax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'Sales Tax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'MI City Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => ' : City Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : Sales Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : Manual Rate Nullified (Automated Taxes)' ) );
@@ -550,7 +604,7 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$this->assertStringContainsString( 'notice-warning', $html );
 		$this->assertStringContainsString( 'Rate ID ' . $id . ': WAYNE DETROIT : City Tax (MI, Standard rates)', wp_strip_all_tags( $html ) );
 		$this->assertStringContainsString( 'Some of your tax rates may have been changed by an earlier tax lookup.', $html );
-		$this->assertStringContainsString( 'Each of these covers a whole state but is named after one town or county, so it may hold that place&#039;s rate instead of yours:', $html );
+		$this->assertStringContainsString( 'Each of these covers a whole state but carries the name of a local tax, so it may hold one town&#039;s or county&#039;s rate instead of yours:', $html );
 		$this->assertStringContainsString( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', $html );
 		$this->assertStringContainsString( 'Contact WooCommerce support before you delete or change them.', $html );
 		$this->assertStringContainsString( 'https://woocommerce.com/my-account/contact-support/', $html );
@@ -769,12 +823,13 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Hook a new TaxJar integration as on a US store.
+	 * Hook a new TaxJar integration, by default on a US store.
 	 *
 	 * @param string $automated_taxes Automated taxes setting.
+	 * @param string $store_country   Store country and state.
 	 */
-	private function init_integration( $automated_taxes ) {
-		update_option( 'woocommerce_default_country', 'US:MI' );
+	private function init_integration( $automated_taxes, $store_country = 'US:MI' ) {
+		update_option( 'woocommerce_default_country', $store_country );
 		update_option( 'woocommerce_calc_taxes', 'yes' );
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, $automated_taxes );
 
@@ -798,10 +853,45 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	 * @testdox With automated taxes on, the integration hooks the notice.
 	 */
 	public function test_integration_hooks_the_notice_with_automated_taxes_on() {
-		$this->init_integration( 'no' );
-		$this->assertCount( 0, $this->hooked_notices(), 'Automated taxes off.' );
-
 		$this->init_integration( 'yes' );
 		$this->assertCount( 1, $this->hooked_notices(), 'Automated taxes on.' );
+
+		remove_all_actions( 'admin_notices' );
+		$this->init_integration( 'yes', 'CA:ON' );
+		$this->assertCount( 1, $this->hooked_notices(), 'Automated taxes on, store outside the US.' );
+	}
+
+	/**
+	 * @testdox With automated taxes off, the integration hooks the notice on a US store only.
+	 */
+	public function test_integration_hooks_the_notice_with_automated_taxes_off_on_a_us_store() {
+		$this->init_integration( 'no' );
+		$this->assertCount( 1, $this->hooked_notices(), 'US store.' );
+
+		remove_all_actions( 'admin_notices' );
+		$this->init_integration( 'no', 'CA:ON' );
+		$this->assertCount( 0, $this->hooked_notices(), 'Store outside the US.' );
+	}
+
+	/**
+	 * @testdox With automated taxes off, the notice says the rows decide the tax of orders, not only when the tax service does not answer.
+	 */
+	public function test_notice_wording_with_automated_taxes_off() {
+		$id = $this->add_rate();
+
+		$this->init_integration( 'no' );
+		ob_start();
+		$this->hooked_notices()[0]->render();
+		$html = ob_get_clean();
+
+		$this->assertStringContainsString( 'Rate ID ' . $id . ': WAYNE DETROIT : City Tax (MI, Standard rates)', wp_strip_all_tags( $html ) );
+		$this->assertStringContainsString( 'Automated taxes are off, so these rates can charge orders from the places they cover the wrong tax, or no tax.', $html );
+		$this->assertStringNotContainsString( 'When the sales tax service does not answer', $html );
+		$this->assertStringContainsString( 'Contact WooCommerce support before you delete or change them.', $html );
+
+		$this->init_integration( 'yes' );
+		ob_start();
+		$this->hooked_notices()[1]->render();
+		$this->assertStringContainsString( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', ob_get_clean() );
 	}
 }

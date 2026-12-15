@@ -913,8 +913,18 @@ class WC_Connect_TaxJar_Integration {
 		// Settings values filter to handle the hardcoded settings
 		add_filter( 'woocommerce_admin_settings_sanitize_option', array( $this, 'sanitize_tax_option' ), 10, 2 );
 
+		$automated_taxes_on = $this->is_enabled();
+
+		// Tell the merchant on the Tax settings screen about rate rows an earlier lookup may
+		// have damaged (WOOTAX-371). With automated taxes off, which support suggested for
+		// WOOTAX-342, the rate table decides every order, so it shows then too, on a US store:
+		// lookups damaged only US rows. Guarded like the store address check below.
+		if ( ( $automated_taxes_on || 'US' === strtoupper( (string) $store_country ) ) && class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice( $automated_taxes_on ) )->init();
+		}
+
 		// Bow out if we're not wanted
-		if ( ! $this->is_enabled() ) {
+		if ( ! $automated_taxes_on ) {
 			return;
 		}
 
@@ -940,12 +950,6 @@ class WC_Connect_TaxJar_Integration {
 			$store_address_verifier = new StoreAddressVerifier( $this->api_client, $this );
 			$store_address_verifier->init();
 			( new StoreAddressNotice( $store_address_verifier ) )->init();
-		}
-
-		// Tell the merchant on the Tax settings screen about rate rows an earlier lookup may
-		// have damaged (WOOTAX-371). Guarded like the store address check above.
-		if ( class_exists( DamagedRatesNotice::class ) ) {
-			( new DamagedRatesNotice() )->init();
 		}
 
 		// Keep the customer address checked at checkout on the order, for its later lookups.
