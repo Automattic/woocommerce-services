@@ -1098,14 +1098,45 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 	/**
 	 * Run the merge tool, as the WooCommerce > Status > Tools tool and WP-CLI do.
 	 *
-	 * @param bool $dry_run Only report.
+	 * @param bool          $dry_run     Only report.
+	 * @param callable|null $transaction Runs the merge's transaction statements, see savepoints(). Default: the plugin's.
 	 * @return array The report.
 	 */
-	private function merge( $dry_run ) {
+	private function merge( $dry_run, $transaction = null ) {
 		$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'get_tax_area_rates' );
 		$method->setAccessible( true );
+		$rates = $method->invoke( $this->integration( self::dolores_in_town() ) );
 
-		return $method->invoke( $this->integration( self::dolores_in_town() ) )->merge( $dry_run );
+		if ( null !== $transaction ) {
+			$property = new ReflectionProperty( $rates, 'transaction' );
+			$property->setAccessible( true );
+			$property->setValue( $rates, $transaction );
+		}
+
+		return $rates->merge( $dry_run );
+	}
+
+	/**
+	 * The merge's transactions as savepoints.
+	 *
+	 * Each test runs inside a transaction, which a START TRANSACTION would commit, and
+	 * WooCommerce's test bootstrap turns wc_transaction_query() off. A savepoint undoes
+	 * what a stopped step wrote, as MySQL undoes an uncommitted transaction when the
+	 * stopped request's database connection closes.
+	 *
+	 * @return callable fn( string $type ): void, $type one of start, commit and rollback.
+	 */
+	private static function savepoints() {
+		return static function ( $type ) {
+			global $wpdb;
+
+			$queries = array(
+				'start'    => 'SAVEPOINT wcs_tax_area_merge',
+				'commit'   => 'RELEASE SAVEPOINT wcs_tax_area_merge',
+				'rollback' => 'ROLLBACK TO SAVEPOINT wcs_tax_area_merge',
+			);
+			$wpdb->query( $queries[ $type ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		};
 	}
 
 	/**
@@ -2754,5 +2785,261 @@ class WP_Test_WC_Connect_TaxJar_Rate_Table_Keying extends WC_Unit_Test_Case {
 			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
 			$other->close();
 		}
+	}
+
+	/**
+	 * Rows a lookup names, with no postcode and no city: each taxes every address in its state.
+	 *
+	 * @return string[] `priority name` of each.
+	 */
+	private function rows_without_a_place() {
+		$rows = array();
+		foreach ( $this->rows() as $row ) {
+			if ( array() === $row['postcodes'] && array() === $row['cities'] && 0 === strpos( $row['name'], 'MONTEZUMA DOLORES : ' ) ) {
+				$rows[] = $row['priority'] . ' ' . $row['name'];
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Dolores merged, with a merchant's Colorado 1% at priority 7: in town keeps 7.3% and
+	 * outside town 3.3%, each set with a 0% row at 7, and the merchant's 1% still taxes
+	 * every other address.
+	 *
+	 * @param string $message Assertion message.
+	 */
+	private function assert_dolores_merged_beside_a_state_wide_rate( $message ) {
+		$this->assertSame( array( 'MONTEZUMA DOLORES', self::OUTSIDE_TOWN_SET ), $this->area_labels(), $message );
+		$this->assertSame(
+			array(
+				'1 MONTEZUMA DOLORES : City Tax'        => 4.0,
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
+			),
+			$this->rates_at_area( 'MONTEZUMA DOLORES' ),
+			$message
+		);
+		$this->assertSame(
+			array(
+				'3 MONTEZUMA DOLORES : Special Tax'     => 0.4,
+				'4 MONTEZUMA DOLORES : State Sales Tax' => 2.9,
+				'7 MONTEZUMA DOLORES : Manual Rate Nullified (Automated Taxes)' => 0.0,
+			),
+			$this->rates_at_area( self::OUTSIDE_TOWN_SET ),
+			$message
+		);
+		$this->assertCount( 8, $this->rows(), $message );
+		foreach ( array( '81323', '81323-9733', '81323-9755' ) as $postcode ) {
+			$this->assertSame( 7.3, $this->table_rate( $postcode, 'Dolores' ), $message . ', in town at ' . $postcode );
+		}
+		$this->assertSame( 3.3, $this->table_rate( '81323-9704', 'Dolores' ), $message . ', outside town' );
+		$this->assertSame( 1.0, $this->table_rate( '81230', 'Gunnison' ), $message . ', Gunnison' );
+		$this->assertSame( 1.0, $this->table_rate( '80202', 'Denver' ), $message . ', Denver' );
+	}
+
+	/**
+	 * A merge stopped part way leaves each address taxed by its old rows or by its set,
+	 * wherever it stopped. Moving a row, deleting one and adding a set's 0% row each take
+	 * more than one query, and a stop between them left a row of ours with no postcode and
+	 * no city, which taxes every address in the state until the rerun: Gunnison charged
+	 * Dolores's City Tax, and a 0% row outranked a merchant's Colorado 1% everywhere
+	 * (CezaryDrewniak's review). Each of those steps is one transaction now, so a stop
+	 * undoes the step it stopped in. The rerun then finishes the merge.
+	 *
+	 * After a stop, each Dolores address pays no more than its old rows charged before the
+	 * merge and no less than its set: before the merge the merchant's 1% adds to them (no
+	 * lookup added their 0% rows), and from WooCommerce 11.3.1 outside-town 81323-9704
+	 * also gets in town's City Tax from the 81323 rows (see #3107), which its set does not.
+	 * Gunnison, and its ZIP typed with the city Dolores, pay only the merchant's 1%.
+	 */
+	public function test_merge_tool_stopped_part_way_leaves_no_row_without_a_place() {
+		$this->save_rates_by_tax_area();
+
+		// Each address and what its set charges after the merge.
+		$addresses = array(
+			'81323'      => 7.3,
+			'81323-9733' => 7.3,
+			'81323-9755' => 7.3,
+			'81323-9704' => 3.3,
+		);
+
+		for ( $stop_at = 1; $stop_at < 500; ++$stop_at ) {
+			$this->reset_rate_table();
+			( new \Automattic\WCServices\Tax\TaxAreaLookup() )->forget_all();
+			$this->insert_dolores_rows_saved_per_typed_address();
+			$this->insert_state_wide_row( 7 );
+
+			$before = array();
+			foreach ( $addresses as $postcode => $merged ) {
+				$before[ $postcode ] = $this->table_rate( $postcode, 'Dolores' );
+			}
+
+			$writes = 0;
+			$stop   = static function ( $query ) use ( &$writes, $stop_at ) {
+				if ( preg_match( '/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i', (string) $query ) && ++$writes === $stop_at ) {
+					throw new RuntimeException( 'Stopped' );
+				}
+
+				return $query;
+			};
+			add_filter( 'query', $stop );
+			$stopped = false;
+			try {
+				$this->merge( false, self::savepoints() );
+			} catch ( RuntimeException $e ) {
+				$stopped = true;
+			} finally {
+				remove_filter( 'query', $stop );
+			}
+			WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+			wp_cache_flush();
+
+			if ( ! $stopped ) {
+				$this->assert_dolores_merged_beside_a_state_wide_rate( 'One run' );
+				break;
+			}
+
+			$message = 'Stopped before write ' . $stop_at;
+			$this->assertSame( array(), $this->rows_without_a_place(), $message );
+			$this->assertSame( 1.0, $this->table_rate( '81230', 'Gunnison' ), $message . ', Gunnison' );
+			$this->assertSame( 1.0, $this->table_rate( '81230', 'Dolores' ), $message . ', another ZIP typed with the city Dolores' );
+			$this->assertSame( 1.0, $this->table_rate( '80202', 'Denver' ), $message . ', Denver' );
+			foreach ( $addresses as $postcode => $merged ) {
+				$rate = $this->table_rate( $postcode, 'Dolores' );
+				$this->assertGreaterThanOrEqual( $merged, $rate, $message . ', ' . $postcode . ' below its set' );
+				$this->assertLessThanOrEqual( $before[ $postcode ], $rate, $message . ', ' . $postcode . ' above its old rows' );
+			}
+
+			$this->merge( false, self::savepoints() );
+			WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+			$this->assert_dolores_merged_beside_a_state_wide_rate( $message . ', then run again' );
+		}
+
+		$this->assertGreaterThan( 20, $stop_at, 'The merge wrote too little to stop it part way.' );
+		$this->assertLessThan( 500, $stop_at, 'The merge never ran through.' );
+	}
+
+	/**
+	 * A merge started while another runs (a second WP-CLI run, or a Tools click repeated
+	 * after the first timed out) changes nothing, wherever the first one is. Both moved
+	 * the same rows before: a kept row got its City twice, was no longer a set's row, and
+	 * the table taxed its addresses from the merchant's rows (CezaryDrewniak's review).
+	 * The second run is started inside the first, before each query it writes.
+	 */
+	public function test_merge_tool_a_merge_started_while_another_runs_changes_nothing() {
+		$this->save_rates_by_tax_area();
+
+		$seconds = array();
+
+		for ( $start_at = 1; $start_at < 500; ++$start_at ) {
+			$this->reset_rate_table();
+			( new \Automattic\WCServices\Tax\TaxAreaLookup() )->forget_all();
+			$this->insert_dolores_rows_saved_per_typed_address();
+			$this->insert_state_wide_row( 7 );
+
+			$writes = 0;
+			$second = null;
+			$start  = function ( $query ) use ( &$writes, &$second, $start_at ) {
+				if ( null === $second && preg_match( '/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i', (string) $query ) && ++$writes === $start_at ) {
+					$second = array();
+					$second = $this->merge( false );
+				}
+
+				return $query;
+			};
+			add_filter( 'query', $start );
+			try {
+				$this->merge( false );
+			} finally {
+				remove_filter( 'query', $start );
+			}
+			WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+			if ( null === $second ) {
+				$this->assert_dolores_merged_beside_a_state_wide_rate( 'One run' );
+				break;
+			}
+
+			$this->assert_dolores_merged_beside_a_state_wide_rate( 'Second run started before write ' . $start_at );
+			$seconds[ $start_at ] = $second;
+		}
+
+		$this->assertGreaterThan( 20, $start_at, 'The merge wrote too little to start another inside it.' );
+		$this->assertLessThan( 500, $start_at, 'The merge never ran through.' );
+
+		foreach ( $seconds as $at => $second ) {
+			$this->assertTrue( $second['running'] ?? false, 'Second run started before write ' . $at . ': it did not report the first.' );
+			$this->assertNull( $second['backed_up'], 'Second run started before write ' . $at . ': it wrote a backup.' );
+		}
+	}
+
+	/**
+	 * While another database connection runs a merge (another request or WP-CLI process),
+	 * a merge changes nothing and says so; a dry run still reports. Once that merge is
+	 * done, the next run merges.
+	 */
+	public function test_merge_tool_changes_nothing_while_another_process_merges() {
+		$this->insert_dolores_rows_saved_per_typed_address();
+		$this->save_rates_by_tax_area();
+		$before = $this->rows();
+
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock  = \Automattic\WCServices\Tax\TaxAreaRates::merge_lock_name();
+		try {
+			$this->assertSame( '1', $other->get_var( $other->prepare( 'SELECT GET_LOCK( %s, 0 )', $lock ) ), 'The test could not take the lock.' );
+
+			$report = $this->merge( false );
+			$this->assertTrue( $report['running'] );
+			$this->assertNull( $report['backed_up'] );
+			$this->assertSame( array( 0, 0, 0 ), array( $report['kept'], $report['deleted'], $report['addresses'] ) );
+			$this->assertSame( $before, $this->rows() );
+			$this->assertNull( $this->tax_area_of( '81323-9733', 'Dolores' ) );
+			$this->assertStringContainsString( 'another merge', \Automattic\WCServices\Tax\TaxAreaRates::format_report( $report ) );
+
+			$preview = $this->merge( true );
+			$this->assertFalse( $preview['running'] );
+			$this->assertSame( 5, $preview['kept'] );
+
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
+
+			$report = $this->merge( false );
+			$this->assertFalse( $report['running'] );
+			$this->assertTrue( $report['backed_up'] );
+			$this->assertSame( array( 'MONTEZUMA DOLORES', self::OUTSIDE_TOWN_SET ), $this->area_labels() );
+			$this->assertSame( '1', $other->get_var( $other->prepare( 'SELECT GET_LOCK( %s, 0 )', $lock ) ), 'The merge kept the lock.' );
+		} finally {
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
+			$other->close();
+		}
+	}
+
+	/**
+	 * A database that refuses named locks still merges, as before the lock.
+	 */
+	public function test_merge_tool_merges_where_named_locks_are_refused() {
+		global $wpdb;
+
+		$this->insert_dolores_rows_saved_per_typed_address();
+		$this->save_rates_by_tax_area();
+
+		$refuse = static function ( $query ) {
+			return preg_replace( '/\b(GET_LOCK|RELEASE_LOCK|IS_USED_LOCK)\b/', 'NO_SUCH_FUNCTION', $query );
+		};
+		$show   = $wpdb->show_errors( false );
+		add_filter( 'query', $refuse );
+		try {
+			$report = $this->merge( false );
+		} finally {
+			remove_filter( 'query', $refuse );
+			$wpdb->show_errors( $show );
+		}
+
+		$this->assertFalse( $report['running'] );
+		$this->assertTrue( $report['backed_up'] );
+		$this->assertSame( array( 'MONTEZUMA DOLORES', self::OUTSIDE_TOWN_SET ), $this->area_labels() );
 	}
 }

@@ -6094,7 +6094,7 @@ class WC_Connect_TaxJar_Integration {
 
 		WP_CLI::log( TaxAreaRates::format_report( $report ) );
 
-		if ( false === $report['backed_up'] ) {
+		if ( false === $report['backed_up'] || ! empty( $report['running'] ) ) {
 			WP_CLI::error( 'Nothing was changed.' );
 		}
 

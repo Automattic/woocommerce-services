@@ -44,6 +44,12 @@ final class TaxAreaRates {
 	public const MERGE_RUN_OPTION = 'wc_connect_tax_area_merge_run';
 
 	/**
+	 * How long a merge waits, in seconds, for another merge to finish, see merge(). 0: it
+	 * does not wait, and changes nothing.
+	 */
+	private const MERGE_LOCK_WAIT = 0;
+
+	/**
 	 * The US taxes a variant is told apart by, in the order their rows are saved.
 	 */
 	public const TAXES = array( 'city_tax_rate', 'county_tax_rate', 'special_tax_rate', 'state_sales_tax_rate' );
@@ -109,6 +115,14 @@ final class TaxAreaRates {
 	private $alternate;
 
 	/**
+	 * Starts, commits or rolls back a transaction: fn( string $type ): void, $type one of
+	 * start, commit and rollback. See atomically().
+	 *
+	 * @var callable
+	 */
+	private $transaction;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable      $rate_name      fn( string $taxjar_key, string $area ): string, the name a lookup gives a tax's row.
@@ -130,6 +144,9 @@ final class TaxAreaRates {
 		$this->origin         = $origin;
 		$this->nullify        = $nullify;
 		$this->alternate      = $alternate;
+		$this->transaction    = static function ( string $type ) {
+			wc_transaction_query( $type );
+		};
 	}
 
 	/**
@@ -400,9 +417,22 @@ final class TaxAreaRates {
 	 * nothing when the backup fails. Deleting all rates and importing the backup with
 	 * WooCommerce's Import CSV (WooCommerce > Settings > Tax) undoes the merge.
 	 *
+	 * Each step that takes more than one query (moving a set's kept row and deleting the
+	 * others, deleting a row, adding a set's 0% row) is one transaction, so a run stopped
+	 * part way leaves each row as it was or as the step left it, never a row with no
+	 * postcode and no city, which would tax every address in its state until the rerun.
+	 *
+	 * One run at a time: a run holds a MySQL named lock (see merge_lock_name()), and a run
+	 * started while another holds it (a second WP-CLI run, or a Tools click repeated after
+	 * the first timed out) changes nothing and reports `running`. Two runs at once moved
+	 * the same rows, and a kept row got its City twice. A run stopped part way releases
+	 * the lock with its database connection. A database that refuses named locks merges
+	 * without one. A dry run takes no lock.
+	 *
 	 * @param bool $dry_run Only report what a run would do.
 	 * @return array{
 	 *     dry_run: bool,
+	 *     running: bool,
 	 *     backed_up: bool|null,
 	 *     kept: int,
 	 *     deleted: int,
@@ -413,10 +443,73 @@ final class TaxAreaRates {
 	 * }
 	 */
 	public function merge( bool $dry_run ): array {
+		if ( $dry_run ) {
+			return $this->run_merge( true );
+		}
+
+		global $wpdb;
+
+		$lock     = self::merge_lock_name();
+		$suppress = $wpdb->suppress_errors( true );
+		// A lock this connection holds is a run in this request: GET_LOCK() would take it again.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+		$taken = $wpdb->get_var( $wpdb->prepare( 'SELECT IF( IS_USED_LOCK( %s ) = CONNECTION_ID(), 0, GET_LOCK( %s, %d ) )', $lock, $lock, self::MERGE_LOCK_WAIT ) );
+		$wpdb->suppress_errors( $suppress );
+
+		if ( '0' === (string) $taken ) {
+			return array(
+				'dry_run'   => false,
+				'running'   => true,
+				'backed_up' => null,
+				'kept'      => 0,
+				'deleted'   => 0,
+				'addresses' => 0,
+				'actions'   => array(),
+				'skipped'   => array(),
+				'nullified' => array(),
+			);
+		}
+
+		try {
+			return $this->run_merge( false );
+		} finally {
+			if ( '1' === (string) $taken ) {
+				$suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );
+				$wpdb->suppress_errors( $suppress );
+			}
+		}
+	}
+
+	/**
+	 * The name of the merge's lock, see merge().
+	 *
+	 * Named locks are shared by every database on the server, so the name carries the
+	 * site's database and table prefix. At most 64 characters, as MySQL allows.
+	 *
+	 * @return string
+	 */
+	public static function merge_lock_name(): string {
+		global $wpdb;
+
+		$database = defined( 'DB_NAME' ) ? (string) DB_NAME : '';
+
+		return 'wc_connect_tax_area_merge_' . md5( $database . '|' . $wpdb->prefix );
+	}
+
+	/**
+	 * Run the merge, see merge().
+	 *
+	 * @param bool $dry_run Only report what a run would do.
+	 * @return array See merge().
+	 */
+	private function run_merge( bool $dry_run ): array {
 		$plan = $this->plan();
 
 		$report = array(
 			'dry_run'   => $dry_run,
+			'running'   => false,
 			'backed_up' => null,
 			'kept'      => count( $plan['groups'] ),
 			'deleted'   => 0,
@@ -527,27 +620,35 @@ final class TaxAreaRates {
 		}
 
 		foreach ( $plan['groups'] as $group ) {
-			$update = array();
-			if ( $group['priority'] !== $group['keep_priority'] ) {
-				$update['tax_rate_priority'] = $group['priority'];
-			}
-			if ( (float) $group['rate'] !== (float) $group['keep_rate'] ) {
-				$update['tax_rate'] = $group['rate'];
-			}
-			if ( $update ) {
-				WC_Tax::_update_tax_rate( $group['keep'], $update );
-			}
+			$this->atomically(
+				static function () use ( $group ) {
+					$update = array();
+					if ( $group['priority'] !== $group['keep_priority'] ) {
+						$update['tax_rate_priority'] = $group['priority'];
+					}
+					if ( (float) $group['rate'] !== (float) $group['keep_rate'] ) {
+						$update['tax_rate'] = $group['rate'];
+					}
+					if ( $update ) {
+						WC_Tax::_update_tax_rate( $group['keep'], $update );
+					}
 
-			WC_Tax::_update_tax_rate_postcodes( $group['keep'], '' );
-			WC_Tax::_update_tax_rate_cities( $group['keep'], $group['label'] );
+					WC_Tax::_update_tax_rate_postcodes( $group['keep'], '' );
+					WC_Tax::_update_tax_rate_cities( $group['keep'], $group['label'] );
 
-			foreach ( $group['delete'] as $rate_id ) {
-				WC_Tax::_delete_tax_rate( $rate_id );
-			}
+					foreach ( $group['delete'] as $rate_id ) {
+						WC_Tax::_delete_tax_rate( $rate_id );
+					}
+				}
+			);
 		}
 
 		foreach ( $plan['zero'] as $row ) {
-			WC_Tax::_delete_tax_rate( $row['id'] );
+			$this->atomically(
+				static function () use ( $row ) {
+					WC_Tax::_delete_tax_rate( $row['id'] );
+				}
+			);
 		}
 
 		$report['nullified'] = $this->nullify_sets( $plan['sets'], false );
@@ -590,6 +691,31 @@ final class TaxAreaRates {
 	}
 
 	/**
+	 * Run one step of a merge in a transaction, so a run stopped part way leaves none of
+	 * its queries done: MySQL rolls an open transaction back when the stopped request's
+	 * database connection closes, and an error rolls it back here. On a site with
+	 * WC_USE_TRANSACTIONS set to false the queries run one by one, as before.
+	 *
+	 * @param callable $step The step's writes.
+	 * @return mixed What the step returns.
+	 * @throws \Throwable What the step throws, after rolling it back.
+	 */
+	private function atomically( callable $step ) {
+		call_user_func( $this->transaction, 'start' );
+		try {
+			$result = $step();
+		} catch ( \Throwable $e ) {
+			call_user_func( $this->transaction, 'rollback' );
+			\WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+			throw $e;
+		}
+		call_user_func( $this->transaction, 'commit' );
+
+		return $result;
+	}
+
+	/**
 	 * Keep a merchant's state-wide rates off the merged sets, see merge().
 	 *
 	 * @param array[] $sets    The merged sets, see plan().
@@ -603,7 +729,10 @@ final class TaxAreaRates {
 
 		$lines = array();
 		foreach ( $sets as $set ) {
-			$priorities = call_user_func( $this->nullify, $set['state'], $set['area'], $set['label'], $set['class'], $set['priorities'], $dry_run );
+			$nullify    = function () use ( $set, $dry_run ) {
+				return call_user_func( $this->nullify, $set['state'], $set['area'], $set['label'], $set['class'], $set['priorities'], $dry_run );
+			};
+			$priorities = $dry_run ? $nullify() : $this->atomically( $nullify );
 
 			foreach ( is_array( $priorities ) ? $priorities : array() as $priority ) {
 				$lines[] = sprintf(
@@ -630,6 +759,12 @@ final class TaxAreaRates {
 	 */
 	public static function format_report( array $report, int $limit = 0, string $glue = "\n" ): string {
 		$lines = array();
+
+		if ( ! empty( $report['running'] ) ) {
+			$lines[] = __( 'Nothing was changed: another merge of the automated tax rates is running. Run the merge again once it is done.', 'woocommerce-services' );
+
+			return implode( $glue, $lines );
+		}
 
 		if ( false === $report['backed_up'] ) {
 			$lines[] = __( 'Nothing was changed: the tax rates could not be backed up to a CSV file.', 'woocommerce-services' );
