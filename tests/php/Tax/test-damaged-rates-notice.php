@@ -2,9 +2,9 @@
 /**
  * Tests for Automattic\WCServices\Tax\DamagedRatesNotice.
  *
- * From 3.2.0 until 3.7.1 (WOOTAX-342), a tax lookup could rename a merchant's rate that covers a
- * whole state after one town and set it to 0%. Such a row still decides the tax of every
- * order from that state when the lookup fails. The notice lists those rows on the Tax
+ * Until 3.7.1 (WOOTAX-342), a tax lookup could rename a merchant's rate that covers a whole
+ * state after one town and set it to that town's rate, often 0%. Such a row still decides
+ * the tax of every order from that state when the lookup fails. The notice lists those rows on the Tax
  * settings screen and tells the merchant to contact support. It changes nothing.
  *
  * @package WooCommerce\Tests
@@ -263,13 +263,20 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A row named like a lookup's for a whole state with a rate above 0% is not flagged.
+	 * @testdox A row named like a lookup's for a whole state is flagged at any rate: 3.7.0 also left the town's City rate on it.
 	 */
-	public function test_does_not_flag_a_row_above_zero() {
-		$this->add_rate( array( 'tax_rate' => '6.0000' ) );
-		$this->add_rate( array( 'tax_rate' => '0.0001' ) );
+	public function test_flags_a_row_above_zero() {
+		// Cezary's review: one 3.7.0 checkout to Denver turned a Colorado "CO Tax" 2.9% row into this.
+		$denver = $this->add_rate(
+			array(
+				'tax_rate_state' => 'CO',
+				'tax_rate'       => '4.8100',
+				'tax_rate_name'  => 'DENVER DENVER : City Tax',
+			)
+		);
+		$tiny   = $this->add_rate( array( 'tax_rate' => '0.0001' ) );
 
-		$this->assertSame( array(), $this->flagged_ids() );
+		$this->assertSame( array( $denver, $tiny ), $this->flagged_ids() );
 	}
 
 	/**
@@ -308,6 +315,22 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		);
 
 		$this->assertSame( array(), $this->flagged_ids() );
+	}
+
+	/**
+	 * @testdox A 0% row in the Zero rate class is not flagged: lookups send that class as exempt, so the row's rate is unchanged.
+	 */
+	public function test_does_not_flag_a_zero_rate_class_row() {
+		$this->add_rate( array( 'tax_rate_class' => 'zero-rate' ) );
+		$reduced = $this->add_rate( array( 'tax_rate_class' => 'reduced-rate' ) );
+		$above   = $this->add_rate(
+			array(
+				'tax_rate_class' => 'zero-rate',
+				'tax_rate'       => '6.0000',
+			)
+		);
+
+		$this->assertSame( array( $reduced, $above ), $this->flagged_ids() );
 	}
 
 	/**
@@ -385,10 +408,10 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$id = $this->add_rate();
 		$this->assertSame( array( $id ), wp_list_pluck( $this->sut->get_damaged_rows(), 'id' ) );
 
-		WC_Tax::_update_tax_rate( $id, array( 'tax_rate' => '6.0000' ) );
+		WC_Tax::_update_tax_rate( $id, array( 'tax_rate_name' => 'MI Tax' ) );
 		$this->assertSame( array(), $this->sut->get_damaged_rows() );
 
-		WC_Tax::_update_tax_rate( $id, array( 'tax_rate' => '0.0000' ) );
+		WC_Tax::_update_tax_rate( $id, array( 'tax_rate_name' => 'WAYNE DETROIT : City Tax' ) );
 		$this->assertSame( array( $id ), wp_list_pluck( $this->sut->get_damaged_rows(), 'id' ) );
 
 		WC_Tax::_delete_tax_rate( $id );
@@ -412,6 +435,69 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		do_action( 'wp_ajax_woocommerce_tax_rates_save_changes' );
 
 		$this->assertSame( array(), $this->sut->get_damaged_rows() );
+	}
+
+	/**
+	 * @testdox A REST API edit that changes only the ZIP codes or cities checks again.
+	 */
+	public function test_rest_edit_of_locations_checks_again() {
+		$id = $this->add_rate();
+		$this->assertCount( 1, $this->sut->get_damaged_rows() );
+
+		// WooCommerce skips _update_tax_rate(), and its hook, when no rate field changed.
+		$request = new WP_REST_Request( 'PUT', '/wc/v3/taxes/' . $id );
+		$request->set_body_params( array( 'postcodes' => array( '48226' ) ) );
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertSame( 200, $response->get_status() );
+
+		$this->assertSame( array(), $this->sut->get_damaged_rows() );
+	}
+
+	/**
+	 * @testdox Turning automated taxes on empties the rate table with no rate hook: the stored result and dismissed rows are dropped.
+	 */
+	public function test_emptying_the_rate_table_drops_the_stored_result() {
+		$this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+
+		// TRUNCATE commits the test's transaction. DELETE empties the table the same way,
+		// and fires no WooCommerce hook either.
+		add_filter(
+			'query',
+			function ( $query ) {
+				return preg_replace( '/^TRUNCATE /', 'DELETE FROM ', $query );
+			}
+		);
+		$backups = $this->backup_files();
+		$this->new_integration()->backup_existing_tax_rates();
+		foreach ( array_diff( $this->backup_files(), $backups ) as $file ) {
+			unlink( $file ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+		}
+
+		global $wpdb;
+		$this->assertSame( '0', $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}woocommerce_tax_rates" ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$this->assertSame( array(), $this->sut->get_damaged_rows(), 'No deleted row is listed.' );
+		$this->assertSame( '', $this->render() );
+
+		// TRUNCATE starts the IDs again from 1, so a dismissed ID can name a new row.
+		$stored = get_option( DamagedRatesNotice::OPTION_NAME );
+		$this->assertSame( array(), $stored['dismissed'] );
+	}
+
+	/**
+	 * The tax rate backup files on disk.
+	 *
+	 * @return string[]
+	 */
+	private function backup_files() {
+		$upload_dir = wp_upload_dir();
+		$files      = array_merge(
+			glob( $upload_dir['basedir'] . '/woocommerce_uploads/taxes/taxjar-wc_tax_rates-*.csv' ),
+			glob( $upload_dir['basedir'] . '/taxjar-wc_tax_rates-*.csv' )
+		);
+
+		return is_array( $files ) ? $files : array();
 	}
 
 	/**
@@ -464,7 +550,8 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$this->assertStringContainsString( 'notice-warning', $html );
 		$this->assertStringContainsString( 'Rate ID ' . $id . ': WAYNE DETROIT : City Tax (MI, Standard rates)', wp_strip_all_tags( $html ) );
 		$this->assertStringContainsString( 'Some of your tax rates may have been changed by an earlier tax lookup.', $html );
-		$this->assertStringContainsString( 'When the sales tax service does not answer, these rates can leave orders from the places they cover with no tax.', $html );
+		$this->assertStringContainsString( 'Each of these covers a whole state but is named after one town or county, so it may hold that place&#039;s rate instead of yours:', $html );
+		$this->assertStringContainsString( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', $html );
 		$this->assertStringContainsString( 'Contact WooCommerce support before you delete or change them.', $html );
 		$this->assertStringContainsString( 'https://woocommerce.com/my-account/contact-support/', $html );
 	}
@@ -691,11 +778,20 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		update_option( 'woocommerce_calc_taxes', 'yes' );
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, $automated_taxes );
 
+		$this->new_integration()->init();
+	}
+
+	/**
+	 * A TaxJar integration with mocked services.
+	 *
+	 * @return WC_Connect_TaxJar_Integration
+	 */
+	private function new_integration() {
 		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
 		$logger     = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
 		$tracks     = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
 
-		( new WC_Connect_TaxJar_Integration( $api_client, $logger, 'https://example.com', $tracks ) )->init();
+		return new WC_Connect_TaxJar_Integration( $api_client, $logger, 'https://example.com', $tracks );
 	}
 
 	/**

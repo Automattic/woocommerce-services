@@ -5592,6 +5592,12 @@ class WC_Connect_TaxJar_Integration {
 		// Delete all tax rates
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+
+		// TRUNCATE fires no tax rate hook: drop the damaged rows notice's stored result, so it
+		// lists no deleted row. Called with automated taxes still off, so the notice is not hooked.
+		if ( class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice() )->reset();
+		}
 	}
 
 	/**

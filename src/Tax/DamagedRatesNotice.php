@@ -2,7 +2,7 @@
 /**
  * Warns store managers about tax rate rows that an earlier tax lookup may have damaged.
  *
- * From 3.2.0 until 3.7.1 (WOOTAX-342), a lookup could reuse a merchant's rate that covers a whole
+ * Until 3.7.1 (WOOTAX-342), a lookup could reuse a merchant's rate that covers a whole
  * state for one town: it renamed the row after the town's taxes ("WAYNE DETROIT : City
  * Tax") and set its rate, often to 0%, but left it covering the whole state. Such a row
  * still taxes every order from that state the rate table decides, which is every order
@@ -10,13 +10,15 @@
  * rows already damaged, and the merchant's old rate cannot be read from them.
  *
  * So this only tells the merchant, on the Tax settings screen, and sends them to support.
- * It changes no rate. A row is flagged only when all of these hold: its rate is 0%, it
- * has no ZIP code or city, it is named the way a lookup names a US tax (county and city,
- * " : ", the tax), and it is at a priority a lookup writes (1 to 4). A merchant's own 0%
- * row fails the name test.
+ * It changes no rate. A row is flagged only when all of these hold: it has no ZIP code or
+ * city, it is named the way a lookup names a US tax (county and city, " : ", the tax), and
+ * it is at a priority a lookup writes (1 to 4). Its rate does not matter: a lookup's own
+ * rows always have a ZIP code or city, and the reused row took the town's rate, 0% only
+ * where the town has no such tax. The one exception is a 0% row in the Zero rate class.
+ * A merchant's own row fails the name test.
  *
- * The result is stored, and checked again when a rate row changes or after a day. The
- * check reads the rate table only: it makes no tax lookups.
+ * The result is stored, and checked again when a rate row changes, when the rate table is
+ * emptied, or after a day. The check reads the rate table only: it makes no tax lookups.
  *
  * @internal Not part of the public API; may change without notice.
  *
@@ -63,6 +65,11 @@ final class DamagedRatesNotice {
 	const LOOKUP_PRIORITIES = array( 1, 2, 3, 4 );
 
 	/**
+	 * WooCommerce's Zero rate class. Lookups send it as exempt, so its rows stay at 0%.
+	 */
+	const ZERO_RATE_CLASS = 'zero-rate';
+
+	/**
 	 * Where support is contacted.
 	 */
 	const SUPPORT_URL = 'https://woocommerce.com/my-account/contact-support/';
@@ -80,6 +87,8 @@ final class DamagedRatesNotice {
 		// The rate table on the Tax settings screen saves a ZIP code or city change with no
 		// tax rate hook. This runs before WooCommerce's handler, which ends the request.
 		add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', array( $this, 'forget' ), 1 );
+		// So does a REST API edit that changes only the ZIP codes or cities.
+		add_action( 'woocommerce_rest_insert_tax', array( $this, 'forget' ) );
 	}
 
 	/**
@@ -131,7 +140,12 @@ final class DamagedRatesNotice {
 
 		$rows = array();
 		foreach ( is_array( $results ) ? $results : array() as $result ) {
-			if ( 0.0 !== (float) $result['tax_rate'] || ! self::is_lookup_name( (string) $result['tax_rate_name'] ) ) {
+			if ( ! self::is_lookup_name( (string) $result['tax_rate_name'] ) ) {
+				continue;
+			}
+
+			// 0% was the merchant's own rate in the Zero rate class, so only the name changed.
+			if ( self::ZERO_RATE_CLASS === (string) $result['tax_rate_class'] && 0.0 === (float) $result['tax_rate'] ) {
 				continue;
 			}
 
@@ -154,7 +168,7 @@ final class DamagedRatesNotice {
 	 * "<COUNTY> <CITY> : <Tax> <word>", where Tax is City, County, Special or State Sales
 	 * (never translated) and the last word is "Tax" in the site's language. Before WOOTAX-274
 	 * County Tax had only the county before " : ", which this also matches. Rows named
-	 * before 3.2.0, or State Sales Tax rows from before WOOTAX-274, have no county or city
+	 * before 3.3.0, or State Sales Tax rows from before WOOTAX-274, have no county or city
 	 * and are not matched: a merchant could have named a row that way.
 	 *
 	 * @param string $name Row name.
@@ -179,6 +193,16 @@ final class DamagedRatesNotice {
 
 		$stored['rows'] = null;
 		update_option( self::OPTION_NAME, $stored, false );
+	}
+
+	/**
+	 * Drop the stored result and the dismissed rows, after the rate table was emptied.
+	 *
+	 * Turning automated taxes on empties the table with TRUNCATE, which fires no tax rate
+	 * hook and starts the row IDs again from 1, so a dismissed ID could name a new row.
+	 */
+	public function reset() {
+		delete_option( self::OPTION_NAME );
 	}
 
 	/**
@@ -222,7 +246,7 @@ final class DamagedRatesNotice {
 			<a href="<?php echo esc_url( $dismiss_url ); ?>" style="text-decoration: none;" class="notice-dismiss" title="<?php esc_attr_e( 'Dismiss this notice', 'woocommerce-services' ); ?>"><span class="screen-reader-text"><?php esc_html_e( 'Dismiss this notice.', 'woocommerce-services' ); ?></span></a>
 			<p>
 				<strong><?php esc_html_e( 'Some of your tax rates may have been changed by an earlier tax lookup.', 'woocommerce-services' ); ?></strong>
-				<?php esc_html_e( 'Each of these covers a whole state, is set to 0% and is named after one town:', 'woocommerce-services' ); ?>
+				<?php esc_html_e( 'Each of these covers a whole state but is named after one town or county, so it may hold that place\'s rate instead of yours:', 'woocommerce-services' ); ?>
 			</p>
 			<ul style="list-style: disc; padding-left: 2em;">
 				<?php foreach ( $listed as $row ) : ?>
@@ -237,7 +261,7 @@ final class DamagedRatesNotice {
 					</li>
 				<?php endif; ?>
 			</ul>
-			<p><?php esc_html_e( 'When the sales tax service does not answer, these rates can leave orders from the places they cover with no tax.', 'woocommerce-services' ); ?></p>
+			<p><?php esc_html_e( 'When the sales tax service does not answer, these rates can charge orders from the places they cover the wrong tax, or no tax.', 'woocommerce-services' ); ?></p>
 			<p>
 				<?php esc_html_e( 'Contact WooCommerce support before you delete or change them.', 'woocommerce-services' ); ?>
 				<?php esc_html_e( 'The rate you had before cannot be read from them, and support can help you put the right rate back.', 'woocommerce-services' ); ?>
