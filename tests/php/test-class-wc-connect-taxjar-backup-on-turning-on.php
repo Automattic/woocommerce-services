@@ -75,6 +75,13 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	private $not_a_folder;
 
 	/**
+	 * Whether add_rate_after_rates_are_cleared() has added its rate.
+	 *
+	 * @var bool
+	 */
+	private $rate_added_after_clear = false;
+
+	/**
 	 * Load the classes under test.
 	 */
 	public static function set_up_before_class() {
@@ -165,15 +172,25 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	 * @return WC_Connect_TaxJar_Integration
 	 */
 	private function init_integration( $logger = null ) {
-		$integration = new WC_Connect_TaxJar_Integration(
+		$integration = $this->new_integration( $logger );
+		$integration->init();
+
+		return $integration;
+	}
+
+	/**
+	 * An integration that has not run init() yet.
+	 *
+	 * @param WC_Connect_Logger|null $logger Logger, or null for a mock that expects nothing.
+	 * @return WC_Connect_TaxJar_Integration
+	 */
+	private function new_integration( $logger = null ) {
+		return new WC_Connect_TaxJar_Integration(
 			$this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock(),
 			$logger ? $logger : $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock(),
 			'https://example.com',
 			$this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock()
 		);
-		$integration->init();
-
-		return $integration;
 	}
 
 	/**
@@ -697,7 +714,7 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		update_option( self::BACKUP_PENDING, 0 );
 
 		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
-		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be backed up' ) );
+		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be backed up' ), 'WCS Tax', true );
 		$this->init_integration_without_writable_uploads( $logger );
 
 		$this->assertSame( 1, $this->count_rates(), 'Without a backup the rates must stay.' );
@@ -708,11 +725,178 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again within the hour.' );
 		$this->assertCount( 0, $this->backups() );
 
+		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS + MINUTE_IN_SECONDS );
+		$this->init_integration();
+		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again a minute before the hour is up.' );
+		$this->assertCount( 0, $this->backups() );
+
 		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS - 1 );
 		$this->init_integration();
 
 		$this->assertSame( 0, $this->count_rates(), 'An hour later the rates must be backed up and cleared.' );
 		$this->assertCount( 1, $this->backups() );
 		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * A failed backup, then the merchant turns automated taxes off before the next try: the
+	 * rates stay and the note is dropped.
+	 */
+	public function test_note_of_a_failed_backup_is_dropped_when_automated_taxes_are_turned_off() {
+		update_option( self::AUTOMATED_TAXES, 'no' );
+		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS - 1 );
+
+		$this->init_integration();
+
+		$this->assertSame( 1, $this->count_rates(), 'Automated taxes are off: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
+	}
+
+	/**
+	 * Make the TRUNCATE of the tax rate tables fail, as for a database user without DROP.
+	 * Runs before delete_instead_of_truncate(), which keeps the table name it is given.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function fail_truncate( $query ) {
+		return preg_replace( '/^(TRUNCATE\s+\S+)/i', '$1_missing', $query );
+	}
+
+	/**
+	 * The CSV is written but the rates cannot be cleared: that is what is logged, the note is
+	 * dropped, and no other CSV is written later.
+	 */
+	public function test_backup_whose_rates_cannot_be_cleared_is_logged_once_and_not_repeated() {
+		global $wpdb;
+
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be cleared' ), 'WCS Tax', true );
+
+		add_filter( 'query', array( $this, 'fail_truncate' ), 9 );
+		$suppress = $wpdb->suppress_errors( true );
+		try {
+			$this->init_integration( $logger );
+		} finally {
+			$wpdb->suppress_errors( $suppress );
+			remove_filter( 'query', array( $this, 'fail_truncate' ), 9 );
+		}
+
+		$this->assertCount( 1, $this->backups(), 'Precondition: the CSV must be written.' );
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the rates must not be cleared.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The rates are backed up: the note must be dropped.' );
+
+		$this->init_integration();
+		$this->assertCount( 1, $this->backups(), 'No other CSV must be written.' );
+	}
+
+	/**
+	 * Add a rate right after the rate table was cleared, as a tax lookup on another request can.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function add_rate_after_rates_are_cleared( $query ) {
+		global $wpdb;
+
+		// Once, and without removing this filter while the query filters run: that could skip
+		// delete_instead_of_truncate(), and a real TRUNCATE commits the test's transaction.
+		if ( ! $this->rate_added_after_clear && 0 === stripos( $query, 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' ) ) {
+			$this->rate_added_after_clear = true;
+			$this->add_manual_rate();
+		}
+
+		return $query;
+	}
+
+	/**
+	 * A rate written by another request between the clear and the end of the backup does not
+	 * make the backup count as failed.
+	 */
+	public function test_rate_added_right_after_the_clear_does_not_count_as_a_failed_backup() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->never() )->method( 'log' );
+
+		add_filter( 'query', array( $this, 'add_rate_after_rates_are_cleared' ), 9 );
+		try {
+			$this->init_integration( $logger );
+		} finally {
+			remove_filter( 'query', array( $this, 'add_rate_after_rates_are_cleared' ), 9 );
+		}
+
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the rate added after the clear must be there.' );
+		$this->assertCount( 1, $this->backups() );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The rates were backed up: the note must be dropped.' );
+	}
+
+	/**
+	 * How a store that has no waiting setup opt-in saves the automated taxes option before the
+	 * terms are accepted, for example with wp option update.
+	 *
+	 * @return array
+	 */
+	public function provide_option_before_the_save() {
+		return array(
+			'option never saved' => array( false ),
+			'option saved as no' => array( 'no' ),
+		);
+	}
+
+	/**
+	 * Automated taxes turned on outside the settings sanitizer while the terms are not accepted
+	 * and no setup opt-in waits: the rates are backed up once the terms are accepted, for example
+	 * through the plugin's own terms notice.
+	 *
+	 * @dataProvider provide_option_before_the_save
+	 *
+	 * @param string|false $before The option before the save, false when it does not exist.
+	 */
+	public function test_choice_saved_before_terms_without_opt_in_backs_up_rates_once_terms_are_accepted( $before ) {
+		if ( false === $before ) {
+			delete_option( self::AUTOMATED_TAXES );
+		} else {
+			update_option( self::AUTOMATED_TAXES, $before );
+		}
+		WCS_Test_Jetpack_Connection::connect( $this->owner );
+		update_option( 'wc_connect_options', array( 'tos_accepted' => false ) );
+		delete_option( self::OPT_IN );
+
+		$this->run_full_request_as( $this->owner );
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		$this->assertSame( 1, $this->count_rates(), 'Before the terms are accepted the store keeps its rates.' );
+
+		WC_Connect_Options::update_option( 'tos_accepted', true );
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+	}
+
+	/**
+	 * While the opt-in waits, the check for automated taxes that are already on reads only
+	 * autoloaded options, so it adds no query when the option was never saved.
+	 */
+	public function test_check_while_opt_in_waits_runs_no_query_when_the_option_was_never_saved() {
+		global $wpdb;
+
+		delete_option( self::AUTOMATED_TAXES );
+		$this->wait_for_owner();
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Precondition: no note.' );
+		$integration = $this->new_integration();
+		wp_load_alloptions();
+		wp_cache_delete( 'notoptions', 'options' );
+
+		$queries = $wpdb->num_queries;
+		$integration->remember_automated_taxes_on_while_opt_in_waits();
+
+		$this->assertSame( $queries, $wpdb->num_queries, 'The check must not query the database.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ) );
 	}
 }

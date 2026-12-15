@@ -5596,6 +5596,13 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Ported from TaxJar's plugin.
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/42cd4cd0/taxjar-woocommerce.php#L75
+	 *
+	 * When the CSV is written but the tables cannot be cleared, that is logged.
+	 *
+	 * @since 3.7.9 Returns whether the CSV was written.
+	 *
+	 * @return bool Whether the rates were written to a CSV: false when there were none or the
+	 *              file could not be written, and then the rates are not cleared.
 	 */
 	public function backup_existing_tax_rates() {
 
@@ -5603,14 +5610,20 @@ class WC_Connect_TaxJar_Integration {
 		$backed_up = WC_Connect_Functions::backup_existing_tax_rates();
 
 		if ( ! $backed_up ) {
-			return;
+			return false;
 		}
 
 		global $wpdb;
 
 		// Delete all tax rates
-		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
-		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+		$rates_cleared     = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
+		$locations_cleared = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+
+		if ( false === $rates_cleared || false === $locations_cleared ) {
+			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
+		}
+
+		return true;
 	}
 
 	/**
@@ -5677,12 +5690,15 @@ class WC_Connect_TaxJar_Integration {
 	 * @since 3.7.9
 	 */
 	public function remember_automated_taxes_on_while_opt_in_waits() {
-		if ( 'yes' !== get_option( self::OPTION_NAME ) ) {
+		// Only autoloaded options are read, so this adds no query while the opt-in waits, also
+		// when the option was never saved. The settings page and the REST settings API save it
+		// with autoload on.
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ self::OPTION_NAME ] ) || 'yes' !== $alloptions[ self::OPTION_NAME ] ) {
 			return;
 		}
 
 		// A note that is already there, also one that holds the time of a failed backup, stays as it is.
-		$alloptions = wp_load_alloptions();
 		if ( isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
 			return;
 		}
@@ -5710,9 +5726,9 @@ class WC_Connect_TaxJar_Integration {
 	 * Back up and clear the rates of a store that turned automated taxes on before the Terms of
 	 * Service were accepted, once, now that the integration runs.
 	 *
-	 * The note is dropped only once the rates are backed up and cleared. When the backup cannot
-	 * be written, the rates are kept, the failure is logged, and the backup is tried again an
-	 * hour later.
+	 * The note is dropped once the rates are written to a CSV, or when there are none. When the
+	 * backup cannot be written, the rates are kept, the failure is logged, and the backup is tried
+	 * again an hour later.
 	 */
 	private function back_up_rates_turned_on_before_tos() {
 		// The note is autoloaded while it exists, so on a store without it this reads nothing
@@ -5732,9 +5748,11 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$this->backup_existing_tax_rates();
-
-		if ( $this->has_tax_rates() ) {
+		// The CSV decides: once it is written, the note goes, also when the rates could not be
+		// cleared (that is logged) or a tax lookup has already saved a rate again. Trying again
+		// would only write the same CSV. When nothing was written, rates that are still there
+		// mean the backup failed; an empty table had nothing to back up.
+		if ( ! $this->backup_existing_tax_rates() && $this->has_tax_rates() ) {
 			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, time() );
 			$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
 			return;
@@ -5751,7 +5769,7 @@ class WC_Connect_TaxJar_Integration {
 	private function has_tax_rates() {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Checks the table backup_existing_tax_rates() just emptied with TRUNCATE; a cached answer would be from before that.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Tells a backup that could not be written from a table with nothing to back up, right after backup_existing_tax_rates() read it; a cached answer could be stale.
 		return (bool) $wpdb->get_var( "SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rates LIMIT 1" );
 	}
 
