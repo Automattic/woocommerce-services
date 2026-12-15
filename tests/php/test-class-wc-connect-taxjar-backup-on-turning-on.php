@@ -488,6 +488,22 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Move the time of the failed backup in the note back, keeping what else the note holds.
+	 *
+	 * @param int $seconds How long ago the backup failed.
+	 */
+	private function backup_failed_ago( $seconds ) {
+		$note = get_option( self::BACKUP_PENDING );
+		$this->assertNotFalse( $note, 'Precondition: the note must be there.' );
+		if ( is_array( $note ) ) {
+			$note['failed_at'] = time() - $seconds;
+		} else {
+			$note = time() - $seconds;
+		}
+		update_option( self::BACKUP_PENDING, $note );
+	}
+
+	/**
 	 * Connect the site with an owner, terms not accepted, opt-in waiting.
 	 */
 	private function wait_for_owner() {
@@ -725,12 +741,12 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again within the hour.' );
 		$this->assertCount( 0, $this->backups() );
 
-		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS + MINUTE_IN_SECONDS );
+		$this->backup_failed_ago( HOUR_IN_SECONDS - MINUTE_IN_SECONDS );
 		$this->init_integration();
 		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again a minute before the hour is up.' );
 		$this->assertCount( 0, $this->backups() );
 
-		update_option( self::BACKUP_PENDING, time() - HOUR_IN_SECONDS - 1 );
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
 		$this->init_integration();
 
 		$this->assertSame( 0, $this->count_rates(), 'An hour later the rates must be backed up and cleared.' );
@@ -898,5 +914,62 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 		$this->assertSame( $queries, $wpdb->num_queries, 'The check must not query the database.' );
 		$this->assertFalse( get_option( self::BACKUP_PENDING ) );
+	}
+
+	/**
+	 * A rate the merchant adds after a failed backup is kept by the retry, as a save while
+	 * automated taxes are already on keeps rates added since, and is still charged. The CSV
+	 * holds both rates; only the rates there at the failed try are cleared.
+	 */
+	public function test_retry_keeps_a_rate_added_after_the_failed_backup() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->init_integration_without_writable_uploads();
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the backup must fail and keep the rate.' );
+
+		$ny_rate = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'NY',
+				'tax_rate'          => '8.8750',
+				'tax_rate_name'     => 'Manual NY',
+				'tax_rate_priority' => '1',
+				'tax_rate_compound' => '0',
+				'tax_rate_shipping' => '1',
+				'tax_rate_order'    => '0',
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$this->init_integration();
+
+		$this->assertCount( 1, $this->backups(), 'The retry must write the CSV.' );
+		$csv = file_get_contents( $this->backups()[0] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		$this->assertStringContainsString( 'Manual CA', $csv, 'The CSV must hold the rate there at the failed try.' );
+		$this->assertStringContainsString( 'Manual NY', $csv, 'The CSV must hold the whole table.' );
+		$this->assertSame( 1, $this->count_rates(), 'Only the rate there at the failed try must be cleared.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'NY',
+				'postcode'  => '10001',
+				'city'      => 'New York',
+				'tax_class' => '',
+			)
+		);
+		$this->assertArrayHasKey( $ny_rate, $rates, 'The NY rate must still be charged.' );
+		$ca_rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CA',
+				'postcode'  => '94105',
+				'city'      => 'San Francisco',
+				'tax_class' => '',
+			)
+		);
+		$this->assertSame( array(), $ca_rates, 'The CA rate must be cleared.' );
 	}
 }

@@ -632,8 +632,9 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * WC_Connect_Options name of the note that automated taxes were turned on before the Terms
 	 * of Service were accepted, so the rates still need their backup. It is an option of its own
-	 * (wc_connect_automated_taxes_backup_pending), autoloaded while it exists. Its value is the
-	 * time of the last backup that could not be written, or 0 before the first try.
+	 * (wc_connect_automated_taxes_backup_pending), autoloaded while it exists. Its value is 0
+	 * before the first try. After a backup that could not be written, it is an array: failed_at,
+	 * the time of the last try, and max_rate_id, the highest tax rate ID at the first failed try.
 	 */
 	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
 
@@ -5728,7 +5729,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * The note is dropped once the rates are written to a CSV, or when there are none. When the
 	 * backup cannot be written, the rates are kept, the failure is logged, and the backup is tried
-	 * again an hour later.
+	 * again an hour later. The retry writes the whole table to the CSV but clears only the rates
+	 * that were there at the failed try.
 	 */
 	private function back_up_rates_turned_on_before_tos() {
 		// The note is autoloaded while it exists, so on a store without it this reads nothing
@@ -5743,8 +5745,10 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$last_failed_backup = (int) WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
-		if ( time() - $last_failed_backup < HOUR_IN_SECONDS ) {
+		$note        = WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		$failed_at   = is_array( $note ) ? (int) ( $note['failed_at'] ?? 0 ) : (int) $note;
+		$max_rate_id = is_array( $note ) && isset( $note['max_rate_id'] ) ? (int) $note['max_rate_id'] : null;
+		if ( time() - $failed_at < HOUR_IN_SECONDS ) {
 			return;
 		}
 
@@ -5752,13 +5756,66 @@ class WC_Connect_TaxJar_Integration {
 		// cleared (that is logged) or a tax lookup has already saved a rate again. Trying again
 		// would only write the same CSV. When nothing was written, rates that are still there
 		// mean the backup failed; an empty table had nothing to back up.
-		if ( ! $this->backup_existing_tax_rates() && $this->has_tax_rates() ) {
-			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, time() );
+		if ( null === $max_rate_id ) {
+			$backed_up = $this->backup_existing_tax_rates();
+		} else {
+			$backed_up = $this->back_up_and_clear_rates_up_to( $max_rate_id );
+		}
+
+		if ( ! $backed_up && $this->has_tax_rates() ) {
+			WC_Connect_Options::update_option(
+				self::BACKUP_PENDING_OPTION_NAME,
+				array(
+					'failed_at'   => time(),
+					// Rates the merchant adds after this try are kept, as a save while automated
+					// taxes are already on keeps rates added since.
+					'max_rate_id' => null === $max_rate_id ? $this->get_max_tax_rate_id() : $max_rate_id,
+				)
+			);
 			$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
 			return;
 		}
 
 		WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+	}
+
+	/**
+	 * Back up the whole tax rate table to a CSV and clear the rates up to the given ID, the rates
+	 * that were there when an earlier backup failed. Rates added since are kept.
+	 *
+	 * @param int $max_rate_id Highest tax rate ID to clear.
+	 * @return bool Whether the rates were written to a CSV.
+	 */
+	private function back_up_and_clear_rates_up_to( $max_rate_id ) {
+		global $wpdb;
+
+		if ( ! WC_Connect_Functions::backup_existing_tax_rates() ) {
+			return false;
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk clear of the rates backed up above, as backup_existing_tax_rates() does with TRUNCATE; the taxes cache group is invalidated below.
+		$locations_cleared = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id <= %d", $max_rate_id ) );
+		$rates_cleared     = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_id <= %d", $max_rate_id ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+		if ( false === $rates_cleared || false === $locations_cleared ) {
+			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Highest ID in WooCommerce's tax rate table.
+	 *
+	 * @return int
+	 */
+	private function get_max_tax_rate_id() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read once, when a backup fails, to keep the rates added after it.
+		return (int) $wpdb->get_var( "SELECT MAX(tax_rate_id) FROM {$wpdb->prefix}woocommerce_tax_rates" );
 	}
 
 	/**
