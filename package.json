@@ -68,7 +68,7 @@
 		"enzyme-adapter-react-16": "1.12.1",
 		"enzyme-to-json": "3.3.5",
 		"file-loader": "^6.2.0",
-		"glob": "^7.1.6",
+		"glob": "^14.0.6",
 		"globby": "^6.1.0",
 		"husky": "^7.0.0",
 		"i18n-calypso-cli": "^1.0.0",
