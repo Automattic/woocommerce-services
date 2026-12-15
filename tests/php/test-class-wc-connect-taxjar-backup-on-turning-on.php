@@ -599,6 +599,49 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * The old setup wizard's choice on a store whose setup opt-in waits: the owner's request that
+	 * accepts the terms turns automated taxes on but keeps the rates. The next request, which
+	 * starts with the terms accepted, backs them up and clears them, as for the tax task's choice.
+	 */
+	public function test_setup_wizard_choice_on_the_request_that_accepts_the_terms_keeps_rates_until_the_next_request() {
+		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+		$this->wait_for_owner();
+
+		$this->run_full_request_as( $this->owner );
+		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'The wizard choice must turn automated taxes on.' );
+		$this->assertFalse( get_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME ) );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+		$this->assertCount( 0, $this->backups() );
+
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * The old setup wizard's choice, when the terms the owner's request accepted are lost before
+	 * the next request: automated taxes do not run, so the rates stay and the note waits for the
+	 * terms.
+	 */
+	public function test_setup_wizard_choice_keeps_rates_when_the_terms_acceptance_does_not_stick() {
+		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+		$this->wait_for_owner();
+		$this->run_full_request_as( $this->owner );
+		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
+
+		WC_Connect_Options::update_option( 'tos_accepted', false );
+		$this->run_full_request_as( 0 );
+		$this->run_full_request_as( $this->owner );
+
+		$this->assertSame( 1, $this->count_rates(), 'The terms are not accepted: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'The note must wait for the terms.' );
+	}
+
+	/**
 	 * Automated taxes on while the terms are not accepted and no setup opt-in waits: no note,
 	 * so nothing is backed up once the terms are accepted another way.
 	 */

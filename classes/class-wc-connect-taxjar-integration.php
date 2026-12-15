@@ -640,8 +640,9 @@ class WC_Connect_TaxJar_Integration {
 	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
 
 	/**
-	 * Whether this request leaves the backup of rates turned on before the terms were accepted
-	 * to a later request. Set on the request that accepts the terms.
+	 * Whether this request leaves the backup of rates turned on before the terms were accepted,
+	 * or by the old setup wizard's choice, to a later request. Set on the request that accepts
+	 * the terms.
 	 *
 	 * @var bool
 	 */
@@ -1116,8 +1117,14 @@ class WC_Connect_TaxJar_Integration {
 		// Migrate automated taxes selection from the setup wizard
 		if ( get_option( self::SETUP_WIZARD_OPTION_NAME ) ) {
 			// This turns automated taxes on, so back up and clear the rates as the settings page does.
+			// The request that accepts the terms leaves that to the next request, as for a choice
+			// saved before the terms: the acceptance can be lost again, and the rates must stay then.
 			if ( ! ( wc_tax_enabled() && 'yes' === get_option( self::OPTION_NAME ) ) ) {
-				$this->backup_existing_tax_rates();
+				if ( $this->defer_backup_turned_on_before_tos ) {
+					$this->note_backup_pending();
+				} else {
+					$this->backup_existing_tax_rates();
+				}
 			}
 			update_option( self::OPTION_NAME, 'yes' );
 			delete_option( self::SETUP_WIZARD_OPTION_NAME );
@@ -5717,7 +5724,15 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		// A note that is already there, also one that holds the time of a failed backup, stays as it is.
+		$this->note_backup_pending();
+	}
+
+	/**
+	 * Note that the rates still need their backup, unless a note is already there. A note that
+	 * holds the time of a failed backup stays as it is.
+	 */
+	private function note_backup_pending() {
+		$alloptions = wp_load_alloptions();
 		if ( isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
 			return;
 		}
@@ -5727,7 +5742,8 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Leave the backup of rates turned on before the Terms of Service were accepted to the next
-	 * request, which starts with the terms accepted.
+	 * request, which starts with the terms accepted. The old setup wizard's choice, which
+	 * is_enabled() turns into automated taxes on this request, waits for that request too.
 	 *
 	 * When two requests overlap as the terms get accepted, the acceptance can be lost again, and
 	 * then automated taxes do not run. The rates must stay then, so the request that accepts the
