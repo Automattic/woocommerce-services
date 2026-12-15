@@ -712,9 +712,12 @@ class WC_Connect_TaxJar_Integration {
 	 * order that is not locked since its tax was last calculated. Each of them is its own
 	 * request and recalculates nothing, so a later Recalculate cannot tell the change from
 	 * what it posts. A Recalculate whose lookup gets no answer reads it (see
-	 * keep_tax_after_unanswered_recalculation()); any calculation of the order's taxes
-	 * takes it off (see forget_order_tax_base_edits()). Only kept for an order with tax
-	 * lines or the "no tax charged" record: other orders have no tax to keep.
+	 * keep_tax_after_unanswered_recalculation()). It is taken off once the order's tax
+	 * follows what the order holds: after that Recalculate, after any calculation the
+	 * tax service answered, and once the order is paid (see forget_order_tax_base_edits()).
+	 * A calculation that keeps the tax as it was, such as a REST edit that changes nothing
+	 * the tax is based on, or one whose lookup gets no answer, leaves it. Only kept for an
+	 * order with tax lines or the "no tax charged" record: other orders have no tax to keep.
 	 *
 	 * An array: 'order_id', so a copy on another order does not count; 'items', the tax
 	 * base each changed line was taxed on (see get_order_item_tax_base()), by item id;
@@ -1018,6 +1021,8 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'remember_total_before_payment' ) ), 5, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'note_recalculation' ) ), 30, 2 );
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'forget_order_tax_base_edits' ) ), 20, 2 );
+		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'forget_answered_order_tax_base_edits' ) ), 25, 2 );
+		add_action( 'woocommerce_before_order_object_save', Closure::fromCallable( array( $this, 'forget_locked_order_tax_base_edits' ) ), 10, 1 );
 		add_action( 'woocommerce_saved_order_items', Closure::fromCallable( array( $this, 'remember_order_tax_base_edits' ) ), 20, 1 );
 		add_action( 'woocommerce_ajax_order_items_added', Closure::fromCallable( array( $this, 'remember_order_items_added' ) ), 20, 2 );
 		add_action( 'woocommerce_process_shop_order_meta', Closure::fromCallable( array( $this, 'remember_order_screen_address_edit' ) ), 46, 1 );
@@ -9026,18 +9031,55 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Forget the order screen's edits of an order once its taxes are calculated again:
-	 * the calculation taxes what the order holds now. Saved with the order, which
-	 * WooCommerce saves once it has totalled it. See TAX_BASE_EDITS_META_KEY.
+	 * Forget the order screen's edits of an order once a Recalculate whose lookup got no
+	 * answer has read them (see start_unanswered_recalculation()): it taxes what the order
+	 * holds now. Saved with the order, which WooCommerce saves once it has totalled it.
+	 * See TAX_BASE_EDITS_META_KEY.
 	 *
-	 * Hooked to woocommerce_order_before_calculate_taxes by init(), after a Recalculate
-	 * whose lookup got no answer has read them (see start_unanswered_recalculation()).
+	 * Other calculations keep them unless the tax service answered (see
+	 * forget_answered_order_tax_base_edits()): one that asks nothing keeps the tax as it
+	 * was, and one whose lookup gets no answer can't see edits made in earlier requests.
+	 *
+	 * Hooked to woocommerce_order_before_calculate_taxes by init(), after
+	 * start_unanswered_recalculation().
 	 *
 	 * @param array                   $args  Args passed to calculate_taxes(). Unused.
 	 * @param WC_Abstract_Order|mixed $order The order whose taxes are calculated.
 	 */
 	private function forget_order_tax_base_edits( $args, $order ) {
-		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
+		if ( $order instanceof WC_Order && $order->get_id() && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+		}
+	}
+
+	/**
+	 * Forget the order screen's edits of an order once the tax service answered for it:
+	 * every line is taxed from the answer. Saved with the order, which WooCommerce saves
+	 * once it has totalled it. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Hooked to woocommerce_order_after_calculate_totals by init(), after
+	 * restore_order_taxes_after_recalculation(), which looks up a REST or app edit.
+	 *
+	 * @param bool                    $and_taxes Whether taxes were recalculated. Unused.
+	 * @param WC_Abstract_Order|mixed $order     The order whose totals were recalculated.
+	 */
+	private function forget_answered_order_tax_base_edits( $and_taxes, $order ) {
+		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) && $this->order_was_answered( $order ) && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) ) {
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+		}
+	}
+
+	/**
+	 * Forget the order screen's edits of an order once it is paid or shipped: its tax is
+	 * what was charged and is not calculated again (see order_tax_is_locked()).
+	 *
+	 * Hooked to woocommerce_before_order_object_save by init(), so the save that records
+	 * the payment takes them off.
+	 *
+	 * @param WC_Order|mixed $order The order about to be saved.
+	 */
+	private function forget_locked_order_tax_base_edits( $order ) {
+		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) && $this->order_tax_is_locked( $order ) ) {
 			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 		}
 	}

@@ -1827,6 +1827,91 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Whether the tax service answers a REST edit made between Save and Recalculate.
+	 *
+	 * @return array
+	 */
+	public function provide_service_up_or_down() {
+		return array(
+			'service up'   => array( 'answer' ),
+			'service down' => array( 503 ),
+		);
+	}
+
+	/**
+	 * @testdox A REST edit that changes nothing the tax is based on keeps the saved edit, so Recalculate with no answer still taxes the saved total at the order's recorded rates.
+	 *
+	 * @dataProvider provide_service_up_or_down
+	 *
+	 * @param string|int $taxjar How the tax service answers during the REST edit.
+	 */
+	public function test_rest_edit_that_keeps_the_tax_keeps_the_saved_edit( $taxjar ) {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$this->taxjar = $taxjar;
+		$order        = $this->rest_rename_customer( $order );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The rename asks nothing and keeps the tax.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The tax still follows the order before Save.' );
+
+		$this->start_new_request();
+		$this->taxjar = 503;
+		$order        = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+		$this->assertEqualsWithDelta( 53.0, (float) $order->get_total(), 0.001 );
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * @testdox A REST edit whose lookup gets no answer keeps the saved edit, which that edit did not see, so a later Recalculate with no answer still taxes it.
+	 */
+	public function test_unanswered_rest_edit_keeps_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$order = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The REST edit keeps the tax.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The REST edit did not tax the saved $50.' );
+
+		$this->start_new_request();
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ), array( 'postcode' => '80203' ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+	}
+
+	/**
+	 * @testdox A REST edit the tax service answers taxes the order from the answer and forgets the saved edit.
+	 */
+	public function test_answered_rest_edit_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$this->taxjar = 'answer';
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Payment takes the saved edit off the order: a paid order's tax is not calculated again.
+	 */
+	public function test_payment_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+
+		$order->payment_complete();
+
+		$this->assertFalse( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
+
+	/**
 	 * @testdox Save of an unchanged form, and Save on an order with no tax, remember nothing.
 	 */
 	public function test_save_without_a_change_remembers_nothing() {
