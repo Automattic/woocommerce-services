@@ -12,12 +12,13 @@
  *
  * So this only tells the merchant, on the Tax settings screen, and sends them to support.
  * It changes no rate. A row is flagged only when all of these hold: it has no ZIP code or
- * city, it is named the way a lookup names a US tax (county and city, " : ", the tax), and
- * it is at a priority a lookup writes (1 to 4). Its rate does not matter: a lookup's own
- * rows always have a ZIP code or city, and the reused row took the town's rate, 0% only
- * where the town has no such tax. The one exception is a 0% row in the Zero rate class.
- * A row named after the tax alone ("City Tax"), as lookups named them before 3.3.0, is
- * flagged only at 0%. A merchant's own row fails the name test.
+ * city, it is named the way a lookup names a US tax (county and city, " : ", the tax; or,
+ * before 3.2.0, "US-CO-DENVER-DENVER Tax"), and it is at a priority a lookup writes (1 to
+ * 4). Its rate does not matter: a lookup's own rows always have a ZIP code or city, and
+ * the reused row took the town's rate, 0% only where the town has no such tax. The one
+ * exception is a 0% row in the Zero rate class. A row named after the tax alone ("City
+ * Tax"), as lookups named them before 3.3.0, is flagged only at 0%. A merchant's own row
+ * fails the name test.
  *
  * The result is stored, and checked again when a rate row changes, when the rate table is
  * emptied, or after a day. The check reads the rate table only: it makes no tax lookups.
@@ -107,6 +108,10 @@ final class DamagedRatesNotice {
 		add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', array( $this, 'forget' ), 1 );
 		// So does a REST API edit that changes only the ZIP codes or cities.
 		add_action( 'woocommerce_rest_insert_tax', array( $this, 'forget' ) );
+		// Deleting a tax class deletes its rates with no tax rate hook: in Tax options, and over
+		// the REST API, which fires this for a deleted rate or class.
+		add_action( 'woocommerce_update_options_tax', array( $this, 'forget' ) );
+		add_action( 'woocommerce_rest_delete_tax', array( $this, 'forget' ) );
 	}
 
 	/**
@@ -146,7 +151,7 @@ final class DamagedRatesNotice {
 				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
 				WHERE rates.tax_rate_country IN ( 'US', '' )
 				AND rates.tax_rate_priority BETWEEN %d AND %d
-				AND ( rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s )
+				AND ( rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s OR rates.tax_rate_name LIKE %s )
 				AND NOT EXISTS ( SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS locations WHERE locations.tax_rate_id = rates.tax_rate_id )
 				ORDER BY rates.tax_rate_id",
 				min( self::LOOKUP_PRIORITIES ),
@@ -154,17 +159,19 @@ final class DamagedRatesNotice {
 				'%' . $wpdb->esc_like( ' : ' ) . '%',
 				'City %',
 				'County %',
-				'Special %'
+				'Special %',
+				'US-%'
 			),
 			ARRAY_A
 		);
 
 		$rows = array();
+		$tax  = self::tax_word_pattern();
 		foreach ( is_array( $results ) ? $results : array() as $result ) {
 			$name = (string) $result['tax_rate_name'];
 			$zero = 0.0 === (float) $result['tax_rate'];
 
-			if ( ! self::is_lookup_name( $name ) && ! ( $zero && self::is_plain_lookup_name( $name ) ) ) {
+			if ( ! self::is_lookup_name( $name, $tax ) && ! self::is_combined_lookup_name( $name ) && ! ( $zero && self::is_plain_lookup_name( $name, $tax ) ) ) {
 				continue;
 			}
 
@@ -189,30 +196,70 @@ final class DamagedRatesNotice {
 	/**
 	 * Is this the name a lookup gives a US tax's row?
 	 *
-	 * "<COUNTY> <CITY> : <Tax> <word>", where Tax is City, County, Special or State Sales
-	 * (never translated) and the last word is "Tax" in the site's language. Before WOOTAX-274
-	 * County Tax had only the county before " : ", which this also matches. Rows named
-	 * before 3.3.0 have no county or city: see is_plain_lookup_name().
+	 * "<COUNTY> <CITY> : <Tax> Tax", where Tax is City, County, Special or State Sales
+	 * (never translated), and the last word "Tax" may be in the site's language. Before
+	 * WOOTAX-274 County Tax had only the county before " : ", which this also matches. Rows
+	 * named before 3.3.0 have no county or city: see is_plain_lookup_name().
 	 *
 	 * @param string $name Row name.
+	 * @param string $tax  The last word's pattern, from tax_word_pattern().
 	 * @return bool
 	 */
-	private static function is_lookup_name( $name ) {
-		return 1 === preg_match( '/^\S.* : (City|County|Special|State Sales) \S+$/u', $name );
+	private static function is_lookup_name( $name, $tax ) {
+		return 1 === preg_match( '/^\S.* : (City|County|Special|State Sales) ' . $tax . '$/u', $name );
 	}
 
 	/**
 	 * Is this the name a lookup gave a local tax's row before 3.3.0, the tax alone?
 	 *
-	 * "City <word>", "County <word>" or "Special <word>". Lookups still name a row that way
-	 * where TaxJar returns no county or city. "State Sales Tax" is not matched: merchants
-	 * name their own state rate that way.
+	 * "City Tax", "County Tax" or "Special Tax". Lookups still name a row that way where
+	 * TaxJar returns no county or city. "State Sales Tax" is not matched: merchants name
+	 * their own state rate that way.
+	 *
+	 * @param string $name Row name.
+	 * @param string $tax  The last word's pattern, from tax_word_pattern().
+	 * @return bool
+	 */
+	private static function is_plain_lookup_name( $name, $tax ) {
+		return 1 === preg_match( '/^(City|County|Special) ' . $tax . '$/u', $name );
+	}
+
+	/**
+	 * Is this the name a lookup gave its one combined rate's row before 3.2.0?
+	 *
+	 * "US-CO-DENVER-DENVER Tax": country, state, county and city joined by "-", then " Tax",
+	 * never translated.
 	 *
 	 * @param string $name Row name.
 	 * @return bool
 	 */
-	private static function is_plain_lookup_name( $name ) {
-		return 1 === preg_match( '/^(City|County|Special) \S+$/u', $name );
+	private static function is_combined_lookup_name( $name ) {
+		return 1 === preg_match( '/^US-[A-Z]{2}(-.+)? Tax$/u', $name );
+	}
+
+	/**
+	 * The last word of a lookup row's name, "Tax", in English or in the site's or the
+	 * request's language, as a regular expression group.
+	 *
+	 * @return string
+	 */
+	private static function tax_word_pattern() {
+		$words = array( 'Tax', __( 'Tax', 'woocommerce-services' ) );
+
+		// Lookups name rows in the site's language, which an admin's request may not be in.
+		if ( function_exists( 'switch_to_locale' ) && switch_to_locale( get_locale() ) ) {
+			$words[] = __( 'Tax', 'woocommerce-services' );
+			restore_previous_locale();
+		}
+
+		$words = array_map(
+			function ( $word ) {
+				return preg_quote( $word, '/' );
+			},
+			array_unique( $words )
+		);
+
+		return '(' . implode( '|', $words ) . ')';
 	}
 
 	/**
@@ -274,7 +321,8 @@ final class DamagedRatesNotice {
 			return;
 		}
 
-		$listed = array_slice( $rows, 0, self::LISTED_ROWS );
+		// Rows not dismissed first, so a row flagged after a dismiss is always listed.
+		$listed = array_slice( $new_rows + $rows, 0, self::LISTED_ROWS );
 		$more   = count( $rows ) - count( $listed );
 
 		$dismiss_url = wp_nonce_url( add_query_arg( 'action', self::DISMISS_ACTION, admin_url( 'admin-post.php' ) ), self::DISMISS_ACTION );

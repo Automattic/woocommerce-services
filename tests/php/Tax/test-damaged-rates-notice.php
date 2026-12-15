@@ -353,8 +353,82 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : Sales Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : Manual Rate Nullified (Automated Taxes)' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : No Other Tax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : City Surtax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'County Exempt' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'City Exempt' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'County Surtax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'City Surtax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'US Tax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'US-MI Sales Tax' ) );
+		$this->add_rate( array( 'tax_rate_name' => 'US-MI-WAYNE-DETROIT Surtax' ) );
 
 		$this->assertSame( array(), $this->flagged_ids() );
+	}
+
+	/**
+	 * @testdox A name that ends with "Tax" in the site's language is flagged too: lookups name rows in it.
+	 */
+	public function test_flags_a_name_with_the_translated_tax_word() {
+		add_filter(
+			'gettext_woocommerce-services',
+			function ( $translation, $text ) {
+				return 'Tax' === $text ? 'Steuer' : $translation;
+			},
+			10,
+			2
+		);
+
+		$itemized = $this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : City Steuer' ) );
+		$plain    = $this->add_rate( array( 'tax_rate_name' => 'County Steuer' ) );
+		$english  = $this->add_rate( array( 'tax_rate_name' => 'WAYNE DETROIT : County Tax' ) );
+
+		$this->assertSame( array( $itemized, $plain, $english ), $this->flagged_ids() );
+	}
+
+	/**
+	 * Names lookups gave a row before 3.2.0 with one combined rate: country, state, county
+	 * and city joined by "-", then " Tax" (2.8.9, and 3.1.1 "As a single total").
+	 *
+	 * @return array
+	 */
+	public function provide_combined_lookup_names() {
+		return array(
+			'county and city' => array( 'US-CO-DENVER-DENVER Tax', 'CO', '8.8100' ),
+			'two-word city'   => array( 'US-MI-MARQUETTE-ISHPEMING TOWNSHIP Tax', 'MI', '6.0000' ),
+			'county only'     => array( 'US-MI-WAYNE Tax', 'MI', '0.0000' ),
+			'state only'      => array( 'US-MI Tax', 'MI', '6.0000' ),
+		);
+	}
+
+	/**
+	 * @testdox A row with a combined name as lookups wrote it before 3.2.0, with no ZIP code or city, is flagged at any rate.
+	 *
+	 * @dataProvider provide_combined_lookup_names
+	 *
+	 * @param string $name  Row name.
+	 * @param string $state Row state.
+	 * @param string $rate  Row rate.
+	 */
+	public function test_flags_a_state_wide_row_with_a_combined_lookup_name( $name, $state, $rate ) {
+		// Cezary's review: 2.8.9 renamed a Colorado "CO Tax" 2.9% row to "US-CO-DENVER-DENVER Tax" at 8.81%.
+		$id = $this->add_rate(
+			array(
+				'tax_rate_name'  => $name,
+				'tax_rate_state' => $state,
+				'tax_rate'       => $rate,
+			)
+		);
+
+		$scoped = $this->add_rate(
+			array(
+				'tax_rate_name'  => $name,
+				'tax_rate_state' => $state,
+				'tax_rate'       => $rate,
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $scoped, '80202' );
+
+		$this->assertSame( array( $id ), $this->flagged_ids() );
 	}
 
 	/**
@@ -501,6 +575,37 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		// WooCommerce skips _update_tax_rate(), and its hook, when no rate field changed.
 		$request = new WP_REST_Request( 'PUT', '/wc/v3/taxes/' . $id );
 		$request->set_body_params( array( 'postcodes' => array( '48226' ) ) );
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertSame( 200, $response->get_status() );
+
+		$this->assertSame( array(), $this->sut->get_damaged_rows() );
+	}
+
+	/**
+	 * @testdox Deleting a tax class on the Tax settings screen checks again: WooCommerce deletes its rates with no tax rate hook.
+	 */
+	public function test_deleting_a_tax_class_in_tax_options_checks_again() {
+		$class = WC_Tax::create_tax_class( 'Damaged Notice Test' );
+		$this->add_rate( array( 'tax_rate_class' => $class['slug'] ) );
+		$this->assertCount( 1, $this->sut->get_damaged_rows() );
+
+		// What WooCommerce's Tax options save does for a class removed from the list.
+		WC_Tax::delete_tax_class_by( 'slug', $class['slug'] );
+		do_action( 'woocommerce_update_options_tax' );
+
+		$this->assertSame( array(), $this->sut->get_damaged_rows() );
+	}
+
+	/**
+	 * @testdox Deleting a tax class through the REST API checks again.
+	 */
+	public function test_rest_delete_of_a_tax_class_checks_again() {
+		$class = WC_Tax::create_tax_class( 'Damaged Notice Test' );
+		$this->add_rate( array( 'tax_rate_class' => $class['slug'] ) );
+		$this->assertCount( 1, $this->sut->get_damaged_rows() );
+
+		$request = new WP_REST_Request( 'DELETE', '/wc/v3/taxes/classes/' . $class['slug'] );
+		$request->set_param( 'force', true );
 		$response = rest_get_server()->dispatch( $request );
 		$this->assertSame( 200, $response->get_status() );
 
@@ -719,6 +824,23 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$text   = wp_strip_all_tags( $this->render() );
 
 		$this->assertStringContainsString( 'Rate ID ' . $second . ':', $text );
+	}
+
+	/**
+	 * @testdox After dismissing more than 10 rows, a row flagged later is listed first.
+	 */
+	public function test_dismiss_lists_the_newly_flagged_row_first() {
+		for ( $i = 0; $i < 12; $i++ ) {
+			$this->add_rate();
+		}
+		$this->sut->dismiss();
+		$this->assertSame( '', $this->render() );
+
+		$new  = $this->add_rate( array( 'tax_rate_state' => 'OH' ) );
+		$text = wp_strip_all_tags( $this->render() );
+
+		$this->assertStringContainsString( 'Rate ID ' . $new . ':', $text );
+		$this->assertStringContainsString( 'And 3 more.', $text );
 	}
 
 	/**
