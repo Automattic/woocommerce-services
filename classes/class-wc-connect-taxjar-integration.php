@@ -714,8 +714,10 @@ class WC_Connect_TaxJar_Integration {
 	 * request and recalculates nothing, so a later Recalculate cannot tell the change from
 	 * what it posts. A Recalculate whose lookup gets no answer reads it (see
 	 * keep_tax_after_unanswered_recalculation()). It is taken off once the order's tax
-	 * follows what the order holds: after that Recalculate, after any calculation the
-	 * tax service answered, and once the order is paid (see forget_order_tax_base_edits()).
+	 * follows what the order holds: after that Recalculate (see
+	 * forget_order_tax_base_edits()), after any calculation the tax service answered (see
+	 * forget_answered_order_tax_base_edits()), and once the order is paid or shipped (see
+	 * forget_locked_order_tax_base_edits()).
 	 * A calculation that keeps the tax as it was, such as a REST edit that changes nothing
 	 * the tax is based on, or one whose lookup gets no answer, leaves it. Only kept for an
 	 * order with tax lines or the "no tax charged" record: other orders have no tax to keep.
@@ -6005,6 +6007,10 @@ class WC_Connect_TaxJar_Integration {
 		$snapshot['no_tax_charged'] = empty( $snapshot['tax_lines'] ) && $this->order_records_no_tax_charged( $order );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
+		// What the order screen's Add item(s), Save and Update changed in earlier requests,
+		// which base_changes can't see here. See keeps_answered_no_tax().
+		$snapshot['unseen_edits'] = $this->has_order_tax_base_edits( $order );
+
 		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
 
 		// A locked order is not looked up again: its tax stays at what was charged. An order
@@ -8997,12 +9003,17 @@ class WC_Connect_TaxJar_Integration {
 	 * Remember the lines the order screen's Add item(s) added to an order that is not
 	 * locked. It recalculates nothing. See TAX_BASE_EDITS_META_KEY.
 	 *
+	 * The order is read again: WooCommerce read the one it passes before it saved the
+	 * line edits the form sent with Add item(s) (see remember_order_tax_base_edits()), so
+	 * its record is out of date, and saving it would drop those edits.
+	 *
 	 * Hooked to woocommerce_ajax_order_items_added by init().
 	 *
 	 * @param mixed $added_items The added items, keyed by item id.
 	 * @param mixed $order       The order they were added to.
 	 */
 	private function remember_order_items_added( $added_items, $order = null ) {
+		$order = $order instanceof WC_Order && $order->get_id() ? wc_get_order( $order->get_id() ) : null;
 		if ( ! is_array( $added_items ) || ! $this->remembers_order_tax_base_edits( $order ) ) {
 			return;
 		}
@@ -9194,6 +9205,10 @@ class WC_Connect_TaxJar_Integration {
 	 * no tax because the tax service did not answer (decision D-6 on services#3083). An
 	 * item added or changed since did get no tax because of it.
 	 *
+	 * A REST or app edit can't see what the order screen's Add item(s), Save and Update
+	 * changed in earlier requests (Recalculate adds it to base_changes): an order with
+	 * such changes (the snapshot's unseen_edits) is not unchanged.
+	 *
 	 * @param WC_Order $order    The order.
 	 * @param array    $snapshot Its snapshot, with base_changes and address_before.
 	 * @return bool
@@ -9202,7 +9217,21 @@ class WC_Connect_TaxJar_Integration {
 		return $this->order_records_no_tax_charged( $order )
 			&& isset( $snapshot['base_changes'] )
 			&& empty( $snapshot['base_changes']['has_changes'] )
-			&& null === ( $snapshot['address_before'] ?? null );
+			&& null === ( $snapshot['address_before'] ?? null )
+			&& empty( $snapshot['unseen_edits'] );
+	}
+
+	/**
+	 * Whether the order screen's Add item(s), Save or Update changed an order since its
+	 * tax was last calculated. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return bool
+	 */
+	private function has_order_tax_base_edits( WC_Order $order ) {
+		$edits = $this->get_order_tax_base_edits( $order );
+
+		return $edits['items'] || $edits['added'] || null !== $edits['address'];
 	}
 
 	/**

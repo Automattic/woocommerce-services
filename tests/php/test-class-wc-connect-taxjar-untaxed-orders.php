@@ -7,6 +7,9 @@
 
 use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
+use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
+use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use Automattic\WooCommerce\Utilities\OrderUtil;
 
 /**
  * Class WP_Test_WC_Connect_TaxJar_Untaxed_Orders
@@ -92,6 +95,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @var array[] Hook name, callback, priority.
 	 */
 	private $subscriptions_hooks = array();
+
+	/**
+	 * The HPOS setting before use_order_storage() changed it, or null when it did not.
+	 *
+	 * @var string|false|null
+	 */
+	private $hpos_option = null;
 
 	/**
 	 * Load the integration's dependencies.
@@ -201,6 +211,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			WC_Subscriptions_Cart::$calculation_type = 'none';
 		}
 		delete_option( 'woocommerce_feature_fulfillments_enabled' );
+		if ( null !== $this->hpos_option ) {
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $this->hpos_option );
+			$this->hpos_option = null;
+			remove_filter( 'wc_allow_changing_orders_storage_while_sync_is_pending', '__return_true' );
+		}
 		wc_clear_notices();
 		WC()->cart->empty_cart();
 		WC()->session->set( 'order_awaiting_payment', null );
@@ -389,9 +404,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 	/**
 	 * A saved 6% Colorado rate, as an earlier lookup or the merchant leaves in the table.
+	 *
+	 * @return int The rate's id.
 	 */
 	private function save_colorado_rate() {
-		WC_Tax::_insert_tax_rate(
+		return WC_Tax::_insert_tax_rate(
 			array(
 				'tax_rate_country'  => 'US',
 				'tax_rate_state'    => 'CO',
@@ -1344,11 +1361,20 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * stops answering. The saved rows the answer wrote are for this address; without them
 	 * no rate applies. The cached answer is dropped too, as it is after an hour.
 	 *
+	 * @param int $lines Optional: how many $100 lines the order has. Default 1.
 	 * @return WC_Order
 	 */
-	private function taxed_order_in_an_outage() {
-		$order = $this->press_recalculate( $this->admin_order() );
-		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed first.' );
+	private function taxed_order_in_an_outage( $lines = 1 ) {
+		$order = $this->admin_order();
+		if ( 1 < $lines ) {
+			for ( $line = 1; $line < $lines; $line++ ) {
+				$order->add_product( $this->create_product(), 1 );
+			}
+			$order->calculate_totals( false );
+			$order->save();
+		}
+		$order = $this->press_recalculate( $order );
+		$this->assertEqualsWithDelta( 6.0 * $lines, (float) $order->get_total_tax(), 0.001, 'Taxed first.' );
 
 		$this->start_new_request();
 		$this->reset_rate_table();
@@ -1612,16 +1638,21 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 	/**
 	 * Press the order screen's Add item(s) button, in its own request: what
-	 * WC_AJAX::maybe_add_order_item() does to the order. It saves the line and
+	 * WC_AJAX::maybe_add_order_item() does to the order. It reads the order, saves the
+	 * line edits the form sends with it, if any, adds the line to the order it read, and
 	 * recalculates nothing.
 	 *
 	 * @param WC_Order   $order   Order.
 	 * @param WC_Product $product Product to add.
+	 * @param array      $items   Optional: the form's item fields, sent while lines are being edited. See order_screen_form().
 	 * @return int The new line's id.
 	 */
-	private function press_add_items( WC_Order $order, WC_Product $product ) {
+	private function press_add_items( WC_Order $order, WC_Product $product, array $items = array() ) {
 		$this->start_new_request();
-		$order   = wc_get_order( $order->get_id() );
+		$order = wc_get_order( $order->get_id() );
+		if ( $items ) {
+			wc_save_order_items( $order->get_id(), $items );
+		}
 		$item_id = $order->add_product( $product, 1, array( 'order' => $order ) );
 		do_action( 'woocommerce_ajax_order_items_added', array( $item_id => $order->get_item( $item_id ) ), $order );
 		$this->start_new_request();
@@ -1767,6 +1798,102 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Where orders are stored: in the HPOS tables, or in the posts tables.
+	 *
+	 * @return array
+	 */
+	public function provide_order_storage() {
+		return array(
+			'HPOS on'  => array( true ),
+			'HPOS off' => array( false ),
+		);
+	}
+
+	/**
+	 * Store orders in the HPOS tables or in the posts tables for this test; tear_down()
+	 * restores the setting.
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	private function use_order_storage( $hpos ) {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() !== $hpos ) {
+			$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+			if ( ! $synchronizer->check_orders_table_exists() ) {
+				$synchronizer->create_database_tables();
+			}
+
+			// Earlier tests' orders are not synced to the other tables: this one makes its own.
+			add_filter( 'wc_allow_changing_orders_storage_while_sync_is_pending', '__return_true' );
+			$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $hpos ? 'yes' : 'no' );
+		}
+
+		$this->assertSame( $hpos, OrderUtil::custom_orders_table_usage_is_enabled() );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Add item(s) was pressed while a line was being edited taxes both the edited line and the added one at the order's recorded rates.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_add_items_with_an_unsaved_line_edit_taxes_both( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+
+		// The $100 line is set to $40 in the editor, not saved: Add item(s) sends it along.
+		$new_id = $this->press_add_items( $order, $this->create_50_product(), $this->order_screen_form( $order, array( $item_id => array( 'total' => '40' ) ) ) );
+		$order  = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Add item(s) recalculates nothing.' );
+		$this->assertCount( 1, $order->get_meta( '_wc_connect_taxjar_tax_base_edits', false ), 'One record of the edits.' );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 2.4, (float) $order->get_item( $item_id )->get_total_tax(), 0.001, '6% on the edited $40.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $new_id )->get_total_tax(), 0.001, '6% on the added $50.' );
+		$this->assertEqualsWithDelta( 5.4, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 95.4, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $this->notes( $order )[0] );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edits are taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save on one line, then Add item(s) while another line was being edited, taxes all three changes at the order's recorded rates.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_then_add_items_with_an_unsaved_line_edit_taxes_all_changes( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order    = $this->taxed_order_in_an_outage( 2 );
+		$item_ids = array_keys( $order->get_items() );
+		$first_id = $item_ids[0];
+		$next_id  = $item_ids[1];
+
+		$order  = $this->press_save( $order, $this->order_screen_form( $order, array( $first_id => array( 'total' => '50' ) ) ) );
+		$new_id = $this->press_add_items( $order, $this->create_50_product(), $this->order_screen_form( $order, array( $next_id => array( 'total' => '40' ) ) ) );
+		$order  = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'Save and Add item(s) recalculate nothing.' );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $first_id )->get_total_tax(), 0.001, '6% on the saved $50.' );
+		$this->assertEqualsWithDelta( 2.4, (float) $order->get_item( $next_id )->get_total_tax(), 0.001, '6% on the edited $40.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $new_id )->get_total_tax(), 0.001, '6% on the added $50.' );
+		$this->assertEqualsWithDelta( 8.4, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 148.4, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+	}
+
+	/**
 	 * @testdox Recalculate with no answer after the address was saved with Update keeps the tax and says it was not updated for the new address.
 	 */
 	public function test_recalculate_without_an_answer_after_an_address_saved_with_update_says_so() {
@@ -1795,6 +1922,26 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->press_recalculate( wc_get_order( $order->get_id() ), $this->order_screen_form( wc_get_order( $order->get_id() ) ) );
 
 		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Add item(s) on an order TaxJar answered with no tax: the added line got no tax because of the outage, so it is noted untaxed, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_add_items_on_an_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->rest_create() );
+		// Recalculate during the outage marks it, so the next edit asks again.
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+		$this->press_add_items( $order, $this->create_50_product() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The REST edit did not tax the added line.' );
 	}
 
 	/**
@@ -1909,6 +2056,80 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order->payment_complete();
 
 		$this->assertFalse( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
+
+	/**
+	 * @testdox A lookup with no answer after an answer in the same request keeps an edit saved between them, which no answer has taxed.
+	 */
+	public function test_unanswered_lookup_after_an_answer_in_one_request_keeps_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+
+		// One request, as an integration that saves the order more than once: an edit the
+		// tax service answers, the line saved at $50, then an edit whose lookup gets no answer.
+		$this->taxjar = 'answer';
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Nothing saved yet.' );
+		wc_save_order_items( $order->get_id(), $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Save remembers the edit.' );
+		$this->taxjar = 503;
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80202' ) ) );
+
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The last lookup got no answer.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'No answer taxed the saved $50.' );
+
+		// Still in the outage, with no rows the answer saved.
+		$this->start_new_request();
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+	}
+
+	/**
+	 * @testdox A calculation that taxes the order's lines from an answer of the same request, as the Store API does from the cart's lookup, forgets the saved edit.
+	 */
+	public function test_answer_applied_to_the_lines_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Save remembers the edit.' );
+
+		// This request's answer, for the line's product, applied to the order's line.
+		$rate_id  = $this->save_colorado_rate();
+		$property = new ReflectionProperty( $this->integration, 'response_rate_ids' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array( $item->get_product_id() . '-0' => array( $rate_id ) ) );
+		$lookups = $this->lookups;
+
+		$order = wc_get_order( $order->get_id() );
+		$order->calculate_totals( true );
+		$order = wc_get_order( $order->get_id() );
+
+		$this->assertSame( $lookups, $this->lookups, 'Nothing else was asked.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50, from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Shipping an unpaid order takes the saved edit off at its next save: a shipped order's tax is not calculated again.
+	 */
+	public function test_shipping_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+
+		$this->ship( $order );
+		$order = wc_get_order( $order->get_id() );
+		$order->set_customer_note( 'Leave it at the door.' );
+		$order->save();
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertNull( $order->get_date_paid(), 'Not paid.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
 	}
 
 	/**
