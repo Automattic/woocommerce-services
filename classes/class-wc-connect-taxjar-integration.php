@@ -650,6 +650,13 @@ class WC_Connect_TaxJar_Integration {
 	private $defer_backup_turned_on_before_tos = false;
 
 	/**
+	 * Whether this request holds the database lock of the backup of rates.
+	 *
+	 * @var bool
+	 */
+	private $holds_backup_lock = false;
+
+	/**
 	 * Returned by lookup_order_taxes() when it failed because the order's address
 	 * cannot be sent to TaxJar, as opposed to TaxJar failing to answer.
 	 */
@@ -5737,7 +5744,71 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$this->backup_existing_tax_rates();
+		// Another request is backing up the rates right now. Reading them while it clears them
+		// would write a broken CSV, so this request leaves the note instead: the next request
+		// backs up what that one left, if anything.
+		if ( ! $this->lock_backup() ) {
+			$this->note_backup_pending();
+			return;
+		}
+
+		try {
+			$this->backup_existing_tax_rates();
+		} finally {
+			$this->unlock_backup();
+		}
+	}
+
+	/**
+	 * Take the database lock of the backup of rates, without waiting for it.
+	 *
+	 * Requests that start together can all find the rates still to back up. A request that
+	 * read the rates before another one cleared them, and their postcodes and cities after,
+	 * would write a CSV that charges each rate across its whole state, so only the request that
+	 * holds this lock backs up and clears the rates.
+	 *
+	 * @return bool False when another request holds the lock. True when this request holds it,
+	 *              or when the database cannot take it: then the backup runs as before.
+	 */
+	private function lock_backup() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A database lock, held across requests; nothing to cache.
+		$locked = (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, 0 )', $this->get_backup_lock_name() ) );
+		if ( '0' === $locked ) {
+			return false;
+		}
+
+		$this->holds_backup_lock = '1' === $locked;
+
+		return true;
+	}
+
+	/**
+	 * Release the database lock of the backup of rates, if this request holds it.
+	 */
+	private function unlock_backup() {
+		global $wpdb;
+
+		if ( ! $this->holds_backup_lock ) {
+			return;
+		}
+
+		$this->holds_backup_lock = false;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Releases the database lock taken in lock_backup().
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $this->get_backup_lock_name() ) );
+	}
+
+	/**
+	 * Name of the database lock of the backup of rates. Database locks are shared by every
+	 * database on the server, so the name holds this site's database and table prefix.
+	 *
+	 * @return string
+	 */
+	private function get_backup_lock_name() {
+		global $wpdb;
+
+		return 'wc_connect_tax_backup_' . md5( ( defined( 'DB_NAME' ) ? (string) DB_NAME : '' ) . '|' . $wpdb->prefix );
 	}
 
 	/**
@@ -5780,12 +5851,37 @@ class WC_Connect_TaxJar_Integration {
 	 * backup cannot be written, the rates are kept, the failure is logged, and the backup is tried
 	 * again an hour later. The retry writes the whole table to the CSV but clears only the rates
 	 * that were there at the failed try.
+	 *
+	 * Only one request at a time backs up. A request that finds another one backing up leaves
+	 * the note to the next request.
 	 */
 	private function back_up_rates_turned_on_before_tos() {
 		// The note is autoloaded while it exists, so on a store without it this reads nothing
 		// from the database. get_option() would query for the missing option on every request.
 		$alloptions = wp_load_alloptions();
 		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) || $this->defer_backup_turned_on_before_tos ) {
+			return;
+		}
+
+		if ( ! $this->lock_backup() ) {
+			return;
+		}
+
+		try {
+			$this->back_up_noted_rates();
+		} finally {
+			$this->unlock_backup();
+		}
+	}
+
+	/**
+	 * Back up and clear the rates of the note, while this request holds the lock of the backup.
+	 */
+	private function back_up_noted_rates() {
+		// Another request may have backed up and dropped the note since this one read its options.
+		wp_cache_delete( 'alloptions', 'options' );
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
 			return;
 		}
 

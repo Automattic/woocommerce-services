@@ -82,6 +82,34 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	private $rate_added_after_clear = false;
 
 	/**
+	 * The request run_requests_together() runs inside the first one, until it starts.
+	 *
+	 * @var callable|null
+	 */
+	private $second_request;
+
+	/**
+	 * The first request's query that starts the second request.
+	 *
+	 * @var string
+	 */
+	private $second_request_starts_at = '';
+
+	/**
+	 * Whether the second request of run_requests_together() is running.
+	 *
+	 * @var bool
+	 */
+	private $in_second_request = false;
+
+	/**
+	 * The second request's own database connection, for its database locks.
+	 *
+	 * @var wpdb|null
+	 */
+	private $second_session;
+
+	/**
 	 * Load the classes under test.
 	 */
 	public static function set_up_before_class() {
@@ -149,6 +177,11 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		if ( $this->not_a_folder ) {
 			wp_delete_file( $this->not_a_folder );
 			$this->not_a_folder = null;
+		}
+
+		if ( $this->second_session ) {
+			$this->second_session->close();
+			$this->second_session = null;
 		}
 
 		parent::tear_down();
@@ -476,7 +509,9 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	 * @param WC_Connect_Logger|null $logger Logger.
 	 */
 	private function init_integration_without_writable_uploads( $logger = null ) {
-		$this->not_a_folder = wp_tempnam( 'wcs-not-a-folder' );
+		if ( ! $this->not_a_folder ) {
+			$this->not_a_folder = wp_tempnam( 'wcs-not-a-folder' );
+		}
 		add_filter( 'upload_dir', array( $this, 'uploads_in_a_file' ) );
 		set_error_handler( '__return_true', E_WARNING ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler
 		try {
@@ -1106,5 +1141,206 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 			)
 		);
 		$this->assertSame( array(), $ca_rates, 'The CA rate must be cleared.' );
+	}
+
+	/**
+	 * Give the store's rate postcodes, so a backup that loses them shows.
+	 */
+	private function add_postcodes_to_the_manual_rate() {
+		$this->clear_rates();
+		WC_Tax::_update_tax_rate_postcodes( $this->add_manual_rate(), '90210; 90211' );
+	}
+
+	/**
+	 * Run a request, and inside it, at its first query that matches the given pattern, run a
+	 * second request whole, as two requests that start together do: both read their options
+	 * before either backs up.
+	 *
+	 * @param callable $first     The first request.
+	 * @param callable $second    The second request.
+	 * @param string   $starts_at Pattern of the first request's query that starts the second.
+	 */
+	private function run_requests_together( callable $first, callable $second, $starts_at ) {
+		$this->second_request           = $second;
+		$this->second_request_starts_at = $starts_at;
+		add_filter( 'query', array( $this, 'lock_queries_of_second_request_on_its_own_session' ), 7 );
+		add_filter( 'query', array( $this, 'run_second_request' ), 8 );
+		try {
+			$first();
+		} finally {
+			remove_filter( 'query', array( $this, 'run_second_request' ), 8 );
+			remove_filter( 'query', array( $this, 'lock_queries_of_second_request_on_its_own_session' ), 7 );
+		}
+
+		$this->assertNull( $this->second_request, 'Precondition: the second request must have run inside the first.' );
+	}
+
+	/**
+	 * Run the second request of run_requests_together() at the first request's query that
+	 * starts it.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function run_second_request( $query ) {
+		if ( $this->second_request && ! $this->in_second_request && preg_match( $this->second_request_starts_at, $query ) ) {
+			$request              = $this->second_request;
+			$this->second_request = null;
+
+			$this->in_second_request = true;
+			try {
+				$request();
+			} finally {
+				$this->in_second_request = false;
+			}
+		}
+
+		return $query;
+	}
+
+	/**
+	 * Database locks belong to a connection, and each request has its own. The second request
+	 * of run_requests_together() runs on this test's connection, so its lock queries run on a
+	 * connection of its own.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function lock_queries_of_second_request_on_its_own_session( $query ) {
+		if ( ! $this->in_second_request || ! preg_match( '/^\s*SELECT\s+(GET_LOCK|RELEASE_LOCK|IS_FREE_LOCK)\s*\(/i', $query ) ) {
+			return $query;
+		}
+
+		if ( ! $this->second_session ) {
+			$this->second_session = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		}
+
+		// The second connection's own query runs through this filter too.
+		$this->in_second_request = false;
+		try {
+			$result = $this->second_session->get_var( $query ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The query was prepared by the code under test.
+		} finally {
+			$this->in_second_request = true;
+		}
+
+		return null === $result ? 'SELECT NULL' : 'SELECT ' . (int) $result;
+	}
+
+	/**
+	 * Assert that there is one backup and that it holds the manual rate with its postcodes.
+	 *
+	 * @param string $message Message.
+	 */
+	private function assert_one_full_backup( $message ) {
+		$this->assertCount( 1, $this->backups(), $message . ' There must be one backup.' );
+		$csv = file_get_contents( $this->backups()[0] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		$this->assertStringContainsString( 'Manual CA', $csv, $message . ' The backup must hold the rate.' );
+		$this->assertStringContainsString( '90210; 90211', $csv, $message . ' The backup must hold the rate\'s postcodes.' );
+	}
+
+	/**
+	 * Two requests that start together both find the note. One backs up and clears the rates,
+	 * and the other does not back them up again: reading the rates before the first request
+	 * cleared them and their postcodes after, it would write a CSV that charges the rate
+	 * statewide, over the first one when both land in the same second.
+	 */
+	public function test_two_requests_that_find_the_note_together_leave_one_full_backup() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->add_postcodes_to_the_manual_rate();
+
+		$this->run_requests_together(
+			function () {
+				$this->init_integration();
+			},
+			function () {
+				$this->init_integration();
+			},
+			"/location_type='postcode'/"
+		);
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
+		$this->assert_one_full_backup( 'Two requests together.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * The old setup wizard's choice on two requests that start together: both turn automated
+	 * taxes on, and the rates are backed up once, with their postcodes.
+	 */
+	public function test_setup_wizard_choice_on_two_requests_together_leaves_one_full_backup() {
+		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+		$this->add_postcodes_to_the_manual_rate();
+
+		$this->run_requests_together(
+			function () {
+				$this->init_integration();
+			},
+			function () {
+				$this->init_integration();
+			},
+			"/location_type='postcode'/"
+		);
+
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the wizard choice must turn automated taxes on.' );
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
+		$this->assert_one_full_backup( 'Two requests together.' );
+
+		$this->init_integration();
+
+		$this->assert_one_full_backup( 'The next request.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'No note must be left.' );
+	}
+
+	/**
+	 * A request that found the note, but backs up only after another request has backed up and
+	 * dropped it, does not back up again. A rate a tax lookup saved in between stays, and the
+	 * first CSV is not replaced by one that holds only that rate.
+	 */
+	public function test_request_that_found_the_note_before_another_backed_up_does_not_back_up_again() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->add_postcodes_to_the_manual_rate();
+
+		$this->run_requests_together(
+			function () {
+				$this->init_integration();
+			},
+			function () {
+				$this->init_integration();
+				$this->assertSame( 0, $this->count_rates(), 'Precondition: the other request must back up and clear the rates.' );
+				$this->add_manual_rate();
+			},
+			'/GET_LOCK/'
+		);
+
+		$this->assertSame( 1, $this->count_rates(), 'The rate saved after the backup must stay.' );
+		$this->assert_one_full_backup( 'After the other request backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
+	}
+
+	/**
+	 * A retry an hour after a failed backup that cannot write the CSV either keeps the rates,
+	 * logs the failure and keeps the note with the rates of the first failed try.
+	 */
+	public function test_retry_that_cannot_write_the_backup_keeps_the_rates() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->init_integration_without_writable_uploads();
+		$note = get_option( self::BACKUP_PENDING );
+		$this->assertIsArray( $note, 'Precondition: the first try must fail.' );
+		$this->assertArrayHasKey( 'max_rate_id', $note, 'Precondition: the note must hold the rates of the failed try.' );
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be backed up' ), 'WCS Tax', true );
+		$this->init_integration_without_writable_uploads( $logger );
+
+		$this->assertSame( 1, $this->count_rates(), 'Without a backup the retry must keep the rates.' );
+		$this->assertCount( 0, $this->backups() );
+		$retry_note = get_option( self::BACKUP_PENDING );
+		$this->assertIsArray( $retry_note, 'The note must stay, so the backup is tried again.' );
+		$this->assertGreaterThan( time() - MINUTE_IN_SECONDS, $retry_note['failed_at'], 'The next try must wait an hour from this one.' );
+		$this->assertSame( $note['max_rate_id'], $retry_note['max_rate_id'], 'The note must keep the rates of the first failed try.' );
 	}
 }
