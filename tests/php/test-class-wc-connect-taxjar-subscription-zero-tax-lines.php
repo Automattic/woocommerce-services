@@ -1359,7 +1359,9 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 			$this->assertSame( array( 'County Tax: 2.00', 'County Tax: 6.40', 'State Tax: 6.40' ), self::tax_lines( $order ) );
 			$this->assertSame( '224.80', $order->get_total() );
 			foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
-				$this->assertNotContains( $fixture['clothing']['state'], self::entry_rate_ids( $item )['total'], $item->get_name() . ' has no entry under the removed line' );
+				$entry_rate_ids = self::entry_rate_ids( $item );
+				$this->assertNotContains( $fixture['clothing']['state'], $entry_rate_ids['total'], $item->get_name() . ' has no total entry under the removed line' );
+				$this->assertNotContains( $fixture['clothing']['state'], $entry_rate_ids['subtotal'], $item->get_name() . ' has no subtotal entry under the removed line' );
 			}
 		}
 		$this->assertSame( 0, $this->lookups, 'No TaxJar request' );
@@ -1401,5 +1403,73 @@ class WP_Test_WC_Connect_TaxJar_Subscription_Zero_Tax_Lines extends WC_Unit_Test
 		$notes = $this->correction_notes( $subscription );
 		$this->assertCount( 1, $notes );
 		$this->assertStringContainsString( 'Removed tax lines that charged no tax from this subscription: City Tax (4.875%), State Tax (4%).', $notes[0] );
+	}
+
+	/**
+	 * @testdox An Albany subscription whose T-shirt has a $0 entry under the clothing class's State Tax row and whose Flat rate has one under the standard class's, with the same label: both lines stay, and the note names State Tax (4%) once, with both items.
+	 */
+	public function test_note_names_a_label_of_two_rows_once_for_the_entries_it_removed() {
+		$standard     = $this->lookup_rows( 'albany', '' );
+		$clothing     = $this->lookup_rows( 'albany' );
+		$subscription = $this->existing_subscription(
+			'albany',
+			array(
+				array(
+					'name'  => 'Box',
+					'price' => 150,
+					'class' => '',
+					'taxes' => array(
+						$standard['county'] => 6,
+						$standard['state']  => 6,
+					),
+				),
+				array(
+					'name'  => 'Coat',
+					'price' => 150,
+					'taxes' => array(
+						$clothing['county'] => 6,
+						$clothing['state']  => 6,
+					),
+				),
+				array(
+					'name'  => 'T-shirt',
+					'price' => 50,
+					'taxes' => array(
+						$clothing['county'] => 2,
+						$clothing['state']  => 0,
+					),
+				),
+			),
+			array(
+				'total' => 10,
+				'taxes' => array(
+					$standard['county'] => 0.4,
+					$standard['state']  => 0,
+				),
+			)
+		);
+		$this->assertSame( '386.40', $subscription->get_total() );
+
+		$this->start_new_request();
+		$renewal = $this->renew( $subscription );
+
+		$subscription = wc_get_order( $subscription->get_id() );
+		foreach ( array( $subscription, $renewal ) as $order ) {
+			$this->assertSame( array( 'County Tax: 6.40', 'County Tax: 8.00', 'State Tax: 6.00', 'State Tax: 6.00' ), self::tax_lines( $order ), 'Both State Tax lines stay' );
+			$this->assertSame( '386.40', $order->get_total() );
+			foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
+				if ( in_array( $item->get_name(), array( 'T-shirt', 'Flat rate' ), true ) ) {
+					$this->assertNotContains( $clothing['state'], self::entry_rate_ids( $item )['total'], $item->get_name() . ' has no clothing State entry' );
+					$this->assertNotContains( $standard['state'], self::entry_rate_ids( $item )['total'], $item->get_name() . ' has no standard State entry' );
+				}
+			}
+		}
+
+		$notes = $this->correction_notes( $subscription );
+		$this->assertCount( 1, $notes );
+		$this->assertSame( 1, substr_count( $notes[0], 'Removed State Tax (4%)' ), 'One sentence for the label: ' . $notes[0] );
+		$this->assertStringContainsString( 'Removed State Tax (4%) from the items it charged no tax on: T-shirt, Flat rate.', $notes[0] );
+		$this->assertStringNotContainsString( 'Removed tax lines', $notes[0] );
+		$this->assertSame( 0, $this->lookups, 'No TaxJar request' );
 	}
 }
