@@ -756,6 +756,15 @@ class WC_Connect_TaxJar_Integration {
 	private $adding_tax_area_rates = false;
 
 	/**
+	 * The tax area set the current lookup saves its rows at, from with_tax_area() until
+	 * they are saved. Its own reads of the set keep the set's rows, see add_tax_area_rates().
+	 * Static: the instance hooked to woocommerce_find_rates need not be the one saving.
+	 *
+	 * @var string|null
+	 */
+	private static $saving_tax_area_set = null;
+
+	/**
 	 * WooCommerce's after-calculate-taxes hook for each order item type.
 	 */
 	private const ORDER_ITEM_TAX_HOOKS = array(
@@ -1063,7 +1072,8 @@ class WC_Connect_TaxJar_Integration {
 
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
 		// Rates saved by tax area (off by default, see is_saving_rates_by_tax_area()): an
-		// address the table taxes gets the rows of the tax area it was matched to.
+		// address the table taxes gets the rows of the tax area it was matched to, and no
+		// other set's rows, also after the filter is turned off.
 		add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
 		add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
 		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
@@ -4104,6 +4114,7 @@ class WC_Connect_TaxJar_Integration {
 			$taxes['shipping_answer'] = $this->get_shipping_answer( $taxes, $location, $taxjar_taxes->breakdown->shipping ?? null );
 
 			// The rows are saved: another lookup in the tax area can pick its set now.
+			self::$saving_tax_area_set = null;
 			if ( null !== $this->tax_area_lookup ) {
 				$this->tax_area_lookup->unlock();
 			}
@@ -5366,6 +5377,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @return array The location, with the tax area's variant to save at when there is one.
 	 */
 	private function with_tax_area( array $location, $to_country, array $jurisdictions, array $taxes, $taxjar_taxes ) {
+		self::$saving_tax_area_set = null;
+
 		if ( 'US' !== $to_country || ! $this->is_saving_rates_by_tax_area() ) {
 			return $location;
 		}
@@ -5406,6 +5419,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->_log( ':: Saving Rates At Tax Area ' . $label . ' ::' );
 
 		$location[ self::TAX_AREA_LOCATION_KEY ] = $label;
+		self::$saving_tax_area_set               = $label;
 
 		return $location;
 	}
@@ -5473,17 +5487,24 @@ class WC_Connect_TaxJar_Integration {
 				return $this->get_current_lookup_origin();
 			},
 			function ( $state, $area, $label, $tax_class, $priorities, $dry_run ) {
-				return $this->shadow_unscoped_rates_above_components(
-					array(
-						'to_country'                => 'US',
-						'to_state'                  => (string) $state,
-						self::TAX_AREA_LOCATION_KEY => (string) $label,
-					),
-					(string) $tax_class,
-					array_map( 'intval', (array) $priorities ),
-					array( 'county' => (string) $area ),
-					(bool) $dry_run
-				);
+				// It reads the set's own rows, as a lookup saving the set does.
+				$saving                    = self::$saving_tax_area_set;
+				self::$saving_tax_area_set = TaxAreaRates::location( (string) $label );
+				try {
+					return $this->shadow_unscoped_rates_above_components(
+						array(
+							'to_country'                => 'US',
+							'to_state'                  => (string) $state,
+							self::TAX_AREA_LOCATION_KEY => (string) $label,
+						),
+						(string) $tax_class,
+						array_map( 'intval', (array) $priorities ),
+						array( 'county' => (string) $area ),
+						(bool) $dry_run
+					);
+				} finally {
+					self::$saving_tax_area_set = $saving;
+				}
 			},
 			static function () {
 				return self::get_rate_name_words()['alternate'];
@@ -5503,12 +5524,19 @@ class WC_Connect_TaxJar_Integration {
 	 * row WooCommerce matched stays: a merchant's state-wide rate, or one limited to a ZIP
 	 * list, a wildcard or a city, at the other priorities.
 	 *
+	 * A set is limited to its label as a City, which a customer can type (a county alone,
+	 * MONTEZUMA, is also a town), so WooCommerce matches its rows for addresses it is not
+	 * theirs. Those rows are taken out for every address, also with the filter turned off
+	 * after it was on, and at their priorities the address gets the row WooCommerce
+	 * matches without them (see without_other_sets()). Only a lookup reading the set it
+	 * saves keeps them.
+	 *
 	 * The location is not changed: the address WooCommerce taxes, and the one sent to
-	 * TaxJar, stay as typed. An address no lookup matched keeps what WooCommerce matched,
-	 * less the rows of any set: a set is limited to its label as a City, which a customer
-	 * can type (a county alone, MONTEZUMA, is also a town). From WooCommerce 11.3.1, which
-	 * matches a ZIP+4 to rows limited to its 5-digit ZIP, a ZIP+4 no lookup matched gets
-	 * the set of its plain ZIP in the same city, as the plain ZIP's rows taxed it before.
+	 * TaxJar, stay as typed. An address no lookup matched keeps what WooCommerce matched
+	 * without the sets. From WooCommerce 11.3.1, which matches a ZIP+4 to rows limited to
+	 * its 5-digit ZIP, a ZIP+4 no lookup matched gets the set of its plain ZIP in the same
+	 * city, as the plain ZIP's rows taxed it before. With the filter off, no address gets
+	 * a set's rows.
 	 *
 	 * @internal Hooked to woocommerce_find_rates.
 	 *
@@ -5517,7 +5545,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @return mixed
 	 */
 	public function add_tax_area_rates( $matched_tax_rates, $args = array() ) {
-		if ( $this->adding_tax_area_rates || ! is_array( $matched_tax_rates ) || ! is_array( $args ) || ! $this->is_saving_rates_by_tax_area() ) {
+		if ( $this->adding_tax_area_rates || ! is_array( $matched_tax_rates ) || ! is_array( $args ) ) {
 			return $matched_tax_rates;
 		}
 
@@ -5530,17 +5558,17 @@ class WC_Connect_TaxJar_Integration {
 			return $matched_tax_rates;
 		}
 
+		$by_tax_area = $this->is_saving_rates_by_tax_area();
+
 		$this->adding_tax_area_rates = true;
 		try {
-			// A set's rows are limited to its label as a City, so WooCommerce matches them
-			// for anyone who types that label as their city: a county alone (MONTEZUMA) is
-			// often a town too. Only the addresses matched to the set use them. A read with
-			// no postcode and the label as its city is a lookup reading its own set.
-			$own_set = '' === $address->postcode() ? TaxAreaRates::location( $address->city() ) : null;
-			foreach ( $this->get_tax_area_sets_of_rows( array_keys( $matched_tax_rates ) ) as $rate_id => $label ) {
-				if ( $label !== $own_set ) {
-					unset( $matched_tax_rates[ $rate_id ] );
-				}
+			// A lookup reads the set it saves with no postcode and the set's label as the city.
+			$own_set = $by_tax_area && null !== self::$saving_tax_area_set && '' === $address->postcode() && TaxAreaRates::location( $address->city() ) === self::$saving_tax_area_set ? self::$saving_tax_area_set : null;
+
+			$matched_tax_rates = $this->without_other_sets( $matched_tax_rates, $args, $address, $own_set );
+
+			if ( ! $by_tax_area ) {
+				return $matched_tax_rates;
 			}
 
 			$entry = $this->get_tax_area_lookup()->get( $address ) ?? $this->get_tax_area_of_plain_zip( $address );
@@ -5573,6 +5601,205 @@ class WC_Connect_TaxJar_Integration {
 		} finally {
 			$this->adding_tax_area_rates = false;
 		}
+	}
+
+	/**
+	 * The rates WooCommerce matched for an address, without the rows of tax area sets other than its own read.
+	 *
+	 * WooCommerce keeps one row per priority, the most specific, then the oldest. A set's
+	 * row, limited to a City only, ties with a row limited to the typed postcode and city,
+	 * so an older set row stands in front of the address's own row at its priority (State
+	 * Sales Tax for Montezuma, CO 80435 behind the rural MONTEZUMA set). Taking the set's
+	 * row out alone would leave the priority empty. So at each priority a set's row is
+	 * taken out at, the row WooCommerce matches without the sets' rows goes in (see
+	 * find_rates_without_sets()).
+	 *
+	 * Only a row named after a tax area that the typed city is one of the labels of can be
+	 * a set's, so the rate table is read only when one was matched: never for an address
+	 * whose city is not a set's label.
+	 *
+	 * @param array       $matched_tax_rates Rates WooCommerce matched, by rate id, lowest priority first.
+	 * @param array       $args              The location and tax class they were matched for, as WooCommerce got them.
+	 * @param Address     $address           The typed address.
+	 * @param string|null $own_set           The set a lookup reads its own rows of, if any.
+	 * @return array
+	 */
+	private function without_other_sets( array $matched_tax_rates, array $args, Address $address, $own_set ) {
+		$city = TaxAreaRates::location( $address->city() );
+		if ( '' === $city ) {
+			return $matched_tax_rates;
+		}
+
+		$candidates = array();
+		foreach ( $matched_tax_rates as $rate_id => $rate ) {
+			$name      = is_array( $rate ) && isset( $rate['label'] ) && is_scalar( $rate['label'] ) ? (string) $rate['label'] : '';
+			$separator = strpos( $name, ' : ' );
+			if ( false !== $separator && 0 < $separator && TaxAreaRates::is_label( substr( $name, 0, $separator ), $city ) ) {
+				$candidates[] = $rate_id;
+			}
+		}
+		if ( empty( $candidates ) ) {
+			return $matched_tax_rates;
+		}
+
+		$priorities = $this->get_tax_rate_priorities( array_keys( $matched_tax_rates ) );
+
+		$freed = array();
+		foreach ( $this->get_tax_area_sets_of_rows( $candidates ) as $rate_id => $label ) {
+			if ( $label !== $own_set && isset( $priorities[ $rate_id ] ) ) {
+				$freed[] = $priorities[ $rate_id ];
+				unset( $matched_tax_rates[ $rate_id ], $priorities[ $rate_id ] );
+			}
+		}
+		if ( empty( $freed ) ) {
+			return $matched_tax_rates;
+		}
+
+		$by_priority = array();
+		foreach ( $priorities as $rate_id => $priority ) {
+			$by_priority[ $priority ] = array( $rate_id => $matched_tax_rates[ $rate_id ] );
+		}
+		foreach ( $this->find_rates_without_sets( $args, $freed, $own_set ) as $priority => $row ) {
+			$by_priority[ $priority ] = $row;
+		}
+		ksort( $by_priority );
+
+		$rates = array();
+		foreach ( $by_priority as $row ) {
+			$rates += $row;
+		}
+
+		return $rates;
+	}
+
+	/**
+	 * The row WooCommerce matches for a location at each of some priorities when the rows
+	 * of tax area sets are left out, as `WC_Tax::find_rates()` gives it.
+	 *
+	 * The same match as WooCommerce's (`WC_Tax::get_matched_tax_rates()`, unchanged from
+	 * 9.x to 11.4): country and state, or blank; a postcode, ZIP wildcard or range with the
+	 * city or no city; the city with no postcode; or no location. Rows are ranked as
+	 * WooCommerce ranks them: country, then state, then the most postcodes, then the most
+	 * cities, then the oldest.
+	 *
+	 * @param array       $args       The location and tax class, as WooCommerce got them.
+	 * @param int[]       $priorities Priorities.
+	 * @param string|null $own_set    A set whose rows are not left out, if any.
+	 * @return array<int, array> Priority => array( rate id => rate ), for the priorities a row matches at.
+	 */
+	private function find_rates_without_sets( array $args, array $priorities, $own_set ) {
+		global $wpdb;
+
+		$field     = static function ( $key ) use ( $args ) {
+			return isset( $args[ $key ] ) && is_scalar( $args[ $key ] ) ? (string) $args[ $key ] : '';
+		};
+		$country   = strtoupper( $field( 'country' ) );
+		$state     = strtoupper( $field( 'state' ) );
+		$city      = strtoupper( $field( 'city' ) );
+		$postcode  = wc_normalize_postcode( wc_clean( $field( 'postcode' ) ) );
+		$tax_class = sanitize_title( $field( 'tax_class' ) );
+
+		$priorities = array_values( array_unique( array_map( 'intval', $priorities ) ) );
+		sort( $priorities );
+
+		$cache_key = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_rates_without_sets_' . md5( wp_json_encode( array( $country, $state, $city, $postcode, $tax_class, $priorities, $own_set ) ) );
+		$found     = wp_cache_get( $cache_key, 'taxes' );
+		if ( is_array( $found ) ) {
+			return $found;
+		}
+
+		// The postcodes a row can be limited to and match, as WooCommerce finds them.
+		$postcode_search = wc_get_wildcard_postcodes( $postcode, $country );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WooCommerce's own range lookup; cached above.
+		$postcode_ranges = $wpdb->get_results( "SELECT tax_rate_id, location_code FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE location_type = 'postcode' AND location_code LIKE '%...%'" );
+		if ( $postcode_ranges ) {
+			foreach ( wc_postcode_location_matcher( $postcode, $postcode_ranges, 'tax_rate_id', 'location_code', $country ) as $matched_postcodes ) {
+				$postcode_search = array_merge( $postcode_search, $matched_postcodes );
+			}
+		}
+		$postcode_search = array_values( array_unique( array_map( 'strval', $postcode_search ) ) );
+		if ( empty( $postcode_search ) ) {
+			$postcode_search = array( '' );
+		}
+
+		$postcode_placeholders = implode( ',', array_fill( 0, count( $postcode_search ), '%s' ) );
+		$priority_placeholders = implode( ',', array_fill( 0, count( $priorities ), '%d' ) );
+
+		// WooCommerce has no API for this. Cached above, by the taxes cache prefix. The
+		// interpolated parts are lists of placeholders.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT tax_rates.tax_rate_id, tax_rates.tax_rate_country, tax_rates.tax_rate_state, tax_rates.tax_rate_priority, tax_rates.tax_rate, tax_rates.tax_rate_name, tax_rates.tax_rate_shipping, tax_rates.tax_rate_compound,
+				COUNT( locations.location_id ) AS postcode_count, COUNT( locations2.location_id ) AS city_count
+				FROM {$wpdb->prefix}woocommerce_tax_rates AS tax_rates
+				LEFT OUTER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON tax_rates.tax_rate_id = locations.tax_rate_id
+				LEFT OUTER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations2 ON tax_rates.tax_rate_id = locations2.tax_rate_id
+				WHERE tax_rates.tax_rate_country IN ( %s, '' ) AND tax_rates.tax_rate_state IN ( %s, '' ) AND tax_rates.tax_rate_class = %s
+				AND tax_rates.tax_rate_priority IN ( {$priority_placeholders} )
+				AND (
+					( locations.location_type IS NULL )
+					OR (
+						locations.location_type = 'postcode' AND locations.location_code IN ( {$postcode_placeholders} )
+						AND (
+							( locations2.location_type = 'city' AND locations2.location_code = %s )
+							OR NOT EXISTS ( SELECT sub.tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS sub WHERE sub.location_type = 'city' AND sub.tax_rate_id = tax_rates.tax_rate_id )
+						)
+					)
+					OR (
+						locations.location_type = 'city' AND locations.location_code = %s
+						AND NOT EXISTS ( SELECT sub.tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS sub WHERE sub.location_type = 'postcode' AND sub.tax_rate_id = tax_rates.tax_rate_id )
+					)
+				)
+				GROUP BY tax_rates.tax_rate_id",
+				array_merge( array( $country, $state, $tax_class ), $priorities, $postcode_search, array( $city, $city ) )
+			)
+		);
+		// phpcs:enable
+
+		$results = is_array( $results ) ? $results : array();
+		usort(
+			$results,
+			static function ( $first, $second ) {
+				$rank = static function ( $row ) {
+					return array(
+						(int) $row->tax_rate_priority,
+						'' === $row->tax_rate_country ? 1 : 0,
+						(string) $row->tax_rate_country,
+						'' === $row->tax_rate_state ? 1 : 0,
+						(string) $row->tax_rate_state,
+						0 - (int) $row->postcode_count,
+						0 - (int) $row->city_count,
+						(int) $row->tax_rate_id,
+					);
+				};
+
+				return $rank( $first ) <=> $rank( $second );
+			}
+		);
+
+		$sets  = $this->get_tax_area_sets_of_rows( wp_list_pluck( $results, 'tax_rate_id' ) );
+		$found = array();
+		foreach ( $results as $row ) {
+			$rate_id  = (int) $row->tax_rate_id;
+			$priority = (int) $row->tax_rate_priority;
+			if ( isset( $found[ $priority ] ) || ( isset( $sets[ $rate_id ] ) && $sets[ $rate_id ] !== $own_set ) ) {
+				continue;
+			}
+
+			$found[ $priority ] = array(
+				$rate_id => array(
+					'rate'     => (float) $row->tax_rate,
+					'label'    => $row->tax_rate_name,
+					'shipping' => $row->tax_rate_shipping ? 'yes' : 'no',
+					'compound' => $row->tax_rate_compound ? 'yes' : 'no',
+				),
+			);
+		}
+
+		wp_cache_set( $cache_key, $found, 'taxes' );
+
+		return $found;
 	}
 
 	/**
@@ -6282,8 +6509,10 @@ class WC_Connect_TaxJar_Integration {
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
 
-		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314).
+		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
+		// so does a merge stopped part way: its rows are gone.
 		$this->get_tax_area_lookup()->forget_all();
+		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
 	}
 
 	/**

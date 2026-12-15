@@ -39,6 +39,11 @@ defined( 'ABSPATH' ) || exit;
 final class TaxAreaRates {
 
 	/**
+	 * Option holding the merge run that has not finished yet, see merge(). Not autoloaded.
+	 */
+	public const MERGE_RUN_OPTION = 'wc_connect_tax_area_merge_run';
+
+	/**
 	 * The US taxes a variant is told apart by, in the order their rows are saved.
 	 */
 	public const TAXES = array( 'city_tax_rate', 'county_tax_rate', 'special_tax_rate', 'state_sales_tax_rate' );
@@ -360,7 +365,16 @@ final class TaxAreaRates {
 	 * - Each typed address is matched to its variant (see TaxAreaLookup), so the rate table
 	 *   still taxes it when TaxJar does not answer. The addresses are matched before any
 	 *   row is changed, so a run stopped part way leaves no address with its rows deleted
-	 *   and no match, and a second run finishes it.
+	 *   and no match. An address a lookup matched keeps that match.
+	 * - A run stopped part way (a timeout, a killed request) is finished by the next run.
+	 *   The run is recorded (MERGE_RUN_OPTION) with the row it keeps for each set before a
+	 *   row changes, and its matches are marked with it. The next run puts each address
+	 *   on the set the stopped run matched it to, not on a set chosen from the rows moved
+	 *   so far, which can hold only some of the set's taxes yet, and does not read those
+	 *   matches as a lookup's answer. It finishes a kept row stopped between its postcode
+	 *   and its City, deletes a row stopped after its places were deleted (with none it
+	 *   would apply to the whole state), and adds the 0% rows of every set (see below),
+	 *   which adds none twice.
 	 * - Rows saved before a 0% answer stopped changing a row (WOOTAX-416) get the old rule
 	 *   once, as a lookup gives them (see WC_Connect_TaxJar_Integration::get_old_rule_rows()):
 	 *   a row named after a tax at 0% is deleted and does not count as one of the address's
@@ -424,7 +438,7 @@ final class TaxAreaRates {
 				$row['priority'],
 				$row['id'],
 				self::format_rate( (float) $row['rate'] ),
-				0.0 === (float) $row['rate'] ? __( 'a 0% rate a lookup no longer saves', 'woocommerce-services' ) : __( 'a tax the last lookup for this address did not answer above 0%', 'woocommerce-services' )
+				! empty( $row['stopped'] ) ? __( 'a rate the merge stopped part way was deleting', 'woocommerce-services' ) : ( 0.0 === (float) $row['rate'] ? __( 'a 0% rate a lookup no longer saves', 'woocommerce-services' ) : __( 'a tax the last lookup for this address did not answer above 0%', 'woocommerce-services' ) )
 			);
 		}
 
@@ -444,7 +458,7 @@ final class TaxAreaRates {
 			);
 		}
 
-		if ( empty( $plan['groups'] ) && empty( $plan['addresses'] ) && empty( $plan['zero'] ) ) {
+		if ( empty( $plan['groups'] ) && empty( $plan['addresses'] ) && empty( $plan['zero'] ) && null === $plan['resume'] ) {
 			return $report;
 		}
 
@@ -464,9 +478,33 @@ final class TaxAreaRates {
 			return $report;
 		}
 
+		// The run is recorded before a row changes, so the next run finishes it if it stops.
+		$run     = $plan['resume']['run'] ?? wp_generate_password( 12, false );
+		$moves   = $plan['resume']['moves'] ?? array();
+		$deletes = $plan['resume']['deletes'] ?? array();
+		foreach ( $plan['groups'] as $group ) {
+			$moves[ $group['keep'] ] = $group['label'];
+			foreach ( $group['delete'] as $rate_id ) {
+				$deletes[ (int) $rate_id ] = true;
+			}
+		}
+		foreach ( $plan['zero'] as $row ) {
+			$deletes[ (int) $row['id'] ] = true;
+		}
+		update_option(
+			self::MERGE_RUN_OPTION,
+			array(
+				'run'     => $run,
+				'moves'   => $moves,
+				'deletes' => $deletes,
+			),
+			false
+		);
+
 		// The addresses are matched first, so a run stopped part way leaves none with its
 		// rows deleted and no match. A match to a set with no rows yet changes nothing:
-		// the table keeps the rows WooCommerce matched for the address.
+		// the table keeps the rows WooCommerce matched for the address. A match a lookup
+		// wrote stays a lookup's: it is the lookup's answer.
 		$origin = call_user_func( $this->origin );
 		if ( is_string( $origin ) && '' !== $origin ) {
 			$this->lookup->sync_origin( $origin );
@@ -483,7 +521,8 @@ final class TaxAreaRates {
 					)
 				),
 				$address['area'],
-				$address['label']
+				$address['label'],
+				$address['answered'] ? null : $run
 			);
 		}
 
@@ -513,7 +552,41 @@ final class TaxAreaRates {
 
 		$report['nullified'] = $this->nullify_sets( $plan['sets'], false );
 
+		delete_option( self::MERGE_RUN_OPTION );
+
 		return $report;
+	}
+
+	/**
+	 * The merge run that was stopped part way, see merge().
+	 *
+	 * @return array{run: string, moves: array<int, string>, deletes: array<int, true>}|null The run, the set each row it
+	 *                                                                                       keeps goes to, and the rows it
+	 *                                                                                       deletes. Null when none.
+	 */
+	private function unfinished_run(): ?array {
+		$value = get_option( self::MERGE_RUN_OPTION, null );
+		if ( ! is_array( $value ) || ! isset( $value['run'] ) || ! is_string( $value['run'] ) || '' === $value['run'] ) {
+			return null;
+		}
+
+		$moves = array();
+		foreach ( is_array( $value['moves'] ?? null ) ? $value['moves'] : array() as $rate_id => $label ) {
+			if ( is_string( $label ) && '' !== $label ) {
+				$moves[ (int) $rate_id ] = $label;
+			}
+		}
+
+		$deletes = array();
+		foreach ( is_array( $value['deletes'] ?? null ) ? $value['deletes'] : array() as $rate_id => $delete ) {
+			$deletes[ (int) $rate_id ] = true;
+		}
+
+		return array(
+			'run'     => $value['run'],
+			'moves'   => $moves,
+			'deletes' => $deletes,
+		);
 	}
 
 	/**
@@ -606,16 +679,18 @@ final class TaxAreaRates {
 	/**
 	 * What merge() does: the groups of rows to merge, the rows left alone and the addresses to match.
 	 *
-	 * @return array{groups: array[], skipped: string[], addresses: array[], sets: array[], zero: array[]}
+	 * @return array{groups: array[], skipped: string[], addresses: array[], sets: array[], zero: array[], resume: array|null}
 	 */
 	private function plan(): array {
-		$rows = $this->load_us_rows();
+		$rows   = $this->load_us_rows();
+		$resume = $this->unfinished_run();
 
 		$skipped   = array();
 		$tainted   = array();
 		$typed     = array();
 		$area_rows = array();
 		$variants  = array();
+		$stopped   = array();
 
 		foreach ( $rows as $row ) {
 			$parsed = $this->parse_name( $row['name'], (float) $row['rate'] );
@@ -625,6 +700,21 @@ final class TaxAreaRates {
 			}
 
 			$row += $parsed;
+
+			// A row the stopped run was deleting, stopped after its places were deleted and
+			// before the row: with no place it would apply to the whole state.
+			if ( isset( $resume['deletes'][ $row['id'] ] ) && array() === $row['postcodes'] && array() === $row['cities'] ) {
+				$stopped[] = $row + array( 'stopped' => true );
+				continue;
+			}
+
+			// A row the stopped run kept, stopped after its postcode was taken off and
+			// before its City was set (with its typed City, or none): it goes to its set.
+			$move = $resume['moves'][ $row['id'] ] ?? null;
+			if ( null !== $move && self::is_label( $row['area'], $move ) && array() === $row['postcodes'] && ( array() === $row['cities'] || ( 1 === count( $row['cities'] ) && ! self::is_label( $row['area'], $row['cities'][0] ) ) ) ) {
+				$row['cities'] = array( $move );
+				$row['stray']  = true;
+			}
 
 			if ( $row['compound'] ) {
 				$skipped[] = self::describe( $row, 'compound' );
@@ -699,7 +789,7 @@ final class TaxAreaRates {
 		// with its taxes above 0%.
 		$addresses = array();
 		$targets   = array();
-		$zero      = array();
+		$zero      = $stopped;
 		foreach ( $typed as $address ) {
 			$taxes = array();
 			foreach ( $address['rows'] as $row ) {
@@ -710,22 +800,30 @@ final class TaxAreaRates {
 
 			$variant_key = $address['place']['state'] . '|' . $address['place']['area'];
 			$known       = $variants[ $variant_key ] ?? array();
-			$answered    = $this->answered_label( $address['place'], $known );
+			$match       = $this->match_of( $address['place'] );
 
-			if ( null === $answered && array() === $taxes ) {
+			// The set a stopped run matched the address to: the sets may have only some of
+			// their rows yet, so choosing again could start another set.
+			$resumed  = null !== $resume && null !== $match && $resume['run'] === $match['merge'] ? $match['label'] : null;
+			$answered = null === $resumed ? $this->answered_label( $match, $known ) : null;
+
+			if ( null === $answered && null === $resumed && array() === $taxes ) {
 				foreach ( $address['rows'] as $row ) {
 					$skipped[] = self::describe( $row, 'untaxed' );
 				}
 				continue;
 			}
 
-			$label = $answered ?? $this->choose( $known, $address['place']['area'], $taxes );
+			$label = $answered ?? $resumed ?? $this->choose( $known, $address['place']['area'], $taxes );
 
 			if ( ! isset( $known[ $label ] ) ) {
 				$variants[ $variant_key ][ $label ] = self::normalize_taxes( $taxes );
 			}
 
-			$addresses[] = $address['place'] + array( 'label' => $label );
+			$addresses[] = $address['place'] + array(
+				'label'    => $label,
+				'answered' => null !== $answered,
+			);
 
 			foreach ( $address['rows'] as $row ) {
 				$row['label'] = $label;
@@ -757,16 +855,25 @@ final class TaxAreaRates {
 
 		$planned = array();
 		$taken   = array();
+		$slots   = array();
 		foreach ( $groups as $group ) {
 			$rows = $group['rows'];
 
 			$has_old = false;
 			foreach ( $rows as $row ) {
-				$has_old = $has_old || array() !== $row['postcodes'];
+				$has_old = $has_old || array() !== $row['postcodes'] || ! empty( $row['stray'] );
 			}
 			if ( ! $has_old && 1 === count( $rows ) && $rows[0]['priority'] === $group['priority'] ) {
 				// Already one row for its tax area at its priority.
-				$taken[ $rows[0]['state'] . '|' . $rows[0]['label'] . '|' . $rows[0]['class'] ][ $group['priority'] ] = true;
+				$slot = $rows[0]['state'] . '|' . $rows[0]['label'] . '|' . $rows[0]['class'];
+
+				$taken[ $slot ][ $group['priority'] ] = true;
+				$slots[ $slot ]                       = array(
+					'state' => $rows[0]['state'],
+					'area'  => $rows[0]['area'],
+					'label' => $rows[0]['label'],
+					'class' => $rows[0]['class'],
+				);
 				continue;
 			}
 
@@ -834,6 +941,12 @@ final class TaxAreaRates {
 			$result[] = $group;
 		}
 
+		// A stopped run may have merged a set and stopped before its 0% rows: every set gets
+		// them, and a set that has them gets none again.
+		if ( null !== $resume ) {
+			$sets += $slots;
+		}
+
 		// The priorities each merged set has rows at after the merge.
 		foreach ( $sets as $slot => $set ) {
 			$sets[ $slot ]['priorities'] = array_map( 'intval', array_keys( $taken[ $slot ] ) );
@@ -845,29 +958,48 @@ final class TaxAreaRates {
 			'addresses' => $addresses,
 			'sets'      => array_values( $sets ),
 			'zero'      => $zero,
+			'resume'    => $resume,
+		);
+	}
+
+	/**
+	 * The set a typed address is matched to in its tax area, and the merge run that matched it.
+	 *
+	 * @param array $place The typed address: country, state, postcode, city and area.
+	 * @return array{label: string, merge: string|null}|null Null when it is matched to no set of its area.
+	 */
+	private function match_of( array $place ): ?array {
+		$address = Address::from_options(
+			array(
+				'to_country' => $place['country'],
+				'to_state'   => $place['state'],
+				'to_zip'     => $place['postcode'],
+				'to_city'    => $place['city'],
+			)
+		);
+
+		$entry = $this->lookup->get( $address );
+		if ( null === $entry || $entry['area'] !== $place['area'] ) {
+			return null;
+		}
+
+		return array(
+			'label' => $entry['label'],
+			'merge' => $this->lookup->get_merge_run( $address ),
 		);
 	}
 
 	/**
 	 * The set a lookup matched a typed address to since rates are saved by tax area, if it still has rows.
 	 *
-	 * @param array                   $place The typed address: country, state, postcode, city and area.
+	 * A match the merge tool wrote is not a lookup's answer.
+	 *
+	 * @param array|null              $entry The address's match, see match_of().
 	 * @param array<string, string[]> $known The area's sets, label => taxes, see variants().
 	 * @return string|null
 	 */
-	private function answered_label( array $place, array $known ): ?string {
-		$entry = $this->lookup->get(
-			Address::from_options(
-				array(
-					'to_country' => $place['country'],
-					'to_state'   => $place['state'],
-					'to_zip'     => $place['postcode'],
-					'to_city'    => $place['city'],
-				)
-			)
-		);
-
-		if ( null === $entry || $entry['area'] !== $place['area'] || ! isset( $known[ $entry['label'] ] ) ) {
+	private function answered_label( ?array $entry, array $known ): ?string {
+		if ( null === $entry || null !== $entry['merge'] || ! isset( $known[ $entry['label'] ] ) ) {
 			return null;
 		}
 

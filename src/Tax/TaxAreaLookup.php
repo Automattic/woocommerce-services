@@ -33,6 +33,9 @@ defined( 'ABSPATH' ) || exit;
  * rows (see lock()), so two lookups in one area at the same moment do not both read the
  * area as having no set yet.
  *
+ * The merge tool matches addresses here too, marking each match with its run (see
+ * TaxAreaRates::merge()): a match the merge wrote is not a lookup's answer.
+ *
  * @internal Not part of the plugin's public API.
  */
 class TaxAreaLookup {
@@ -67,6 +70,20 @@ class TaxAreaLookup {
 	private $held_lock = null;
 
 	/**
+	 * The locks a wait ran out for in this request, by name: lock() does not wait for them again.
+	 *
+	 * @var array<string, true>
+	 */
+	private $timed_out_locks = array();
+
+	/**
+	 * The version sync_origin() recorded in this request, see transient_name().
+	 *
+	 * @var string|null
+	 */
+	private $synced_version = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param int $lock_timeout How long lock() waits for another lookup's lock, in seconds.
@@ -91,6 +108,59 @@ class TaxAreaLookup {
 	 * @return array{area: string, label: string}|null Null when nothing valid is remembered.
 	 */
 	public function get( Address $address ): ?array {
+		$entry = $this->read( $address );
+
+		return null === $entry ? null : array(
+			'area'  => $entry['area'],
+			'label' => $entry['label'],
+		);
+	}
+
+	/**
+	 * The merge run that matched a typed address, when the merge tool wrote its match and
+	 * no lookup has answered the address since.
+	 *
+	 * @param Address $address The address as typed.
+	 * @return string|null The run, see TaxAreaRates::merge(). Null for a lookup's match, or no match.
+	 */
+	public function get_merge_run( Address $address ): ?string {
+		$entry = $this->read( $address );
+
+		return null !== $entry && isset( $entry['merge'] ) && is_string( $entry['merge'] ) && '' !== $entry['merge'] ? $entry['merge'] : null;
+	}
+
+	/**
+	 * Remember the tax area and variant of a typed address.
+	 *
+	 * @param Address     $address   The address as typed.
+	 * @param string      $area      The tax area, as in the rows' names (`MONTEZUMA DOLORES`).
+	 * @param string      $label     The variant's label in the rows' City location (`MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)`).
+	 * @param string|null $merge_run The merge run that matched the address, see TaxAreaRates::merge(). Null for a lookup.
+	 */
+	public function set( Address $address, string $area, string $label, ?string $merge_run = null ): void {
+		$key = $this->transient_name( $address );
+		if ( null === $key || '' === $area || '' === $label ) {
+			return;
+		}
+
+		$entry = array(
+			'area'  => $area,
+			'label' => $label,
+		);
+		if ( null !== $merge_run && '' !== $merge_run ) {
+			$entry['merge'] = $merge_run;
+		}
+
+		set_transient( $key, $entry, self::expiry() );
+	}
+
+	/**
+	 * The entry remembered for a typed address.
+	 *
+	 * @param Address $address The address as typed.
+	 * @return array|null Null when nothing valid is remembered.
+	 */
+	private function read( Address $address ): ?array {
 		$key = $this->transient_name( $address );
 		if ( null === $key ) {
 			return null;
@@ -102,33 +172,7 @@ class TaxAreaLookup {
 			return null;
 		}
 
-		return array(
-			'area'  => $entry['area'],
-			'label' => $entry['label'],
-		);
-	}
-
-	/**
-	 * Remember the tax area and variant of a typed address.
-	 *
-	 * @param Address $address The address as typed.
-	 * @param string  $area    The tax area, as in the rows' names (`MONTEZUMA DOLORES`).
-	 * @param string  $label   The variant's label in the rows' City location (`MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)`).
-	 */
-	public function set( Address $address, string $area, string $label ): void {
-		$key = $this->transient_name( $address );
-		if ( null === $key || '' === $area || '' === $label ) {
-			return;
-		}
-
-		set_transient(
-			$key,
-			array(
-				'area'  => $area,
-				'label' => $label,
-			),
-			self::expiry()
-		);
+		return $entry;
 	}
 
 	/**
@@ -145,6 +189,11 @@ class TaxAreaLookup {
 		if ( get_option( self::VERSION_OPTION, '' ) !== $version ) {
 			update_option( self::VERSION_OPTION, $version, false );
 		}
+
+		// Kept here, not read back from the option: when another request has just written
+		// the same value, update_option() changes nothing and this request's cache keeps
+		// the old one, so its matches would go under a key no later request reads.
+		$this->synced_version = $version;
 	}
 
 	/**
@@ -161,9 +210,11 @@ class TaxAreaLookup {
 	 * Take the lock for a tax area, so no other lookup picks the area's set and saves its
 	 * rows until unlock().
 	 *
-	 * Waits up to the lock timeout for another lookup that holds it. A MySQL named lock: it
-	 * is released when the database connection closes, also when a request ends before
-	 * unlock(). Holds one lock at a time: taking another releases the one held.
+	 * Waits up to the lock timeout for another lookup that holds it, once per request and
+	 * lock: after a wait ran out, a later lookup in the request only tries it. A MySQL
+	 * named lock: it is released when the database connection closes, also when a request
+	 * ends before unlock(). Holds one lock at a time: taking another releases the one held.
+	 * A database that refuses named locks logs no error for it.
 	 *
 	 * @param string $country Country code.
 	 * @param string $state   State code, as stored.
@@ -176,12 +227,17 @@ class TaxAreaLookup {
 
 		$this->unlock();
 
-		$name = self::lock_name( $country, $state, $area );
+		$name    = self::lock_name( $country, $state, $area );
+		$timeout = isset( $this->timed_out_locks[ $name ] ) ? 0 : $this->lock_timeout;
 
+		$suppress = $wpdb->suppress_errors( true );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
-		$taken = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', $name, $this->lock_timeout ) );
+		$taken = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', $name, $timeout ) );
+		$wpdb->suppress_errors( $suppress );
 
 		if ( '1' !== (string) $taken ) {
+			$this->timed_out_locks[ $name ] = true;
+
 			return false;
 		}
 
@@ -200,8 +256,10 @@ class TaxAreaLookup {
 			return;
 		}
 
+		$suppress = $wpdb->suppress_errors( true );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
 		$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $this->held_lock ) );
+		$wpdb->suppress_errors( $suppress );
 
 		$this->held_lock = null;
 	}
@@ -242,7 +300,7 @@ class TaxAreaLookup {
 			return null;
 		}
 
-		$version = (string) get_option( self::VERSION_OPTION, '' ) . (string) get_option( self::GENERATION_OPTION, '' );
+		$version = ( $this->synced_version ?? (string) get_option( self::VERSION_OPTION, '' ) ) . (string) get_option( self::GENERATION_OPTION, '' );
 
 		return self::TRANSIENT_PREFIX . md5( $version . '|' . implode( '|', array( $args['country'], $args['state'], $args['postcode'], $args['city'] ) ) );
 	}
