@@ -30,7 +30,8 @@ stands in for one:
 - it supplies a sentinel token through `wc_connect_jetpack_access_token`, so
   requests to the Connect server can be signed;
 - it answers `taxjar/v2/taxes` with a 6.25% state rate and a 2% city rate for every
-  line item, and `taxjar/v2/addresses/validate` with the address it was sent;
+  line item, `taxjar/v2/addresses/validate` with the address it was sent, and
+  `taxjar/v2/categories` with the plugin's shipped copy of TaxJar's product tax codes;
 - it fails every other Connect server request with a `WP_Error`, so nothing leaves
   the site.
 
