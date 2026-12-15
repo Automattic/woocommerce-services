@@ -640,9 +640,10 @@ class WC_Connect_TaxJar_Integration {
 	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
 
 	/**
-	 * Whether this request leaves the backup of rates turned on before the terms were accepted,
-	 * or by the old setup wizard's choice, to a later request. Set on the request that accepts
-	 * the terms.
+	 * Whether this request leaves the backup of rates to a later request: rates turned on before
+	 * the terms were accepted, and rates turned on during this request by the settings page, the
+	 * REST settings API or the old setup wizard's choice. Set on the request that accepts the
+	 * terms.
 	 *
 	 * @var bool
 	 */
@@ -1117,14 +1118,9 @@ class WC_Connect_TaxJar_Integration {
 		// Migrate automated taxes selection from the setup wizard
 		if ( get_option( self::SETUP_WIZARD_OPTION_NAME ) ) {
 			// This turns automated taxes on, so back up and clear the rates as the settings page does.
-			// The request that accepts the terms leaves that to the next request, as for a choice
-			// saved before the terms: the acceptance can be lost again, and the rates must stay then.
+			// The request that accepts the terms leaves that to the next request.
 			if ( ! ( wc_tax_enabled() && 'yes' === get_option( self::OPTION_NAME ) ) ) {
-				if ( $this->defer_backup_turned_on_before_tos ) {
-					$this->note_backup_pending();
-				} else {
-					$this->backup_existing_tax_rates();
-				}
+				$this->back_up_rates_on_turning_on();
 			}
 			update_option( self::OPTION_NAME, 'yes' );
 			delete_option( self::SETUP_WIZARD_OPTION_NAME );
@@ -1285,10 +1281,11 @@ class WC_Connect_TaxJar_Integration {
 
 		// The option is being turned on: back up the rates and flush the rates table. This does not
 		// read $_POST: the settings page posts the option, but the REST settings API (WooCommerce's
-		// tax task) sends it as JSON, and both save it through here.
+		// tax task) sends it as JSON, and both save it through here. The request that accepts the
+		// terms leaves that to the next request.
 		if ( self::OPTION_NAME === $option['id'] ) {
 			if ( 'yes' === $value && ! $this->is_enabled() ) {
-				$this->backup_existing_tax_rates();
+				$this->back_up_rates_on_turning_on();
 			}
 			return $value;
 		}
@@ -5657,8 +5654,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Until the terms are accepted the integration does not run, so the store keeps charging its
 	 * own tax rates and they are not backed up yet. init() backs them up and clears them once the
-	 * terms are accepted. Hooked to add_option_wc_connect_taxes_enabled while the terms are not
-	 * accepted.
+	 * terms are accepted. Hooked to add_option_wc_connect_taxes_enabled on a request that starts
+	 * with the terms not accepted, also when it accepts them.
 	 *
 	 * @internal
 	 *
@@ -5674,7 +5671,7 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Remember that automated taxes were turned on before the Terms of Service were accepted,
 	 * or forget it when they are turned off again. Hooked to update_option_wc_connect_taxes_enabled
-	 * while the terms are not accepted.
+	 * on a request that starts with the terms not accepted, also when it accepts them.
 	 *
 	 * @internal
 	 *
@@ -5728,6 +5725,22 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Back up and clear the rates as automated taxes are turned on. The request that accepts the
+	 * Terms of Service only leaves the note, so the next request, which starts with the terms
+	 * accepted, backs them up and clears them: when two requests overlap as the terms get
+	 * accepted, the acceptance can be lost again, and then automated taxes do not run and the
+	 * rates must stay.
+	 */
+	private function back_up_rates_on_turning_on() {
+		if ( $this->defer_backup_turned_on_before_tos ) {
+			$this->note_backup_pending();
+			return;
+		}
+
+		$this->backup_existing_tax_rates();
+	}
+
+	/**
 	 * Note that the rates still need their backup, unless a note is already there. A note that
 	 * holds the time of a failed backup stays as it is.
 	 */
@@ -5742,8 +5755,10 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Leave the backup of rates turned on before the Terms of Service were accepted to the next
-	 * request, which starts with the terms accepted. The old setup wizard's choice, which
-	 * is_enabled() turns into automated taxes on this request, waits for that request too.
+	 * request, which starts with the terms accepted. Automated taxes turned on during this
+	 * request wait for that request too: by the settings page or the REST settings API (for
+	 * example the tax task's save from a tab opened before), or by the old setup wizard's choice,
+	 * which is_enabled() turns into automated taxes.
 	 *
 	 * When two requests overlap as the terms get accepted, the acceptance can be lost again, and
 	 * then automated taxes do not run. The rates must stay then, so the request that accepts the

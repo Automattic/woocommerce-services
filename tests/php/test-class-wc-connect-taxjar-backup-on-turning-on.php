@@ -642,6 +642,98 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Ways to turn automated taxes on during the owner's request that accepts the terms.
+	 *
+	 * @return array
+	 */
+	public function provide_save_on_the_request_that_accepts_the_terms() {
+		return array(
+			'REST settings API (tax task)'   => array( 'rest' ),
+			'settings page'                  => array( 'settings_page' ),
+			'update_option() outside saving' => array( 'update_option' ),
+		);
+	}
+
+	/**
+	 * Run the owner's request that accepts the terms from the setup opt-in, and turn automated
+	 * taxes on during it.
+	 *
+	 * @param string $how rest, settings_page or update_option.
+	 */
+	private function turn_on_during_the_request_that_accepts_the_terms( $how ) {
+		$this->wait_for_owner();
+		$this->run_full_request_as( $this->owner );
+		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
+
+		if ( 'rest' === $how ) {
+			$this->save_choice_over_rest( 'yes' );
+		} elseif ( 'settings_page' === $how ) {
+			$this->save_choice_from_settings_page( 'yes' );
+		} else {
+			update_option( self::AUTOMATED_TAXES, 'yes' );
+		}
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the choice must be saved.' );
+	}
+
+	/**
+	 * Automated taxes turned on during the owner's request that accepts the terms, for example the
+	 * tax task's REST save from a tab opened before: that request keeps the rates. The next
+	 * request, which starts with the terms accepted, backs them up and clears them.
+	 *
+	 * @dataProvider provide_save_on_the_request_that_accepts_the_terms
+	 *
+	 * @param string $how rest, settings_page or update_option.
+	 */
+	public function test_choice_saved_on_the_request_that_accepts_the_terms_keeps_rates_until_the_next_request( $how ) {
+		$this->turn_on_during_the_request_that_accepts_the_terms( $how );
+		$this->assertSame( 1, $this->count_rates(), 'The request that accepts the terms must keep the rates.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'The request that accepts the terms must leave the note.' );
+
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared once automated taxes run.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * Automated taxes turned on during the owner's request that accepts the terms, when that
+	 * acceptance is lost before the next request: automated taxes do not run, so the rates stay
+	 * and the note waits for the terms.
+	 *
+	 * @dataProvider provide_save_on_the_request_that_accepts_the_terms
+	 *
+	 * @param string $how rest, settings_page or update_option.
+	 */
+	public function test_choice_saved_on_the_request_that_accepts_the_terms_keeps_rates_when_the_acceptance_does_not_stick( $how ) {
+		$this->turn_on_during_the_request_that_accepts_the_terms( $how );
+
+		WC_Connect_Options::update_option( 'tos_accepted', false );
+		$this->run_full_request_as( 0 );
+		$this->run_full_request_as( $this->owner );
+
+		$this->assertSame( 1, $this->count_rates(), 'The terms are not accepted: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'The note must wait for the terms.' );
+	}
+
+	/**
+	 * Automated taxes turned on and off again during the owner's request that accepts the terms:
+	 * no note is left, and the rates stay.
+	 */
+	public function test_choice_turned_off_again_on_the_request_that_accepts_the_terms_keeps_rates() {
+		$this->turn_on_during_the_request_that_accepts_the_terms( 'rest' );
+		$this->save_choice_over_rest( 'no' );
+
+		$this->run_full_request_as( 0 );
+
+		$this->assertSame( 1, $this->count_rates(), 'Automated taxes are off: the rate must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Turning automated taxes off must drop the note.' );
+	}
+
+	/**
 	 * Automated taxes on while the terms are not accepted and no setup opt-in waits: no note,
 	 * so nothing is backed up once the terms are accepted another way.
 	 */

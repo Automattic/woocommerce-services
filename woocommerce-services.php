@@ -771,7 +771,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$this->load_textdomain();
 			$this->load_dependencies();
 
-			$tos_accepted = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted          = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted_at_start = $tos_accepted;
 
 			// Automated taxes already on while the opt-in waits (saved before the terms on 3.7.8, or
 			// on before the terms were reset) get their rates backed up once the terms are accepted.
@@ -804,8 +805,9 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 
 			// Automated taxes turned on before the terms are accepted do not run yet, so the store's
 			// rates are backed up and cleared once the terms are accepted (the integration's init()
-			// on the first request that starts with them accepted).
-			if ( ! $tos_accepted ) {
+			// on the first request that starts with them accepted). On the request that accepts the
+			// terms, update_option() outside the settings sanitizer leaves the note too.
+			if ( ! $tos_accepted_at_start ) {
 				add_action( 'add_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_added_before_tos' ), 10, 2 );
 				add_action( 'update_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_updated_before_tos' ), 10, 2 );
 			}
