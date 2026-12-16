@@ -5746,7 +5746,8 @@ class WC_Connect_TaxJar_Integration {
 
 		// Another request is backing up the rates right now. Reading them while it clears them
 		// would write a broken CSV, so this request leaves the note instead: the next request
-		// backs up what that one left, if anything.
+		// backs up what that one left, if anything, also when it could not write its CSV. A CSV
+		// written in the same second as that one's gets a name of its own, so it never replaces it.
 		if ( ! $this->lock_backup() ) {
 			$this->note_backup_pending();
 			return;

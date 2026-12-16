@@ -110,6 +110,13 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	private $second_session;
 
 	/**
+	 * Database lock queries sent, by lock_queries_on_a_database_that_cannot_lock().
+	 *
+	 * @var string[]
+	 */
+	private $lock_queries = array();
+
+	/**
 	 * Load the classes under test.
 	 */
 	public static function set_up_before_class() {
@@ -125,6 +132,7 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		require_once $classes . 'class-wc-connect-options.php';
 		require_once $classes . 'class-wc-connect-jetpack.php';
 		require_once $classes . 'class-wc-connect-nux.php';
+		require_once $classes . 'class-wc-connect-help-view.php';
 	}
 
 	/**
@@ -1310,6 +1318,207 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 				$this->init_integration();
 				$this->assertSame( 0, $this->count_rates(), 'Precondition: the other request must back up and clear the rates.' );
 				$this->add_manual_rate();
+			},
+			'/GET_LOCK/'
+		);
+
+		$this->assertSame( 1, $this->count_rates(), 'The rate saved after the backup must stay.' );
+		$this->assert_one_full_backup( 'After the other request backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
+	}
+
+	/**
+	 * A request that turns automated taxes on while another one backs up leaves the note, so
+	 * the next request backs up what a tax lookup saved in between. Its CSV, written in the same
+	 * second as the full one, gets a name of its own and does not replace the full one.
+	 */
+	public function test_backup_after_a_request_that_lost_the_lock_keeps_the_full_backup() {
+		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+		$this->add_postcodes_to_the_manual_rate();
+
+		$this->run_requests_together(
+			function () {
+				$this->init_integration();
+			},
+			function () {
+				$this->init_integration();
+			},
+			"/location_type='postcode'/"
+		);
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: one request must back up and clear the rates.' );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'Precondition: the request that lost the lock must leave the note.' );
+		$this->add_lookup_rate();
+
+		$this->init_integration();
+
+		$this->assertSame( 0, $this->count_rates(), 'The next request must back up and clear the lookup rate.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
+		$csvs = array_map( 'file_get_contents', $this->backups() );
+		$full = array_filter(
+			$csvs,
+			function ( $csv ) {
+				return false !== strpos( $csv, 'Manual CA' ) && false !== strpos( $csv, '90210; 90211' );
+			}
+		);
+		$this->assertCount( 1, $full, 'The full backup must stay.' );
+		$this->assertCount( 2, $csvs, 'The lookup rate must get a backup of its own.' );
+	}
+
+	/**
+	 * A backup written in the same second as earlier ones gets a name of its own, and every
+	 * earlier one stays as it was.
+	 */
+	public function test_backup_in_the_same_second_as_earlier_ones_keeps_them() {
+		$upload_dir = wp_upload_dir();
+		$backup_dir = $upload_dir['basedir'] . '/woocommerce_uploads/taxes';
+		wp_mkdir_p( $backup_dir );
+		$earlier = array();
+		$now     = time();
+		// The next seconds too, in case the clock ticks before the backup.
+		for ( $second = $now; $second <= $now + 2; $second++ ) {
+			foreach ( array( '', '-2' ) as $suffix ) {
+				$name = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d', $second ) . '-' . $second . $suffix;
+				$file = $backup_dir . '/' . $name . '-' . wp_hash( $name ) . '.csv';
+				file_put_contents( $file, 'earlier backup' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+				$earlier[] = $file;
+			}
+		}
+
+		$this->assertTrue( WC_Connect_Functions::backup_existing_tax_rates() );
+
+		foreach ( $earlier as $file ) {
+			$this->assertSame( 'earlier backup', file_get_contents( $file ), basename( $file ) . ' must stay as it was.' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		}
+		$new = array_values( array_diff( $this->backups(), $earlier ) );
+		$this->assertCount( 1, $new, 'The backup must get a name of its own.' );
+		$this->assertStringContainsString( 'Manual CA', file_get_contents( $new[0] ), 'The new backup must hold the rate.' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		$this->assertMatchesRegularExpression( '/-(' . $now . '|' . ( $now + 1 ) . '|' . ( $now + 2 ) . ')-3-[0-9a-f]{32}\.csv$/', $new[0], 'The backup must take the next free number.' );
+	}
+
+	/**
+	 * The name of a later backup in the same second passes the download's file name check.
+	 */
+	public function test_download_accepts_the_name_of_a_later_backup_in_the_same_second() {
+		$name = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d' ) . '-' . time() . '-2';
+		wp_set_current_user( $this->owner );
+		$help_view = ( new ReflectionClass( 'WC_Connect_Help_View' ) )->newInstanceWithoutConstructor();
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- The test sets the request.
+		$_REQUEST['_wpnonce'] = wp_create_nonce( 'wcs_tax_backup_download' );
+		$_GET['file']         = $name . '-' . wp_hash( $name ) . '.csv';
+
+		try {
+			$help_view->handle_tax_backup_download();
+			$this->fail( 'The download of a missing file must stop.' );
+		} catch ( WPDieException $e ) {
+			// The file does not exist, so a name that passes the check stops at the missing file.
+			$this->assertSame( 'File not found.', $e->getMessage() );
+		} finally {
+			unset( $_REQUEST['_wpnonce'], $_GET['file'] );
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+	}
+
+	/**
+	 * Add a rate as a tax lookup saves it.
+	 */
+	private function add_lookup_rate() {
+		$rate_id = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '8.8100',
+				'tax_rate_name'     => 'Lookup CO',
+				'tax_rate_priority' => '1',
+				'tax_rate_compound' => '0',
+				'tax_rate_shipping' => '1',
+				'tax_rate_order'    => '0',
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $rate_id, '80202' );
+	}
+
+	/**
+	 * Answer the database lock queries as a database that cannot take the lock does: NULL.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function lock_queries_on_a_database_that_cannot_lock( $query ) {
+		if ( ! preg_match( '/^\s*SELECT\s+(GET_LOCK|RELEASE_LOCK)\s*\(/i', $query, $matches ) ) {
+			return $query;
+		}
+
+		$this->lock_queries[] = strtoupper( $matches[1] );
+
+		return 'SELECT NULL';
+	}
+
+	/**
+	 * Turning automated taxes on backs up and clears the rates when the database cannot take
+	 * the lock (NULL), as it did before the lock, and releases no lock it does not hold.
+	 */
+	public function test_turning_on_backs_up_when_the_database_cannot_take_the_lock() {
+		add_filter( 'query', array( $this, 'lock_queries_on_a_database_that_cannot_lock' ) );
+		try {
+			$this->init_integration();
+			$this->save_choice_from_settings_page( 'yes' );
+		} finally {
+			remove_filter( 'query', array( $this, 'lock_queries_on_a_database_that_cannot_lock' ) );
+		}
+
+		$this->assertSame( array( 'GET_LOCK' ), $this->lock_queries, 'Precondition: the backup must ask for the lock.' );
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'No note must be left.' );
+	}
+
+	/**
+	 * The note's backup runs when the database cannot take the lock (NULL), as it did before the
+	 * lock, and releases no lock it does not hold.
+	 */
+	public function test_note_backs_up_when_the_database_cannot_take_the_lock() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+
+		add_filter( 'query', array( $this, 'lock_queries_on_a_database_that_cannot_lock' ) );
+		try {
+			$this->init_integration();
+		} finally {
+			remove_filter( 'query', array( $this, 'lock_queries_on_a_database_that_cannot_lock' ) );
+		}
+
+		$this->assertSame( array( 'GET_LOCK' ), $this->lock_queries, 'Precondition: the backup must ask for the lock.' );
+		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
+		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
+	}
+
+	/**
+	 * A request that found the note reads it again from the database once it holds the lock.
+	 * Each request has its own copy of the options, so the copy it read at its start still holds
+	 * the note another request dropped since.
+	 */
+	public function test_request_that_found_the_note_reads_it_again_from_the_database() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->add_postcodes_to_the_manual_rate();
+
+		$this->run_requests_together(
+			function () {
+				$this->init_integration();
+			},
+			function () {
+				$first_request_options    = wp_cache_get( 'alloptions', 'options' );
+				$first_request_notoptions = wp_cache_get( 'notoptions', 'options' );
+				$this->assertArrayHasKey( self::BACKUP_PENDING, $first_request_options, 'Precondition: the first request must have read the note.' );
+
+				$this->init_integration();
+				$this->assertSame( 0, $this->count_rates(), 'Precondition: the other request must back up and clear the rates.' );
+				$this->add_manual_rate();
+
+				wp_cache_set( 'alloptions', $first_request_options, 'options' );
+				wp_cache_set( 'notoptions', $first_request_notoptions, 'options' );
 			},
 			'/GET_LOCK/'
 		);

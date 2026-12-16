@@ -232,9 +232,16 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 			}
 
 			// Build filename with wp_hash() suffix to prevent URL guessing (same pattern as WC log files).
-			$base_name   = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d' ) . '-' . time();
-			$hash_suffix = wp_hash( $base_name );
-			$backed_up   = file_put_contents( $backup_dir . '/' . $base_name . '-' . $hash_suffix . '.csv', $csv ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			// A backup written in the same second as an earlier one gets a -2, -3, ... name of its
+			// own, so it never replaces that one.
+			$base_name = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d' ) . '-' . time();
+			$name      = $base_name;
+			$number    = 1;
+			while ( file_exists( $backup_dir . '/' . $name . '-' . wp_hash( $name ) . '.csv' ) ) {
+				++$number;
+				$name = $base_name . '-' . $number;
+			}
+			$backed_up = file_put_contents( $backup_dir . '/' . $name . '-' . wp_hash( $name ) . '.csv', $csv ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 
 			return (bool) $backed_up;
 		}
