@@ -1076,4 +1076,55 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 		$expected = 'clothing' === $expected ? $this->clothing_slug : $expected;
 		$this->assertSame( $expected, $order->get_item( $copy->get_id() )->get_tax_class(), 'the copy is treated as the line it was copied from' );
 	}
+
+	/**
+	 * @testdox A line added empty, then filled from another line with its record, keeps the record, as WooCommerce Subscriptions creates a renewal order's lines: $copied_line.
+	 *
+	 * @testWith ["a line whose class was copied from its product", "", "clothing"]
+	 *           ["a line set to Zero rate on purpose", "zero-rate", "zero-rate"]
+	 *
+	 * @param string $copied_line Which line is copied.
+	 * @param string $line_class  The class of the line copied.
+	 * @param string $expected    The copy's class after Recalculate, "clothing" for the product's new class.
+	 */
+	public function test_line_saved_empty_then_filled_with_a_record_keeps_it( $copied_line, $line_class, $expected ) {
+		$fixture = $this->create_placed_order();
+		$order   = $fixture['order'];
+		$shirt   = $order->get_item( $fixture['shirt'], false );
+		if ( '' !== $line_class ) {
+			$shirt->set_tax_class( $line_class );
+			$shirt->save();
+		}
+		$this->move_product( $order, $fixture['shirt'], $this->clothing_slug );
+
+		// Subscriptions adds the line with only a name and type, then copies the other
+		// line's meta and props into it and saves it (wcs_create_order_from_subscription()).
+		$copy_id = wc_add_order_item(
+			$order->get_id(),
+			array(
+				'order_item_name' => $shirt->get_name(),
+				'order_item_type' => 'line_item',
+			)
+		);
+		$copy    = wc_get_order( $order->get_id() )->get_item( $copy_id, false );
+		foreach ( $shirt->get_meta_data() as $meta ) {
+			$copy->update_meta_data( $meta->key, $meta->value );
+		}
+		$copy->set_props(
+			array(
+				'product_id' => $shirt->get_product_id(),
+				'quantity'   => $shirt->get_quantity(),
+				'tax_class'  => $shirt->get_tax_class(),
+				'subtotal'   => $shirt->get_subtotal(),
+				'total'      => $shirt->get_total(),
+			)
+		);
+		$copy->save();
+		$this->start_new_request();
+
+		$order = $this->press_recalculate( wc_get_order( $order->get_id() ) );
+
+		$expected = 'clothing' === $expected ? $this->clothing_slug : $expected;
+		$this->assertSame( $expected, $order->get_item( $copy_id )->get_tax_class(), 'the line is treated as the line it was filled from' );
+	}
 }

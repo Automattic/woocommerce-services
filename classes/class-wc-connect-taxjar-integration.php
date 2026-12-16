@@ -2129,8 +2129,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Other saves leave the record as it is, so a line added in Standard whose product
 	 * moved to another class since still shows that it copied Standard. A new line that
-	 * already carries a record, copied from another line with its class, keeps it. A line
-	 * whose product was deleted gets none.
+	 * already carries a record, copied from another line with its class, keeps it, and so
+	 * does a line saved empty and then filled that way, as Subscriptions creates a renewal
+	 * order's lines. A line whose product was deleted gets none.
 	 *
 	 * Hooked to woocommerce_before_order_item_object_save by init().
 	 *
@@ -2152,6 +2153,11 @@ class WC_Connect_TaxJar_Integration {
 				}
 			}
 			if ( ! $changed ) {
+				return;
+			}
+			// A line saved empty, then filled from another line with its record, keeps it:
+			// Subscriptions adds a renewal order's line first, then copies the subscription's.
+			if ( ! (int) $saved['product_id'] && ! (int) $saved['variation_id'] && null !== $this->get_order_item_tax_class_origin( $item ) ) {
 				return;
 			}
 		} elseif ( null !== $this->get_order_item_tax_class_origin( $item ) ) {
