@@ -819,6 +819,110 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The existing Tax titles and actions for each notice state.
+	 *
+	 * @return array[]
+	 */
+	public function provide_banner_states() {
+		return array(
+			'before connection'    => array( 'show_banner_before_connection', true, 'warning', 'Connect', true, 'Connect your site to activate WooCommerce Tax' ),
+			'site-only connection' => array( 'show_banner_site_only_connection', true, 'warning', 'Finish connecting', true, 'Finish connecting your WordPress.com account' ),
+			'terms of service'     => array( 'show_tos_banner', true, 'warning', 'Connect', true, 'Connect your site to activate WooCommerce Tax' ),
+			'waiting for owner'    => array( 'show_tos_informational_banner', false, 'warning', null, false, 'WooCommerce Tax requires Terms of Service acceptance' ),
+			'after connection'     => array( 'show_banner_after_connection', true, 'success', 'Got it, thanks!', false, 'Setup complete.' ),
+		);
+	}
+
+	/**
+	 * Every state renders as a core notice of the right status, without an illustration or a
+	 * page heading, and the Terms of Service line names the button that accepts them.
+	 *
+	 * @dataProvider provide_banner_states
+	 *
+	 * @param string      $method      Banner handler.
+	 * @param bool        $as_owner    Whether the connection owner is looking.
+	 * @param string      $status      Expected notice status.
+	 * @param string|null $button_text Expected button label, or null for no button.
+	 * @param bool        $shows_terms Whether the Terms of Service line shows.
+	 * @param string      $title       Original notice title.
+	 */
+	public function test_banner_states_render_as_core_notices( $method, $as_owner, $status, $button_text, $shows_terms, $title ) {
+		$output = $this->run_banner( $this->arm_banner( $as_owner ), $method )['output'];
+
+		$tags = new WP_HTML_Tag_Processor( $output );
+		$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice' ) ) );
+		$this->assertTrue( $tags->has_class( 'notice' ) );
+		$this->assertTrue( $tags->has_class( 'notice-' . $status ) );
+		$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-text' ) ) );
+		$this->assertSame( 'success' === $status ? 'status' : null, $tags->get_attribute( 'role' ) );
+		$this->assertStringContainsString( '>' . esc_html( $title ) . '</strong>', $output );
+		$this->assertStringNotContainsString( '<img', $output );
+		$this->assertStringNotContainsString( '<h1', $output );
+
+		if ( null === $button_text ) {
+			$this->assertFalse( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-button' ) ) );
+		} else {
+			$description_id = $tags->get_attribute( 'id' );
+			$this->assertNotEmpty( $description_id );
+			$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-button' ) ) );
+			$this->assertSame( $description_id, $tags->get_attribute( 'aria-describedby' ) );
+			$this->assertNull( $tags->get_attribute( 'target' ) );
+			$this->assertMatchesRegularExpression( '/button-primary"[^>]*>\s*' . preg_quote( $button_text, '/' ) . '\s*</', $output );
+		}
+
+		if ( $shows_terms ) {
+			$this->assertStringContainsString(
+				'By clicking "' . $button_text . '", you agree to our Terms of Service and have read our Privacy Policy.',
+				wp_strip_all_tags( $output )
+			);
+			$links = new WP_HTML_Tag_Processor( $output );
+			foreach ( array( 'https://wordpress.com/tos/', 'https://automattic.com/privacy/' ) as $url ) {
+				$this->assertTrue( $links->next_tag( 'a' ) );
+				$this->assertSame( $url, $links->get_attribute( 'href' ) );
+				$this->assertSame( '_blank', $links->get_attribute( 'target' ) );
+				$this->assertSame( 'noopener noreferrer', $links->get_attribute( 'rel' ) );
+			}
+		} else {
+			$this->assertStringNotContainsString( 'By clicking', $output );
+		}
+	}
+
+	/**
+	 * Only actions that accept the terms can have a "By clicking" line.
+	 */
+	public function test_banner_without_a_button_omits_the_terms_line() {
+		ob_start();
+		$this->get_nux()->show_nux_banner(
+			array(
+				'description'       => 'Ask the connection owner.',
+				'should_show_terms' => true,
+			)
+		);
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Ask the connection owner.', $output );
+		$this->assertStringNotContainsString( 'By clicking', $output );
+	}
+
+	/**
+	 * The renderer escapes both strings, including markup in names or translations.
+	 */
+	public function test_banner_escapes_title_and_description() {
+		ob_start();
+		$this->get_nux()->show_nux_banner(
+			array(
+				'title'       => '<em>Title</em>',
+				'description' => '<strong>Bold</strong> <img src=x onerror=alert(1)>text',
+			)
+		);
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( '&lt;em&gt;Title&lt;/em&gt;', $output );
+		$this->assertStringContainsString( '&lt;strong&gt;Bold&lt;/strong&gt;', $output );
+		$this->assertStringNotContainsString( '<img', $output );
+	}
+
+	/**
 	 * The banner gate does not touch instance state, so build the object without
 	 * running the constructor to avoid pulling in the tracks and shipping label deps.
 	 */
