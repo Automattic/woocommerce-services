@@ -215,7 +215,7 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 			$this->nux->show_nux_banner(
 				array(
 					'status'         => 'info',
-					'title'          => __( 'Link your PayPal account', 'woocommerce-services' ),
+					'title'          => __( 'Link your PayPal account.', 'woocommerce-services' ),
 					'description'    => __( 'Link a new or existing PayPal account to make sure future orders are marked “Processing” instead of “On hold”, and so refunds can be issued without leaving WooCommerce.', 'woocommerce-services' ),
 					'button_text'    => __( 'Link account', 'woocommerce-services' ),
 					'button_link'    => wc_gateway_ppec()->ips->get_signup_url( 'live' ),
