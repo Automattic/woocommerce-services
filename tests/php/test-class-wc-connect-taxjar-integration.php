@@ -2616,6 +2616,28 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A third-party call to the public maybe_override_taxjar_tax() with two arguments
+	 * gives the filter that body as both its third and fourth argument (WOOTAX-515).
+	 */
+	public function test_maybe_override_taxjar_tax_passes_body_as_sent_body() {
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$body = array( 'to_zip' => '81323' );
+		$this->integration->maybe_override_taxjar_tax( $this->build_taxjar_tax_response(), $body );
+
+		$this->assertSame( array( array( $body, $body ) ), $calls );
+	}
+
+	/**
 	 * A null (or otherwise non-object) line item must not fatal; it is left
 	 * untouched while valid line items are still overridden. Regression for the
 	 * reported "Attempt to assign property on null" fatal (WOOTAX-74).

@@ -534,6 +534,17 @@ class WC_Connect_TaxJar_Integration {
 	private $tax_address_order = null;
 
 	/**
+	 * The body calculate_tax() sent to TaxJar, while it runs maybe_override_taxjar_tax().
+	 *
+	 * The override filter's third argument holds the address as typed; this is its fourth.
+	 * It is passed this way so calculate_tax() still calls the public method, which
+	 * subclasses can override, with its two arguments.
+	 *
+	 * @var array|null
+	 */
+	private $override_sent_body = null;
+
+	/**
 	 * Whether the lookups running now are for an order's payment page, so a customer is
 	 * waiting on them as on a cart step. See look_up_order_on_pay_page().
 	 *
@@ -593,7 +604,7 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Tax classes Recalculate moves an order's lines to, by order id, then line id: each
-	 * line's product's current class. Found before the lookup, which asks about the lines
+	 * line's product's own current class. Found before the lookup, which asks about the lines
 	 * in these classes, and applied once WooCommerce has saved the order screen's form.
 	 * See find_recalculate_tax_class_moves().
 	 *
@@ -724,6 +735,19 @@ class WC_Connect_TaxJar_Integration {
 	 * See remember_order_item_taxed_tax_class(). Removed once the line is taxed again.
 	 */
 	private const TAXED_TAX_CLASS_META = '_wc_connect_taxed_tax_class';
+
+	/**
+	 * Hidden order item meta: where a line's tax class came from, written when the line
+	 * is added and whenever a save changes its class or its product. An array with
+	 * 'product_tax_class', its product's own class then (see get_product_own_tax_class()),
+	 * and 'copied', whether the line's class was that class. A line whose class a
+	 * per-customer woocommerce_product_get_tax_class filter gave at checkout, or that a
+	 * REST request or code set on purpose, was not copied. Recalculate moves only a line
+	 * that still has its copied class to its product's class, once that class changed
+	 * (see find_recalculate_tax_class_moves()). A line saved before this was written has
+	 * none, and keeps its class.
+	 */
+	private const TAX_CLASS_ORIGIN_META = '_wc_connect_tax_class_origin';
 
 	/**
 	 * Hidden order meta: the order has the note that it got no tax because the tax service
@@ -1161,6 +1185,7 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_before_order_item_object_save', array( $this, 'remember_order_item_base_before_save' ), 10, 1 );
 		add_action( 'woocommerce_before_order_item_object_save', array( $this, 'keep_details_of_removed_tax_rate' ), 10, 1 );
 		add_action( 'woocommerce_before_order_item_object_save', Closure::fromCallable( array( $this, 'remember_order_item_taxed_tax_class' ) ), 10, 1 );
+		add_action( 'woocommerce_before_order_item_object_save', Closure::fromCallable( array( $this, 'remember_order_item_tax_class_origin' ) ), 10, 1 );
 		add_action( 'woocommerce_order_item_after_calculate_taxes', Closure::fromCallable( array( $this, 'forget_taxed_tax_class_after_calculate_taxes' ) ), 10, 1 );
 		add_action( 'woocommerce_rest_set_order_item', array( $this, 'keep_saved_tax_class_on_locked_order' ), 10, 2 );
 		add_action( 'woocommerce_after_order_item_object_save', array( $this, 'remember_order_item_created' ), 10, 1 );
@@ -1949,8 +1974,9 @@ class WC_Connect_TaxJar_Integration {
 			$address = $this->fill_missing_backend_street( $address, $order );
 		}
 
-		// Recalculate taxes each line in its product's current class, and asks about it in
-		// that class. Update and Save don't: they recalculate no tax.
+		// Recalculate taxes each line whose class was copied from its product in the
+		// product's current class, and asks about it in that class. Update and Save don't:
+		// they recalculate no tax.
 		unset( $this->recalculate_tax_class_moves[ (int) $order_id ], $this->recalculate_tax_class_notes[ (int) $order_id ] );
 		if ( doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) ) {
 			$this->recalculate_tax_class_moves[ (int) $order_id ] = $this->find_recalculate_tax_class_moves( $order );
@@ -2041,11 +2067,19 @@ class WC_Connect_TaxJar_Integration {
 	 * The product lines Recalculate moves to their product's current tax class.
 	 *
 	 * A line keeps the class it was added in, and the order screen posts it back with
-	 * every Recalculate. Until the order's tax is locked (see order_tax_is_locked()), the
-	 * order follows its products, as a REST or app edit that sends the product does: the
-	 * line is asked about and taxed in its product's class, and the answer is saved
-	 * there. Not a line whose product was deleted, nor one whose product is in a class
-	 * the store no longer has.
+	 * every Recalculate. Until the order's tax is locked (see order_tax_is_locked()), a
+	 * line whose class was copied from its product follows the product when the product's
+	 * own class changes: the line is asked about and taxed in its product's class, and
+	 * the answer is saved there.
+	 *
+	 * Only a line that still has the class it copied, and whose product's own class is no
+	 * longer that class (see TAX_CLASS_ORIGIN_META). A class a per-customer filter gave
+	 * the line at checkout, or that was set on the line on purpose, stays: the admin's
+	 * Recalculate cannot tell what the customer's class would be. So does the class of
+	 * a line with no record, saved before it was written, of a line whose product was
+	 * deleted, and of one whose product is in a class the store no longer has. So does a
+	 * line whose product a woocommerce_product_get_tax_class filter gives another class
+	 * than its own in this request: a checkout would not use the product's own class.
 	 *
 	 * @param WC_Order $order The order, before the form is saved.
 	 * @return array<int, string> The new class of each line that moves, by line id.
@@ -2057,14 +2091,23 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
+			$origin = $this->get_order_item_tax_class_origin( $item );
+			if ( null === $origin || ! $origin['copied'] || $origin['product_tax_class'] !== (string) $item->get_tax_class() ) {
+				continue;
+			}
+
 			$product = $item->get_product();
 			if ( ! $product instanceof WC_Product ) {
 				continue;
 			}
 
-			// A variation "Same as parent" gives its parent's class, as set_product() sets it.
-			$tax_class = (string) $product->get_tax_class();
-			if ( $tax_class === (string) $item->get_tax_class() || ( '' !== $tax_class && ! in_array( $tax_class, WC_Tax::get_tax_class_slugs(), true ) ) ) {
+			// A filter that gives this request another class than the product's own means a
+			// checkout would not use the product's own class either: the line stays.
+			$tax_class = self::get_product_own_tax_class( $product );
+			if ( $tax_class !== (string) $product->get_tax_class() ) {
+				continue;
+			}
+			if ( $tax_class === $origin['product_tax_class'] || ( '' !== $tax_class && ! in_array( $tax_class, WC_Tax::get_tax_class_slugs(), true ) ) ) {
 				continue;
 			}
 
@@ -2072,6 +2115,98 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $moves;
+	}
+
+	/**
+	 * A product's own tax class: the one saved on it, which no woocommerce_product_get_tax_class
+	 * filter changes. A variation "Same as parent" gives its parent's.
+	 *
+	 * @param WC_Product $product A product.
+	 * @return string The class slug, '' for Standard.
+	 */
+	private static function get_product_own_tax_class( WC_Product $product ) {
+		$tax_class = (string) $product->get_tax_class( 'edit' );
+		if ( 'parent' === $tax_class && $product instanceof WC_Product_Variation ) {
+			$parent_data = $product->get_parent_data();
+			$tax_class   = (string) ( $parent_data['tax_class'] ?? '' );
+		}
+
+		return $tax_class;
+	}
+
+	/**
+	 * Record where a line's tax class came from (see TAX_CLASS_ORIGIN_META) when the line
+	 * is added, and when a save changes its class or its product.
+	 *
+	 * Other saves leave the record as it is, so a line added in Standard whose product
+	 * moved to another class since still shows that it copied Standard. A new line that
+	 * already carries a record, copied from another line with its class, keeps it, and so
+	 * does a line saved empty and then filled that way, as Subscriptions creates a renewal
+	 * order's lines. A line whose product was deleted gets none.
+	 *
+	 * Hooked to woocommerce_before_order_item_object_save by init().
+	 *
+	 * @param WC_Order_Item|mixed $item The item about to be saved.
+	 */
+	private function remember_order_item_tax_class_origin( $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product ) {
+			return;
+		}
+
+		if ( $item->get_id() ) {
+			// get_data() still holds the saved values until the save applies the changes.
+			$saved   = $item->get_data();
+			$changes = $item->get_changes();
+			$changed = false;
+			foreach ( array( 'tax_class', 'product_id', 'variation_id' ) as $prop ) {
+				if ( array_key_exists( $prop, $changes ) && (string) $saved[ $prop ] !== (string) $changes[ $prop ] ) {
+					$changed = true;
+				}
+			}
+			if ( ! $changed ) {
+				return;
+			}
+			// A line saved empty, then filled from another line with its record, keeps it:
+			// Subscriptions adds a renewal order's line first, then copies the subscription's.
+			if ( ! (int) $saved['product_id'] && ! (int) $saved['variation_id'] && null !== $this->get_order_item_tax_class_origin( $item ) ) {
+				return;
+			}
+		} elseif ( null !== $this->get_order_item_tax_class_origin( $item ) ) {
+			return;
+		}
+
+		$product = $item->get_product();
+		if ( ! $product instanceof WC_Product ) {
+			$item->delete_meta_data( self::TAX_CLASS_ORIGIN_META );
+			return;
+		}
+
+		$product_tax_class = self::get_product_own_tax_class( $product );
+		$item->update_meta_data(
+			self::TAX_CLASS_ORIGIN_META,
+			array(
+				'product_tax_class' => $product_tax_class,
+				'copied'            => $product_tax_class === (string) $item->get_tax_class(),
+			)
+		);
+	}
+
+	/**
+	 * Where a line's tax class came from, as remember_order_item_tax_class_origin() recorded it.
+	 *
+	 * @param WC_Order_Item_Product $item A line item.
+	 * @return array{product_tax_class: string, copied: bool}|null Null when the line has no record.
+	 */
+	private function get_order_item_tax_class_origin( WC_Order_Item_Product $item ) {
+		$origin = $item->get_meta( self::TAX_CLASS_ORIGIN_META, true, 'edit' );
+		if ( ! is_array( $origin ) || ! isset( $origin['product_tax_class'], $origin['copied'] ) || ! is_string( $origin['product_tax_class'] ) ) {
+			return null;
+		}
+
+		return array(
+			'product_tax_class' => $origin['product_tax_class'],
+			'copied'            => true === $origin['copied'],
+		);
 	}
 
 	/**
@@ -3549,7 +3684,9 @@ class WC_Connect_TaxJar_Integration {
 	 * breakdown or shipping, a non-object line item) are tolerated further down.
 	 *
 	 * @param mixed $taxjar_resp_tax TaxJar response tax node. Expected to be an object.
-	 * @param array $body            Body of TaxJar request.
+	 * @param array $body            Body of TaxJar request, with the customer's address as
+	 *                               typed. Called from outside calculate_tax(), the filter
+	 *                               gets it as both its third and fourth argument.
 	 *
 	 * @return mixed The tax object with its rates overridden, or the input returned
 	 *               unchanged when it is not an object.
@@ -3560,7 +3697,23 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
-		$new_tax_rate  = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body ) );
+		$sent_body     = is_array( $this->override_sent_body ) ? $this->override_sent_body : $body;
+
+		/**
+		 * Filter the tax rate TaxJar answered for a lookup.
+		 *
+		 * @since 3.7.9 The fourth argument, `$sent_body`.
+		 *
+		 * @param float|string $rate      Rate TaxJar answered.
+		 * @param object       $tax       TaxJar response tax node.
+		 * @param array        $body      Request body, with the customer's address as typed
+		 *                                in its `to_*` fields.
+		 * @param array        $sent_body Request body as sent to TaxJar. Its `to_zip`,
+		 *                                `to_city` and `to_street` can hold the address
+		 *                                TaxJar's address validation checked (a ZIP+4, a
+		 *                                corrected city or street) instead of the typed one.
+		 */
+		$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body, $sent_body ) );
 
 		if ( $new_tax_rate === $original_rate ) {
 			return $taxjar_resp_tax;
@@ -3915,8 +4068,17 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $body );
-		$taxes        = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
+		// The override filter's third argument has always held the address as typed, so
+		// callbacks that match it keep working. The body sent to TaxJar is its fourth.
+		$typed_body               = $destination_for_tax !== $destination ? array_merge( $body, $destination->to_taxjar_body( 'to_' ) ) : $body;
+		$outer_sent_body          = $this->override_sent_body;
+		$this->override_sent_body = $body;
+		try {
+			$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $typed_body );
+		} finally {
+			$this->override_sent_body = $outer_sent_body;
+		}
+		$taxes = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
 
 		return $taxes;
 	} // End calculate_tax().
@@ -8225,6 +8387,7 @@ class WC_Connect_TaxJar_Integration {
 
 		$hidden_keys[] = self::ADDED_AFTER_TAX_CHARGED_META;
 		$hidden_keys[] = self::TAXED_TAX_CLASS_META;
+		$hidden_keys[] = self::TAX_CLASS_ORIGIN_META;
 
 		return $hidden_keys;
 	}
