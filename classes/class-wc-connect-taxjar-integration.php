@@ -505,7 +505,8 @@ class WC_Connect_TaxJar_Integration {
 	 * A server error, a rate limit or a timeout is not cached, so a cart totalled
 	 * several times in one request would ask TaxJar again each time. Keyed by cache
 	 * key, values are what smartcalcs_request() returned. Kept for this request only,
-	 * so the next request asks again.
+	 * so the next request asks again. The lookup before a payment clears it (see
+	 * ask_again_before_payment()).
 	 *
 	 * @var array<string, mixed>
 	 */
@@ -10057,7 +10058,9 @@ class WC_Connect_TaxJar_Integration {
 	 * The cart was taxed from the rate table instead. With no saved rate for the address,
 	 * the order is placed with no tax, and the merchant is told: a note on the order and
 	 * the admin notice. Orders made by WC_Checkout::create_order(), as classic checkout
-	 * and phone order plugins make them, and by the Store API's checkout.
+	 * and phone order plugins make them, and by the Store API's checkout. Not an existing
+	 * order paid through the Store API: it was not made from the cart (see
+	 * is_store_api_order_payment()).
 	 *
 	 * Hooked to woocommerce_checkout_order_created and
 	 * woocommerce_store_api_checkout_order_processed by init().
@@ -10065,7 +10068,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function note_untaxed_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $this->order_got_no_tax( $order ) ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || $this->is_store_api_order_payment() || ! $this->order_got_no_tax( $order ) ) {
 			return;
 		}
 
@@ -10077,13 +10080,18 @@ class WC_Connect_TaxJar_Integration {
 	 * recalculation asks the tax service again while it is not locked. See
 	 * LOOKUP_UNANSWERED_META_KEY.
 	 *
+	 * Not an existing order paid through the Store API: it was not made from the cart,
+	 * which WooCommerce can total while it loads the session of that request. Marking it
+	 * as asked in this request would stop look_up_order_before_store_api_payment() from
+	 * asking TaxJar for its tax before the payment.
+	 *
 	 * Hooked to woocommerce_checkout_order_created and
 	 * woocommerce_store_api_checkout_order_processed by init().
 	 *
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function mark_unanswered_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() || $this->is_store_api_order_payment() ) {
 			return;
 		}
 
@@ -10384,8 +10392,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When the lookup changed the order's total.
 	 */
 	private function look_up_order_before_store_api_payment( $order ) {
-		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
-		if ( ! is_string( $route ) || 1 !== preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route ) ) {
+		if ( ! $this->is_store_api_order_payment() ) {
 			return;
 		}
 
@@ -10395,14 +10402,29 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Whether this request pays for an existing order through the Store API
+	 * (POST /wc/store/v1/checkout/<id>). WooCommerce fires
+	 * woocommerce_store_api_checkout_order_processed there too, for that order, as it does
+	 * on the checkout route for the order a cart places.
+	 *
+	 * @return bool
+	 */
+	private function is_store_api_order_payment() {
+		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
+
+		return is_string( $route ) && 1 === preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route );
+	}
+
+	/**
 	 * Look up an order whose last lookup got no answer before its customer pays for it,
 	 * and add the note when it fails again. See look_up_order_before_payment().
 	 *
 	 * Each payment makes one TaxJar request, or none when the same request was answered
 	 * within the hour (see smartcalcs_cache_request()). It waits the API client's full
 	 * time limit, as placing an order does, and asks even when the payment page's lookup
-	 * failed less than a minute ago: the tax charged now is final. A lookup that gets no
-	 * answer here is remembered for the payment page (see look_up_order_on_pay_page()).
+	 * failed less than a minute ago, or the same lookup failed for the cart earlier in this
+	 * request: the tax charged now is final. A lookup that gets no answer here is
+	 * remembered for the payment page (see look_up_order_on_pay_page()).
 	 *
 	 * @param WC_Order|mixed $order The order being paid.
 	 * @return bool Whether the recalculation changed the order's total, so the payment must not go ahead.
@@ -10432,7 +10454,10 @@ class WC_Connect_TaxJar_Integration {
 		// it. A new one, from an answer or from the saved rates a failed lookup fell back
 		// on, is not paid unseen.
 		$total_before = $this->order_totals_before_payment[ (int) $order->get_id() ] ?? wc_format_decimal( $order->get_total(), wc_get_price_decimals() );
-		$outcome      = $this->look_up_unanswered_order( $order, true );
+		// A cart lookup with the same body may have failed earlier in this request, under the
+		// cart's shorter time limit. The payment asks again, with the full one.
+		$this->failed_lookups_in_request = array();
+		$outcome                         = $this->look_up_unanswered_order( $order, true );
 		if ( 'unanswered' === $outcome ) {
 			$this->remember_tax_before_saved_rates( $order );
 		}

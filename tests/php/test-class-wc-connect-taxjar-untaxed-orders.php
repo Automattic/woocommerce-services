@@ -3597,6 +3597,126 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Total the shopper's cart while TaxJar does not answer, as WooCommerce does when it
+	 * loads the session at the start of a request whose session has no cart totals, or
+	 * that merges a saved cart after login. The lookup can also be a failure remembered
+	 * from the checkout moments ago.
+	 *
+	 * @param string|int $outage How TaxJar fails for the cart (see fake_taxjar()).
+	 */
+	private function total_cart_without_an_answer( $outage ) {
+		$this->assertNotEmpty( WC()->cart->get_cart(), 'The cart holds the item' );
+		$taxjar       = $this->taxjar;
+		$failed       = count( $this->failed_carts );
+		$this->taxjar = $outage;
+		WC()->cart->calculate_totals();
+		$this->taxjar = $taxjar;
+		$this->assertCount( $failed + 1, $this->failed_carts, 'The cart lookup got no answer' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route asks TaxJar for the order even when the shopper's cart was totalled in the same request without an answer (WOOTAX-506): a new total stops the payment once.
+	 */
+	public function test_store_api_payment_asks_the_tax_service_after_a_failed_cart_lookup_in_the_same_request() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$this->total_cart_without_an_answer( 'timeout' );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once, for the order' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route asks TaxJar for the order with the full time limit even when the shopper's cart sent the same lookup earlier in the request and it timed out on the cart's shorter limit (WOOTAX-506).
+	 */
+	public function test_store_api_payment_asks_again_after_the_same_lookup_timed_out_for_the_cart_in_the_same_request() {
+		$this->record_remembered_failures();
+		$order = $this->order_placed_during_an_outage( false );
+		// A minute later: the checkout's failure is no longer remembered, so the cart's lookup goes out.
+		foreach ( array_keys( $this->remembered_failures ) as $transient ) {
+			delete_transient( $transient );
+		}
+		$this->taxjar        = 'answer';
+		$lookups             = $this->lookups;
+		$this->seen_timeouts = array();
+		$this->total_cart_without_an_answer( 'timeout' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'The cart lookup went out' );
+		$this->assertSame( array( 10 ), $this->seen_timeouts, 'With the cart limit' );
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$this->assertSame( $lookups + 2, $this->lookups, 'TaxJar is asked again, for the order' );
+		$this->assertSame( array( 10, 60 ), $this->seen_timeouts, 'The payment waits the full limit' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route after the shopper's cart was totalled in the same request without an answer, while TaxJar still does not answer, goes ahead with the note that says so, and no checkout note (WOOTAX-506).
+	 */
+	public function test_store_api_payment_after_a_failed_cart_lookup_while_the_tax_service_does_not_answer_goes_ahead_with_a_note() {
+		$order          = $this->order_placed_during_an_outage( false );
+		$untaxed_before = count( $this->untaxed_notes( $order ) );
+		$this->total_cart_without_an_answer( 503 );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once, for the order' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertCount( 1, $this->paid_without_answer_notes( $order ), 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertCount( $untaxed_before, $this->untaxed_notes( $order ), 'No checkout note for an order that was not placed' );
+	}
+
+	/**
+	 * @testdox A block checkout on the Store API's own route (POST /wc/store/v1/checkout) with no answer still notes and marks the order it places: only the route that pays for an existing order is skipped (WOOTAX-506).
+	 */
+	public function test_block_checkout_route_without_an_answer_still_notes_and_marks_the_order() {
+		$this->taxjar = 'timeout';
+		$this->fill_cart_at_checkout();
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+
+		$order = $this->store_api_order();
+
+		$this->assert_untaxed_and_told( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route for an order that was not placed from the cart gets no checkout note and no mark when the shopper's cart was totalled in the same request without an answer (WOOTAX-506).
+	 */
+	public function test_store_api_payment_after_a_failed_cart_lookup_leaves_an_unmarked_order_alone() {
+		$order        = $this->admin_order();
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$this->total_cart_without_an_answer( 503 );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups, $this->lookups, 'TaxJar is not asked for an order that is not marked' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No checkout note for an order that was not placed from the cart' );
+	}
+
+	/**
 	 * The notes that say the order's tax was recalculated, as plain text.
 	 *
 	 * @param WC_Order $order Order.
