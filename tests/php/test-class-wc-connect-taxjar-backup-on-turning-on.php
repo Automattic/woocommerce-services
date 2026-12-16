@@ -1694,6 +1694,33 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Turning automated taxes on in a store without tax rates has nothing to back up: it writes
+	 * no CSV, leaves no note of a failed backup and logs nothing.
+	 *
+	 * @dataProvider provide_turning_on
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	public function test_turning_on_without_rates_leaves_no_failed_backup( $how ) {
+		wp_set_current_user( $this->owner );
+		$this->clear_rates();
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->never() )->method( 'log' );
+
+		if ( 'setup_wizard' === $how ) {
+			update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+			$this->init_integration( $logger );
+		} else {
+			$this->init_integration( $logger );
+			$this->save_choice( $how, 'yes' );
+		}
+
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: automated taxes must be on.' );
+		$this->assertCount( 0, $this->backups(), 'There are no rates to back up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'No failed backup must be noted.' );
+	}
+
+	/**
 	 * Record the queries of the backup's database lock and of a reload of the autoloaded options.
 	 *
 	 * @param string $query SQL query.
