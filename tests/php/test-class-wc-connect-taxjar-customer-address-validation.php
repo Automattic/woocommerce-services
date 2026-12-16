@@ -786,6 +786,31 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertSame( '81323-2100', $calls[0][0]['to_zip'] );
 	}
 
+	/**
+	 * @testdox A direct call to maybe_override_taxjar_tax() after a lookup gives the filter its own body as the fourth argument, not the body that lookup sent (WOOTAX-515).
+	 */
+	public function test_override_filter_direct_call_after_lookup_gets_its_own_body() {
+		$sent_bodies = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$sent_bodies ) {
+				$sent_bodies[] = $sent_body;
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$body = array( 'to_zip' => '80202' );
+		$this->integration->maybe_override_taxjar_tax( (object) array( 'rate' => 0.05 ), $body );
+
+		$this->assertCount( 2, $sent_bodies );
+		$this->assertSame( '81323-9733', $sent_bodies[0]['to_zip'], 'the lookup passes the body it sent' );
+		$this->assertSame( $body, $sent_bodies[1], 'the direct call does not get the body the lookup sent' );
+	}
+
 	// -------------------------------------------------------------------------
 	// Orders
 	// -------------------------------------------------------------------------
