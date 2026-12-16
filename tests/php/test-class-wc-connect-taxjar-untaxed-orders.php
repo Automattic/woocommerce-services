@@ -4312,7 +4312,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
 		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
-		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark shown' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked, so it is looked up again if its refund is deleted' );
 	}
 
 	/**

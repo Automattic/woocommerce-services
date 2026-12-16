@@ -1446,6 +1446,49 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A refund of $0 that only returns a line locks the order too: any refund counts (WOOTAX-413).
+	 */
+	public function test_zero_refund_locks_the_order() {
+		$fixture = $this->create_placed_order();
+		$refund  = wc_create_refund(
+			array(
+				'order_id'   => $fixture['order']->get_id(),
+				'amount'     => 0,
+				'line_items' => array(
+					$fixture['a'] => array(
+						'qty'          => 1,
+						'refund_total' => 0,
+						'refund_tax'   => array(),
+					),
+				),
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+		$this->forget_created_in_request();
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $fixture['order']->get_id() )->get_total_refunded(), 0.001, 'Precondition: nothing refunded' );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['b'],
+						'quantity' => 1,
+						'subtotal' => '5.00',
+						'total'    => '5.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B keeps the tax it was charged' );
+		// Charged: A 0.60 + B 1.20, shipping 0.60. Total 10 + 5 + 10 + 2.40.
+		$this->assert_order_tax( $order, 1.80, 0.60, 27.40 );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
+	}
+
+	/**
 	 * @testdox Deleting an order's only refund unlocks it again: its next edit asks TaxJar and follows it (George on WOOTAX-413).
 	 */
 	public function test_deleting_the_only_refund_unlocks_the_order() {
