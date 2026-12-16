@@ -11,7 +11,7 @@
  *
  * The store is in Denver, CO 80202. A fake TaxJar answers each line with 6% (state 2.9%
  * + city 3.1%), or with the state's 2.9% alone for a line sent with the clothing product
- * tax code 20010.
+ * tax code 20010, or with 0% for an exempt line (99999).
  *
  * The fixture order was taxed at 6% when it was placed:
  *
@@ -151,15 +151,19 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
-			$rates = '20010' === (string) $line_item['product_tax_code']
-				? array(
-					'state_tax_rate' => 0.029,
+			$rates = array(
+				'state_tax_rate' => 0.029,
+				'city_tax_rate'  => 0.031,
+			);
+			if ( '20010' === (string) $line_item['product_tax_code'] ) {
+				$rates['city_tax_rate'] = 0.0;
+			} elseif ( '99999' === (string) $line_item['product_tax_code'] ) {
+				// An exempt line, such as one in Zero rate.
+				$rates = array(
+					'state_tax_rate' => 0.0,
 					'city_tax_rate'  => 0.0,
-				)
-				: array(
-					'state_tax_rate' => 0.029,
-					'city_tax_rate'  => 0.031,
 				);
+			}
 
 			$line_items[] = array_merge(
 				array( 'id' => $line_item['id'] ),
@@ -735,5 +739,239 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 		$this->assertEqualsWithDelta( 1.80, (float) $order->get_cart_tax(), 0.001 );
 		$this->assertCount( 0, $this->requests );
 		$this->assertSame( array(), $this->class_notes( $order ) );
+	}
+
+	// -------------------------------------------------------------------------
+	// WOOTAX-514: only a line whose class was copied from its product follows it
+	// -------------------------------------------------------------------------
+
+	/**
+	 * The hidden meta that records where a line's tax class came from.
+	 */
+	const ORIGIN_META = '_wc_connect_tax_class_origin';
+
+	/**
+	 * Start the next PHP request: forget what this one saved and asked.
+	 */
+	private function start_new_request() {
+		$property = new ReflectionProperty( $this->integration, 'order_item_base_before_save' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
+		$this->forget_created_in_request();
+		$this->requests = array();
+	}
+
+	/**
+	 * Take the T-shirt line's tax off, as an order whose T-shirt line is in Zero rate was
+	 * charged: cart tax 1.20 (the Mug), total 31.20. Its class stays as it is.
+	 *
+	 * @param array $fixture See create_placed_order().
+	 * @return WC_Order The order read back.
+	 */
+	private function untax_shirt( array $fixture ) {
+		$order = wc_get_order( $fixture['order']->get_id() );
+		$shirt = $order->get_item( $fixture['shirt'], false );
+		$shirt->set_taxes( false );
+		$shirt->save();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$tax_line->set_tax_total( 1.2 );
+			$tax_line->save();
+		}
+		$order->set_cart_tax( 1.2 );
+		$order->set_total( 31.2 );
+		$order->save();
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * @testdox Recalculate keeps a line in the tax class a per-customer woocommerce_product_get_tax_class filter gave it at checkout: the admin's Recalculate can't see the customer's class, and the product's own class did not change.
+	 */
+	public function test_recalculate_keeps_class_a_per_customer_filter_gave_the_line() {
+		$customer_id = self::factory()->user->create( array( 'role' => 'customer' ) );
+		$admin_id    = get_current_user_id();
+		$filter      = static function ( $tax_class ) use ( $customer_id ) {
+			return get_current_user_id() === $customer_id ? 'zero-rate' : $tax_class;
+		};
+		add_filter( 'woocommerce_product_get_tax_class', $filter );
+
+		try {
+			// Checkout: the customer is the current user, and each line gets the class the filter gives.
+			wp_set_current_user( $customer_id );
+			$fixture = $this->create_placed_order();
+			wp_set_current_user( $admin_id );
+			$this->assertSame( 'zero-rate', $fixture['order']->get_item( $fixture['shirt'] )->get_tax_class(), 'checkout gave the customer Zero rate' );
+			$order = $this->untax_shirt( $fixture );
+
+			$order = $this->press_recalculate( $order );
+		} finally {
+			remove_filter( 'woocommerce_product_get_tax_class', $filter );
+		}
+
+		$this->assertSame( 'zero-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps the class the customer got' );
+		$this->assertSame( 'zero-rate', $order->get_item( $fixture['mug'] )->get_tax_class(), 'so does the Mug line' );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'the customer pays no tax' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
+
+	/**
+	 * @testdox Recalculate keeps a line in a tax class code set on it on purpose, also after its product moved to another class.
+	 */
+	public function test_recalculate_keeps_class_set_on_the_line_in_code() {
+		$fixture = $this->create_placed_order();
+		$shirt   = $fixture['order']->get_item( $fixture['shirt'], false );
+		$shirt->set_tax_class( 'zero-rate' );
+		$shirt->save();
+		$order = $this->untax_shirt( $fixture );
+		$this->move_product( $order, $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( 'zero-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps the class set on it' );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: Zero rate' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['mug'] ), 0.001, 'Mug: $20 at 6%' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
+
+	/**
+	 * @testdox Recalculate keeps a line in a tax class a REST API request set on it, also after its product moved to another class.
+	 */
+	public function test_recalculate_keeps_class_set_on_the_line_through_rest() {
+		$fixture = $this->create_placed_order();
+
+		$request = new WP_REST_Request( 'PUT', '/wc/v3/orders/' . $fixture['order']->get_id() );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body(
+			wp_json_encode(
+				array(
+					'line_items' => array(
+						array(
+							'id'        => $fixture['shirt'],
+							'tax_class' => 'zero-rate',
+						),
+					),
+				)
+			)
+		);
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertSame( 200, $response->get_status(), 'REST update failed: ' . wp_json_encode( $response->get_data() ) );
+		$this->start_new_request();
+
+		$order = wc_get_order( $fixture['order']->get_id() );
+		$this->assertSame( 'zero-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the request set Zero rate' );
+		$this->move_product( $order, $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( 'zero-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps the class the request set' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: Zero rate' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
+
+	/**
+	 * @testdox Recalculate keeps the class of a line saved before its origin was recorded, as before version 3.7.9, also after its product moved to another class.
+	 */
+	public function test_recalculate_keeps_class_of_line_with_no_record() {
+		$fixture = $this->create_placed_order();
+		$shirt   = $fixture['order']->get_item( $fixture['shirt'], false );
+		$this->assertTrue( $shirt->meta_exists( self::ORIGIN_META ), 'a new line records where its class came from' );
+		$shirt->delete_meta_data( self::ORIGIN_META );
+		$shirt->save_meta_data();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps its class' );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertSame( '', $this->sent_tax_code( $this->requests[0], $order, $fixture['shirt'] ), 'the T-shirt is asked about in its own class' );
+		$this->assertEqualsWithDelta( 0.60, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: $10 at 6%' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
+
+	/**
+	 * @testdox Recalculate still moves a line whose product moved to another class after the line was added, when the order was saved in between.
+	 */
+	public function test_recalculate_moves_line_after_save_when_product_class_changed() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$order = $this->press_save( $fixture['order'] );
+		$this->start_new_request();
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line follows its product' );
+		$this->assertEqualsWithDelta( 0.29, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: $10 at the clothing 2.9%' );
+		$this->assertSame(
+			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product.' ),
+			$this->class_notes( $order )
+		);
+	}
+
+	/**
+	 * @testdox A line Recalculate moved follows its product again when the product moves on, and stays when the product moves back to the class the line has.
+	 */
+	public function test_recalculate_moves_a_moved_line_again_when_product_moves_on() {
+		$fixture = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$order = $this->press_recalculate( $fixture['order'] );
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class() );
+		$this->start_new_request();
+
+		$this->move_product( $order, $fixture['shirt'], 'reduced-rate' );
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the line follows its product again' );
+		$this->start_new_request();
+
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'no change: the line stays' );
+		$this->assertCount( 2, $this->class_notes( $order ), 'one note per move' );
+	}
+
+	/**
+	 * @testdox Recalculate moves a variation line whose class is "Same as parent" when its parent product moves to another class.
+	 */
+	public function test_recalculate_moves_variation_line_when_parent_class_changes() {
+		$parent = new WC_Product_Variable();
+		$parent->set_name( 'Hoodie' );
+		$parent->save();
+		$variation = new WC_Product_Variation();
+		$variation->set_parent_id( $parent->get_id() );
+		$variation->set_regular_price( '10' );
+		$variation->set_tax_class( 'parent' );
+		$variation->save();
+		$this->products[] = $variation;
+		$this->products[] = $parent;
+
+		$fixture = $this->create_placed_order();
+		$order   = wc_get_order( $fixture['order']->get_id() );
+		$hoodie  = $order->add_product( wc_get_product( $variation->get_id() ), 1 );
+		$order->save();
+		$this->start_new_request();
+		$this->assertSame( '', wc_get_order( $order->get_id() )->get_item( $hoodie )->get_tax_class(), 'the line got its parent\'s Standard' );
+
+		$parent = wc_get_product( $parent->get_id() );
+		$parent->set_tax_class( $this->clothing_slug );
+		$parent->save();
+		// Recalculate is the next request: it reads the variation with its parent's class again.
+		// WooCommerce's product instance cache keeps it for this request only.
+		if ( class_exists( Automattic\WooCommerce\Internal\Caches\ProductCache::class ) ) {
+			wc_get_container()->get( Automattic\WooCommerce\Internal\Caches\ProductCache::class )->remove( $variation->get_id() );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $hoodie )->get_tax_class(), 'the Hoodie line follows its parent product' );
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line stays' );
+	}
+
+	/**
+	 * @testdox The order screen does not show the meta that records where a line's tax class came from.
+	 */
+	public function test_tax_class_origin_meta_is_hidden_on_order_screen() {
+		$this->assertContains( self::ORIGIN_META, apply_filters( 'woocommerce_hidden_order_itemmeta', array() ) );
 	}
 }
