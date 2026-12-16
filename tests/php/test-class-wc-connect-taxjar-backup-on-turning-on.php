@@ -1152,6 +1152,41 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Clearing the rates forgets the addresses matched to the tax areas' sets and a merge
+	 * stopped part way, as the rows go: on the settings page's backup, which empties the
+	 * table, and on the retry, which clears only the rates there at the failed try.
+	 */
+	public function test_clearing_the_rates_forgets_the_tax_area_matches() {
+		$lookup = \Automattic\WCServices\Tax\TaxAreaLookup::GENERATION_OPTION;
+		$merge  = \Automattic\WCServices\Tax\TaxAreaRates::MERGE_RUN_OPTION;
+
+		update_option( $lookup, 'before', false );
+		update_option( $merge, array( 'run' => 'stopped' ), false );
+		$this->init_integration();
+		$this->save_choice_from_settings_page( 'yes' );
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: the settings page must clear the rates.' );
+		$this->assertNotSame( 'before', get_option( $lookup ), 'The settings page\'s backup must forget the matches.' );
+		$this->assertFalse( get_option( $merge ), 'The settings page\'s backup must drop the stopped merge.' );
+
+		$this->delete_backups();
+		$this->add_manual_rate();
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->init_integration_without_writable_uploads();
+		$this->assertIsArray( get_option( self::BACKUP_PENDING ), 'Precondition: the backup must fail.' );
+		$this->add_manual_rate();
+		update_option( $lookup, 'before', false );
+		update_option( $merge, array( 'run' => 'stopped' ), false );
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$this->init_integration();
+
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the retry must clear only the rate there at the failed try.' );
+		$this->assertNotSame( 'before', get_option( $lookup ), 'The retry must forget the matches.' );
+		$this->assertFalse( get_option( $merge ), 'The retry must drop the stopped merge.' );
+	}
+
+	/**
 	 * Give the store's rate postcodes, so a backup that loses them shows.
 	 */
 	private function add_postcodes_to_the_manual_rate() {
