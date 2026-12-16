@@ -710,17 +710,27 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 			4
 		);
 
-		$this->look_up( array( 'to_zip' => '81323' ) );
+		// The typed city and street differ from the checked ones the stand-in answers, so a
+		// fix that put back only the typed ZIP fails here.
+		$this->look_up(
+			array(
+				'to_zip'    => '81323',
+				'to_city'   => 'Dolors',
+				'to_street' => '1000 Railroad Avenue N',
+			)
+		);
 
 		$this->assertCount( 1, $this->sent( 'taxes' ) );
 		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'], 'TaxJar still gets the checked address' );
+		$this->assertSame( 'Dolores', $this->sent( 'taxes' )[0]['to_city'], 'TaxJar still gets the checked city' );
+		$this->assertSame( '1000 Railroad Ave N', $this->sent( 'taxes' )[0]['to_street'], 'TaxJar still gets the checked street' );
 
 		$this->assertCount( 1, $calls );
 		list( $body, $sent_body ) = $calls[0];
 
 		$this->assertSame( '81323', $body['to_zip'], 'the third argument holds the ZIP as typed' );
-		$this->assertSame( 'Dolores', $body['to_city'] );
-		$this->assertSame( '1000 Railroad Ave N', $body['to_street'] );
+		$this->assertSame( 'Dolors', $body['to_city'], 'the third argument holds the city as typed' );
+		$this->assertSame( '1000 Railroad Avenue N', $body['to_street'], 'the third argument holds the street as typed' );
 		$this->assertSame( 'CO', $body['to_state'] );
 		$this->assertSame( 'US', $body['to_country'] );
 		$this->assertArrayHasKey( 'line_items', $body, 'the third argument is still the whole request body' );
