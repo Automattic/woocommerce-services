@@ -161,6 +161,40 @@ describe( 'Shipping label purchase', () => {
 		expect( noticeTexts() ).to.eql( [ 'Unrelated error', 'Carrier unavailable' ] );
 	} );
 
+	it( 'excludes unpurchasable rates without borrowing another carrier’s shipment ID', async () => {
+		const incomplete = { ...priority, shipment_id: undefined };
+		post.mockResolvedValueOnce( {
+			rates: {
+				first: {
+					default: { shipment_id: ground.shipment_id, rates: [ incomplete, ground, express ] },
+					signature_required: { rates: [ { ...express, shipment_id: '' } ] },
+				},
+				second: { default: { rates: [ { ...ground, rate_id: undefined } ] } },
+			},
+		} );
+		await dispatch( confirmPackages( orderId, siteId ) );
+		const { available, values } = getForm( getState(), orderId, siteId ).rates;
+		expect( available.first.default.rates ).to.eql( [ ground, express ] );
+		expect( available.first.signature_required.rates ).to.eql( [] );
+		expect( values.first ).to.equal( '' );
+		expect( values.second.carrierId ).to.equal( 'ups' );
+		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( false );
+		dispatch( updateRate( orderId, siteId, 'first', 'Express', 'usps', false ) );
+		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( true );
+	} );
+
+	it( 'does not select a sole rate without a shipment ID or submit it for purchase', async () => {
+		post.mockResolvedValueOnce( {
+			rates: { ...quotes, second: { default: { rates: [ { ...ground, shipment_id: null } ] } } },
+		} );
+		await dispatch( confirmPackages( orderId, siteId ) );
+		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( false );
+		expect( getFormErrors( getState(), orderId, siteId ).rates.second[ 0 ] ).to.contain( 'No rates available' );
+		post.mockClear();
+		await dispatch( purchaseLabel( orderId, siteId ) );
+		expect( post.mock.calls.map( call => call[ 1 ] ) ).to.eql( [ api.url.getLabelRates( orderId ) ] );
+	} );
+
 	it( 'requires a quote for every package, even when the response omits one', async () => {
 		post.mockResolvedValueOnce( { rates: { first: quotes.first } } );
 		await dispatch( confirmPackages( orderId, siteId ) );

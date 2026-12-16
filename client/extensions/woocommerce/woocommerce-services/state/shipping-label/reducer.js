@@ -5,6 +5,7 @@
  */
 import {
 	each,
+	filter,
 	findIndex,
 	get,
 	includes,
@@ -1131,7 +1132,19 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_RATES ] = ( state, { rates, re
 	// Keep every requested package in validation, even if its quote was omitted.
 	const available = mapValues( state.form.packages.selected, ( pckg, packageId ) => {
 		const quote = rates && rates[ packageId ];
-		return quote && quote.default ? quote : { default: { rates: [] } };
+		if ( ! quote || ! quote.default ) {
+			return { default: { rates: [] } };
+		}
+
+		// Purchase needs the selected rate's shipment ID. The package-level ID
+		// can belong to a different carrier, even for the same service.
+		return mapValues( quote, group => ( {
+			...group,
+			rates: filter( group && group.rates, rate =>
+				rate && rate.service_id && rate.carrier_id &&
+				'string' === typeof rate.shipment_id && rate.shipment_id.trim()
+			),
+		} ) );
 	} );
 	const values = mapValues( available, quote => {
 		const options = quote.default.rates;
