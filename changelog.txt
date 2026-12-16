@@ -1,20 +1,20 @@
 *** WooCommerce Tax Changelog ***
 
 = 3.7.9 - 2026-xx-xx =
-* Add   - wc_services_validate_customer_tax_address filter. Return false to skip TaxJar's address check and look up the tax at the address as typed.
-* Add   - Warn on the Tax settings screen when a tax class name holds a TaxJar product tax code that TaxJar does not list, or that is not at the end of the name and so is not sent.
-* Add   - Warn on the Tax settings screen about saved state-wide tax rates that an earlier tax lookup may have changed to one town's rate, often 0%. No rate is changed.
-* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default. When on, tax rates are saved per county and city instead of per postcode, with tools to merge the rates saved before.
-* Fix   - Look up the tax at the address TaxJar's address check finds, with its full ZIP+4, so a made-up ZIP+4 or a misspelled town no longer charges another place's tax. The order keeps the address as typed.
-* Fix   - Ask the tax service again for an unpaid, unshipped order whose last tax lookup failed, instead of keeping $0 tax or the saved rates. Until then the order screen shows "Tax not calculated".
-* Fix   - Remove leftover $0 tax lines from subscriptions created before 3.7.8, so renewals stop copying them. Your own rates keep them, unless limited to a ZIP code or city and named like "County Tax".
-* Fix   - Ask the tax service again when a REST API or app edit changes an unpaid order's items, amounts, shipping or tax classes. The order kept its old rates and could get the wrong tax.
-* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of tax rates, so importing it restores the rates as they were.
-* Fix   - Take only the tax the order was charged off a discount fee that is not taxable. The cart, checkout, Recalculate and the REST API now give the same total.
-* Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service is down and no saved rates match. The tax dropped to $0 before; now it stays and the order gets a note.
-* Fix   - Tax each line in its product's current tax class when Recalculate is pressed on an unpaid, unshipped order. A note names each line that moved.
-* Fix   - Stop a line whose tax class changed without a tax recalculation from passing its old class's rates to new items in its new class.
-* Fix   - Back up and clear the store's own tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does. They were kept with no backup.
+* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
+* Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - Warn on the Tax settings screen about saved tax rates for a whole state that an earlier tax lookup may have given one town's rate.
+* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
+* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
+* Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of the tax rates.
+* Fix   - Remove $0 tax lines from older subscriptions before their next renewal, so renewal orders no longer copy them.
+* Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
+* Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
+* Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
+* Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
+* Fix   - Back up and clear the store's tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does.
+* Fix   - Only reuse a shipping service when the same carrier offers it for the current package. Hide rates missing a shipment ID and clear the previous error when retrying a label purchase.
 
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer from the tax service, so phone and manual order plugins can show it in their own screen.
