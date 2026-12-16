@@ -10,6 +10,7 @@ $notice-accent-hover: #213fd4;
 	justify-content: space-between;
 	gap: 12px;
 	padding: 12px;
+	overflow-wrap: anywhere;
 
 	&.is-dismissible {
 		padding-inline-end: 48px; // Room for the dismiss button.

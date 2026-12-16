@@ -152,7 +152,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The rendered "Connect" link carries a nonce for the accept action.
+	 * The rendered "Enable WooCommerce Tax" link carries a nonce for the accept action.
 	 */
 	public function test_tos_banner_link_carries_a_nonce() {
 		$nux    = $this->arm_banner();
@@ -764,8 +764,8 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 			),
 			'after connection'     => array(
 				'show_banner_after_connection',
-				'You can now enjoy automated sales tax calculation for US stores.',
-				'You can now enjoy automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+				'WooCommerce Tax gives you access to automated sales tax calculation for US stores.',
+				'WooCommerce Tax gives you access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'terms of service'     => array(
 				'show_tos_banner',
@@ -848,13 +848,23 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	public function test_banner_states_render_as_core_notices( $method, $as_owner, $status, $button_text, $shows_terms ) {
 		$output = $this->run_banner( $this->arm_banner( $as_owner ), $method )['output'];
 
-		$this->assertStringContainsString( 'class="notice wcs-nux__notice notice-' . $status . ' ', $output );
+		$tags = new WP_HTML_Tag_Processor( $output );
+		$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice' ) ) );
+		$this->assertTrue( $tags->has_class( 'notice' ) );
+		$this->assertTrue( $tags->has_class( 'notice-' . $status ) );
+		$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-text' ) ) );
+		$this->assertSame( 'success' === $status ? 'status' : null, $tags->get_attribute( 'role' ) );
+		$this->assertStringContainsString( 'WooCommerce Tax', $output );
 		$this->assertStringNotContainsString( '<img', $output );
 		$this->assertStringNotContainsString( '<h1', $output );
 
 		if ( null === $button_text ) {
-			$this->assertStringNotContainsString( 'wcs-nux__notice-action', $output );
+			$this->assertFalse( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-button' ) ) );
 		} else {
+			$description_id = $tags->get_attribute( 'id' );
+			$this->assertNotEmpty( $description_id );
+			$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-button' ) ) );
+			$this->assertSame( $description_id, $tags->get_attribute( 'aria-describedby' ) );
 			$this->assertMatchesRegularExpression( '/button-primary"[^>]*>\s*' . preg_quote( $button_text, '/' ) . '\s*</', $output );
 		}
 
@@ -863,6 +873,23 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		} else {
 			$this->assertStringNotContainsString( 'By clicking', $output );
 		}
+	}
+
+	/**
+	 * Only actions that accept the terms can have a "By clicking" line.
+	 */
+	public function test_banner_without_a_button_omits_the_terms_line() {
+		ob_start();
+		$this->get_nux()->show_nux_banner(
+			array(
+				'description'       => 'Ask the connection owner.',
+				'should_show_terms' => true,
+			)
+		);
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Ask the connection owner.', $output );
+		$this->assertStringNotContainsString( 'By clicking', $output );
 	}
 
 	/**

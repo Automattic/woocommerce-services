@@ -777,7 +777,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( 'You can now enjoy %s.', 'woocommerce-services' );
+			$description_base = __( 'WooCommerce Tax gives you access to %s.', 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
@@ -892,25 +892,26 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				return;
 			}
 
-			$status = isset( $content['status'] ) && in_array( $content['status'], array( 'success', 'info' ), true )
+			$description_id = wp_unique_id( 'wcs-nux-description-' );
+			$status         = isset( $content['status'] ) && in_array( $content['status'], array( 'success', 'info' ), true )
 				? $content['status']
 				: 'warning';
 
 			?>
 			<div class="notice wcs-nux__notice notice-<?php echo esc_attr( $status ); ?> <?php echo isset( $content['dismissible_id'] ) ? 'is-dismissible' : ''; ?>">
 				<div class="wcs-nux__notice-content">
-					<p class="wcs-nux__notice-content-text">
+					<p class="wcs-nux__notice-content-text" id="<?php echo esc_attr( $description_id ); ?>"<?php echo 'success' === $status ? ' role="status"' : ''; ?>>
 						<?php if ( ! empty( $content['title'] ) ) : ?>
 							<strong class="wcs-nux__notice-content-title"><?php echo esc_html( $content['title'] ); ?></strong>
 						<?php endif; ?>
 						<?php echo wp_kses( $content['description'], array( 'strong' => array() ) ); ?>
 					</p>
-					<?php if ( isset( $content['should_show_terms'] ) && $content['should_show_terms'] ) : ?>
+					<?php if ( isset( $content['button_text'] ) && ! empty( $content['should_show_terms'] ) ) : ?>
 						<p class="wcs-nux__notice-content-tos">
 							<?php
 							printf(
 								wp_kses(
-									/* translators: %1$s: button text, example values include "Install Jetpack and CONNECT >", "Activate Jetpack and CONNECT >", "CONNECT >", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
+									/* translators: %1$s: button text, e.g. "Enable WooCommerce Tax", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
 									__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
 									array(
 										'a' => array(
@@ -932,6 +933,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 						<a
 							class="wcs-nux__notice-content-button button button-primary"
 							href="<?php echo esc_url( $content['button_link'] ); ?>"
+							aria-describedby="<?php echo esc_attr( $description_id ); ?>"
 						>
 							<?php echo esc_html( $content['button_text'] ); ?>
 						</a>
@@ -944,6 +946,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							<button
 								type="submit"
 								class="woocommerce-services__connect-jetpack wcs-nux__notice-content-button button button-primary"
+								aria-describedby="<?php echo esc_attr( $description_id ); ?>"
 							>
 								<?php echo esc_html( $content['button_text'] ); ?>
 							</button>
