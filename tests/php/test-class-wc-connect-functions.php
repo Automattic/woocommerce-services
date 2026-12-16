@@ -154,6 +154,45 @@ class WP_Test_WC_Connect_Functions extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * The tax rate backup has every row, also past the 10,000 it used to stop at, so
+	 * importing it restores the whole table. Each row carries its tax class slug, the column
+	 * WooCommerce's Import CSV reads it from.
+	 */
+	public function test_backup_has_every_tax_rate_row_with_its_tax_class() {
+		global $wpdb;
+
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		$values = array();
+		for ( $i = 1; $i <= 10001; $i++ ) {
+			$values[] = $wpdb->prepare( '(%s, %s, %s, %s, %d, %d, %d, %s)', 'US', 'CO', '1.0000', 'Row ' . $i, 1, 0, 0, 10001 === $i ? 'reduced-rate' : '' );
+		}
+		$wpdb->query( "INSERT INTO {$wpdb->prefix}woocommerce_tax_rates ( tax_rate_country, tax_rate_state, tax_rate, tax_rate_name, tax_rate_priority, tax_rate_compound, tax_rate_shipping, tax_rate_class ) VALUES " . implode( ',', $values ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+
+		// A backup's name has the second it was written, so one written by an earlier test in
+		// the same second would be overwritten rather than added.
+		$pattern = wp_upload_dir()['basedir'] . '/woocommerce_uploads/taxes/taxjar-wc_tax_rates-*.csv';
+		foreach ( (array) glob( $pattern ) as $old_backup ) {
+			wp_delete_file( $old_backup );
+		}
+
+		try {
+			$this->assertTrue( WC_Connect_Functions::backup_existing_tax_rates() );
+
+			$backup = glob( $pattern );
+			$this->assertCount( 1, $backup );
+
+			$rows = $this->parse_csv( file_get_contents( $backup[0] ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+			$this->assertCount( 10002, $rows, 'Expected the header and every row.' );
+			$this->assertSame( array( 'US', 'CO', '*', '*', '1.0000', 'Row 10001', '1', '0', '0', 'reduced-rate' ), $rows[10001] );
+			$this->assertSame( '', $rows[1][9], 'The standard class is empty.' );
+		} finally {
+			$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
+	}
+
+	/**
 	 * Nothing to serialise produces no file content.
 	 */
 	public function test_rows_to_csv_returns_an_empty_string_for_no_rows() {
