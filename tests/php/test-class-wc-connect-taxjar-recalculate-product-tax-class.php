@@ -1031,4 +1031,49 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 		$this->assertSame( '', $this->sent_tax_code( $this->requests[0], $order, $fixture['shirt'] ), 'the T-shirt is asked about in its own class' );
 		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
 	}
+
+	/**
+	 * @testdox A new line copied from another line with its record keeps the record, so Recalculate treats it as the line it was copied from: $copied_line.
+	 *
+	 * @testWith ["a line whose class was copied from its product", "", "clothing"]
+	 *           ["a line set to Zero rate on purpose", "zero-rate", "zero-rate"]
+	 *
+	 * @param string $copied_line Which line is copied.
+	 * @param string $line_class  The class of the line copied.
+	 * @param string $expected    The copy's class after Recalculate, "clothing" for the product's new class.
+	 */
+	public function test_new_line_copied_with_its_record_keeps_it( $copied_line, $line_class, $expected ) {
+		$fixture = $this->create_placed_order();
+		$order   = $fixture['order'];
+		$shirt   = $order->get_item( $fixture['shirt'], false );
+		if ( '' !== $line_class ) {
+			$shirt->set_tax_class( $line_class );
+			$shirt->save();
+		}
+		$this->move_product( $order, $fixture['shirt'], $this->clothing_slug );
+
+		// Copied after the product moved, as a plugin copies a line with its props and meta.
+		$copy = new WC_Order_Item_Product();
+		$copy->set_props(
+			array(
+				'name'       => $shirt->get_name(),
+				'product_id' => $shirt->get_product_id(),
+				'quantity'   => $shirt->get_quantity(),
+				'tax_class'  => $shirt->get_tax_class(),
+				'subtotal'   => $shirt->get_subtotal(),
+				'total'      => $shirt->get_total(),
+			)
+		);
+		foreach ( $shirt->get_meta_data() as $meta ) {
+			$copy->update_meta_data( $meta->key, $meta->value );
+		}
+		$order->add_item( $copy );
+		$order->save();
+		$this->start_new_request();
+
+		$order = $this->press_recalculate( wc_get_order( $order->get_id() ) );
+
+		$expected = 'clothing' === $expected ? $this->clothing_slug : $expected;
+		$this->assertSame( $expected, $order->get_item( $copy->get_id() )->get_tax_class(), 'the copy is treated as the line it was copied from' );
+	}
 }
