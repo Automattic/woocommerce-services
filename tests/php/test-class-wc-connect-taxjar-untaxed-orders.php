@@ -3655,6 +3655,20 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A block checkout on the Store API's own route (POST /wc/store/v1/checkout) with no answer still notes and marks the order it places: only the route that pays for an existing order is skipped (WOOTAX-506).
+	 */
+	public function test_block_checkout_route_without_an_answer_still_notes_and_marks_the_order() {
+		$this->taxjar = 'timeout';
+		$this->fill_cart_at_checkout();
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+
+		$order = $this->store_api_order();
+
+		$this->assert_untaxed_and_told( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked' );
+	}
+
+	/**
 	 * @testdox A payment through the Store API's route for an order that was not placed from the cart gets no checkout note and no mark when the shopper's cart was totalled in the same request without an answer (WOOTAX-506).
 	 */
 	public function test_store_api_payment_after_a_failed_cart_lookup_leaves_an_unmarked_order_alone() {
