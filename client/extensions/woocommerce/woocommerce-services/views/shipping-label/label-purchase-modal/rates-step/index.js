@@ -8,7 +8,7 @@ import PropTypes from 'prop-types';
 import { connect } from 'react-redux';
 import { bindActionCreators } from 'redux';
 import { localize } from 'i18n-calypso';
-import { find, forEach, isEmpty, mapValues, some } from 'lodash';
+import { isEmpty, mapValues, some } from 'lodash';
 import formatCurrency from '@automattic/format-currency';
 import Gridicon from 'gridicons';
 
@@ -26,6 +26,7 @@ import {
 	getShippingLabel,
 	isLoaded,
 	getFormErrors,
+	getSelectedRate,
 	getTotalPriceBreakdown,
 } from 'woocommerce/woocommerce-services/state/shipping-label/selectors';
 import { getAllPackageDefinitions } from 'woocommerce/woocommerce-services/state/packages/selectors';
@@ -55,9 +56,7 @@ const ratesSummary = ( selectedRates, availableRates, total, packagesSaved, tran
 	// Show the service name and cost when only one service/package exists
 	if ( 1 === packageIds.length ) {
 		const packageId = packageIds[ 0 ];
-		const selectedRate = selectedRates[ packageId ];
-		const packageRates = availableRates[ packageId ].default.rates;
-		const rateInfo = find( packageRates, [ 'service_id', selectedRate ] );
+		const rateInfo = getSelectedRate( availableRates, packageId, selectedRates[ packageId ] );
 
 		if ( rateInfo ) {
 			return translate( '%(serviceName)s: %(rate)s', {
@@ -148,7 +147,7 @@ const showCheckoutShippingInfo = props => {
 	}
 };
 
-const RatesStep = props => {
+export const RatesStep = props => {
 	const {
 		siteId,
 		orderId,
@@ -165,20 +164,6 @@ const RatesStep = props => {
 	const toggleStepHandler = () => props.toggleStep( orderId, siteId, 'rates' );
 	const updateRateHandler = ( packageId, serviceId, carrierId, signatureRequired ) =>
 		props.updateRate( orderId, siteId, packageId, serviceId, carrierId, signatureRequired );
-
-	// Preselect rates for packages that have only one rate available.
-	forEach( form.packages.selected, ( selectedRate, pckgId ) => {
-		// Skip preselection for already selected values.
-		if( "" !==  values[ pckgId ] ) {
-			return;
-		}
-
-		if ( ( ! isEmpty( available ) ) && ( pckgId in available ) && ( 1 === available[ pckgId ].default.rates.length ) ) {
-			const signatureRequired = false; // Don't preselect signature.
-			const { service_id } = available[ pckgId ].default.rates[ 0 ];
-			updateRateHandler( pckgId, service_id, signatureRequired );
-		}
-	} );
 
 	return (
 		<StepContainer
