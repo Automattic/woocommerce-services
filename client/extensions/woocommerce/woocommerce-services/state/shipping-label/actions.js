@@ -16,7 +16,6 @@ import {
 	isBoolean,
 	isEqual,
 	map,
-	noop,
 	pick,
 	sumBy,
 	uniqBy,
@@ -37,6 +36,7 @@ import {
 	getFirstErroneousStep,
 	getShippingLabel,
 	getFormErrors,
+	getSelectedRate,
 	shouldFulfillOrder,
 	shouldEmailDetails,
 	isCustomsFormRequired
@@ -123,6 +123,7 @@ import {
 
 const PRINTING_FAILED_NOTICE_ID = 'label-image-download-failed';
 const PRINTING_IN_PROGRESS_NOTICE_ID = 'label-image-download-printing';
+const purchaseErrorNoticeId = orderId => `wcs-label-purchase-error-${ orderId }`;
 
 export const fetchLabelsData = ( orderId, siteId ) => dispatch => {
 	dispatch( {
@@ -270,7 +271,7 @@ const tryGetLabelRates = ( orderId, siteId, dispatch, getState ) => {
 
 	const customsItems = isCustomsFormRequired( getState(), orderId, siteId ) ? customs.items : null;
 	const apiPackages = map( packages.selected, pckg => convertToApiPackage( pckg, customsItems ) );
-	getRates( orderId, siteId, dispatch, origin.values, destination.values, apiPackages )
+	return getRates( orderId, siteId, dispatch, origin.values, destination.values, apiPackages )
 		.then( () => {
 			const useLastService = getUseLastService( getState(), siteId );
 			if ( false === useLastService ) {
@@ -345,24 +346,26 @@ export const getDefaultBoxSelection = ( orderId, siteId, getState ) => {
 }
 
 /**
- * If no service has been selected for this package, then get the last used service.
+ * The last service may not be offered for this destination or package.
+ *
  * @param {Number} orderId order ID
  * @param {Number} siteId site ID
  * @param {Function} getState getState function
- * @return {Object|undefined} packageId and boxId if default is needed.
+ * @return {Object|undefined} Package, service and carrier IDs if the rate is available.
  */
 export const getDefaultServiceSelection = ( orderId, siteId, getState ) => {
 	const state = getState();
 	const userMeta = getLabelSettingsUserMeta( state, siteId );
-	const labelState = getShippingLabel( state, orderId, siteId );
-	const selected = labelState.form.packages.selected;
-	const packageId = labelState.openedPackageId;
-	const pckg = selected[ packageId ];
-
-	if ( pckg && userMeta.last_service_id && userMeta.last_carrier_id ) {
-		return { packageId, serviceId: userMeta.last_service_id, carrierId: userMeta.last_carrier_id };
+	const { form, openedPackageId: packageId } = getShippingLabel( state, orderId, siteId );
+	if ( ! userMeta || ! form.packages.selected[ packageId ] ) {
+		return;
 	}
-}
+
+	const selection = { serviceId: userMeta.last_service_id, carrierId: userMeta.last_carrier_id };
+	if ( getSelectedRate( form.rates.available, packageId, selection ) ) {
+		return { packageId, ...selection };
+	}
+};
 
 export const openPrintingFlow = ( orderId, siteId ) => ( dispatch, getState ) => {
 	const state = getShippingLabel( getState(), orderId, siteId );
@@ -399,9 +402,8 @@ export const openPrintingFlow = ( orderId, siteId ) => ( dispatch, getState ) =>
 		dispatch( toggleStep( orderId, siteId, 'destination' ) );
 	}
 
-	waitForAllPromises( promisesQueue ).then( () =>
-		tryGetLabelRates( orderId, siteId, dispatch, getState )
-	).then( () => {
+	waitForAllPromises( promisesQueue ).then( () => {
+		tryGetLabelRates( orderId, siteId, dispatch, getState );
 		const useLastPackage = getUseLastPackage( getState(), siteId );
 		if ( false === useLastPackage ) {
 			return;
@@ -697,7 +699,7 @@ export const removeItem = ( orderId, siteId, packageId, itemIndex ) => ( dispatc
 export const confirmPackages = ( orderId, siteId ) => ( dispatch, getState ) => {
 	dispatch( toggleStep( orderId, siteId, 'packages' ) );
 	dispatch( savePackages( orderId, siteId ) );
-	tryGetLabelRates( orderId, siteId, dispatch, getState );
+	return tryGetLabelRates( orderId, siteId, dispatch, getState );
 };
 
 export const setContentsType = ( orderId, siteId, packageId, contentsType ) => ( {
@@ -845,13 +847,14 @@ const purchaseLabelResponse = ( orderId, siteId, response, error ) => {
 const handleLabelPurchaseError = ( orderId, siteId, dispatch, getState, error ) => {
 	dispatch( purchaseLabelResponse( orderId, siteId, null, true ) );
 	const noticeOptions = {
+		id: purchaseErrorNoticeId( orderId ),
 		button: translate( 'Go to Credit Cards settings.' ),
 		onClick: () => { window.open('admin.php?page=wc-settings&tab=shipping&section=woocommerce-services-settings') },
 	}
 	dispatch( NoticeActions.errorNotice( error.toString(), noticeOptions ) );
 	//re-request the rates on failure to avoid attempting repurchase of the same shipment id
 	dispatch( clearAvailableRates( orderId, siteId ) );
-	tryGetLabelRates( orderId, siteId, dispatch, getState, noop );
+	return tryGetLabelRates( orderId, siteId, dispatch, getState );
 };
 
 const getPDFFileName = ( orderId, isReprint = false ) => {
@@ -1132,7 +1135,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 		if ( saving ) {
 			dispatch( { type: WOOCOMMERCE_SERVICES_SHIPPING_LABEL_PURCHASE_REQUEST, orderId, siteId } );
 		} else if ( error ) {
-			handleLabelPurchaseError( orderId, siteId, dispatch, getState, error );
+			return handleLabelPurchaseError( orderId, siteId, dispatch, getState, error );
 		} else {
 			pollForLabelsPurchase( orderId, siteId, dispatch, getState, labels );
 		}
@@ -1155,7 +1158,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 		addressNormalizationQueue.push( task );
 	}
 
-	Promise.all( addressNormalizationQueue )
+	return Promise.all( addressNormalizationQueue )
 		.then( normalizationResults => {
 			if ( ! every( normalizationResults ) ) {
 				return;
@@ -1164,28 +1167,48 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 			const customsItems = isCustomsFormRequired( getState(), orderId, siteId )
 				? form.customs.items
 				: null;
+			const packages = map( form.packages.selected, ( pckg, pckgId ) => {
+				const selectedRate = form.rates.values[ pckgId ];
+				const rate = getSelectedRate( form.rates.available, pckgId, selectedRate );
+				// The retrieved rates no longer carry the selected service, so there is
+				// nothing to buy for this package. Report it instead of sending a request
+				// that cannot succeed.
+				if ( ! rate ) {
+					return null;
+				}
+				const packageFields = convertToApiPackage( pckg, customsItems );
+				const packageData = {
+					...packageFields,
+					shipment_id: rate.shipment_id,
+					rate_id: rate.rate_id,
+					service_id: selectedRate.serviceId,
+					carrier_id: rate.carrier_id,
+					service_name: rate.title,
+					products: flatten(
+						pckg.items.map( item => fill( new Array( item.quantity ), item.product_id ) )
+					),
+				};
+				return packageData;
+			} );
+
+			if ( includes( packages, null ) ) {
+				dispatch(
+					NoticeActions.errorNotice(
+						translate(
+							'The shipping rate that was selected is no longer available. Please choose a rate and try again.'
+						),
+						{ id: purchaseErrorNoticeId( orderId ) }
+					)
+				);
+				dispatch( clearAvailableRates( orderId, siteId ) );
+				return tryGetLabelRates( orderId, siteId, dispatch, getState );
+			}
+
 			const formData = {
 				async: true,
 				origin: getAddressValues( form.origin ),
 				destination: getAddressValues( form.destination ),
-				packages: map( form.packages.selected, ( pckg, pckgId ) => {
-					const { serviceId, signatureRequired } = form.rates.values[ pckgId ];
-					const rateType = ( signatureRequired in form.rates.available[ pckgId ] ) ? signatureRequired : 'default';
-					const packageFields = convertToApiPackage( pckg, customsItems );
-					const rate = find( form.rates.available[ pckgId ][ rateType ].rates, r => serviceId === r.service_id );
-					const packageData = {
-						...packageFields,
-						shipment_id: rate.shipment_id,
-						rate_id: rate.rate_id,
-						service_id: serviceId,
-						carrier_id: rate.carrier_id,
-						service_name: rate.title,
-						products: flatten(
-							pckg.items.map( item => fill( new Array( item.quantity ), item.product_id ) )
-						),
-					};
-					return packageData;
-				} ),
+				packages,
 			};
 
 			//compatibility - only add the email_receipt if the plugin and the server support it
@@ -1194,8 +1217,9 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 				formData.email_receipt = emailReceipt;
 			}
 
+			dispatch( NoticeActions.removeNotice( purchaseErrorNoticeId( orderId ) ) );
 			setIsSaving( true );
-			api
+			return api
 				.post( siteId, api.url.orderLabels( orderId ), formData )
 				.then( setSuccess )
 				.catch( setError )

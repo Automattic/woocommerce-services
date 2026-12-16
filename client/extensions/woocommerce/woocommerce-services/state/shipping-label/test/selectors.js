@@ -8,16 +8,23 @@ import { expect } from 'chai';
 /**
  * Internal dependencies
  */
-import { getRatesErrors, getRawAddressErrors, getTotalPriceBreakdown, isAddressUsable } from '../selectors';
+import {
+	getRatesErrors,
+	getRawAddressErrors,
+	getSelectedRate,
+	getTotalPriceBreakdown,
+	hasSelectedRates,
+	isAddressUsable,
+} from '../selectors';
 
 describe( '#getRatesErrors', () => {
 	// when there are selected rates
 	// the values match `service_id` in the rate object
 	const firstBoxSelectedValues = {
-		serviceId: 'Priority', signatureRequired: false,
+		serviceId: 'Priority', carrierId: 'usps', signatureRequired: false,
 	};
 	const secondBoxSelectedValues = {
-		serviceId: 'Express', signatureRequired: false,
+		serviceId: 'Express', carrierId: 'usps', signatureRequired: false,
 	};
 
 	// rates when there are no server errors, for each box
@@ -231,6 +238,98 @@ describe( '#getRatesErrors', () => {
 				} );
 			} );
 		} );
+
+		describe( 'selected rate is no longer among the available rates', () => {
+			// The rates were replaced after the selection was made - an international
+			// shipment is not offered the domestic service that is still selected.
+			const rates = {
+				values: {
+					box_1: { serviceId: 'PriorityMailInternational', carrierId: 'usps', signatureRequired: false }
+				},
+				available: firstBoxRatesWithNoServerErrors,
+			};
+			const result = getRatesErrors( rates );
+
+			it( 'should return an error', () => {
+				expect( result ).to.eql( {
+					box_1: [ 'Please choose a rate' ],
+				} );
+			} );
+		} );
+
+		describe( 'selected carrier no longer offers the service', () => {
+			const rates = {
+				values: {
+					box_1: { serviceId: 'Priority', carrierId: 'ups', signatureRequired: false }
+				},
+				available: firstBoxRatesWithNoServerErrors,
+			};
+
+			it( 'should return an error even when another carrier has the same service ID', () => {
+				expect( getRatesErrors( rates ) ).to.eql( {
+					box_1: [ 'Please choose a rate' ],
+				} );
+				expect( hasSelectedRates( rates ) ).to.equal( false );
+			} );
+
+			it( 'does not guess the carrier when a selection has none', () => {
+				expect( getRatesErrors( {
+					...rates,
+					values: { box_1: { serviceId: 'Priority' } },
+				} ) ).to.eql( { box_1: [ 'Please choose a rate' ] } );
+			} );
+		} );
+
+		describe( 'selected signature rate is no longer available', () => {
+			const rates = {
+				values: {
+					box_1: {
+						serviceId: 'Priority',
+						carrierId: 'usps',
+						signatureRequired: 'signature_required',
+					},
+				},
+				available: {
+					box_1: {
+						...firstBoxRatesWithNoServerErrors.box_1,
+						signature_required: {
+							rates: [ firstBoxRatesWithNoServerErrors.box_1.default.rates[ 1 ] ],
+							errors: [],
+						},
+					},
+				},
+			};
+
+			it( 'should return an error when only the default variant remains', () => {
+				expect( getRatesErrors( rates ) ).to.eql( {
+					box_1: [ 'Please choose a rate' ],
+				} );
+			} );
+
+			it( 'should return an error when the signature bucket is gone', () => {
+				const ratesWithoutSignatureOptions = {
+					...rates,
+					available: firstBoxRatesWithNoServerErrors,
+				};
+
+				expect( getRatesErrors( ratesWithoutSignatureOptions ) ).to.eql( {
+					box_1: [ 'Please choose a rate' ],
+				} );
+			} );
+
+			it( 'rejects a signature option without its base service', () => {
+				const { rates: [ priority, express ] } = firstBoxRatesWithNoServerErrors.box_1.default;
+				expect( getRatesErrors( {
+					...rates,
+					available: {
+						box_1: {
+							default: { rates: [ express ] },
+							signature_required: { rates: [ priority ] },
+						},
+					},
+				} ) ).to.eql( { box_1: [ 'Please choose a rate' ] } );
+			} );
+		} );
 	} );
 
 	describe( 'two boxes: box 1 with server errors, box 2 without', () => {
@@ -269,6 +368,12 @@ describe( '#getRatesErrors', () => {
 				} );
 			} );
 		} );
+	} );
+} );
+
+describe( '#getSelectedRate', () => {
+	it( 'returns undefined when a package or selection is missing', () => {
+		expect( getSelectedRate( {}, 'box_1' ) ).to.equal( undefined );
 	} );
 } );
 
@@ -382,12 +487,34 @@ describe( 'Shipping label selectors', () => {
 		expect( result ).to.eql( null );
 	} );
 
+	it( 'prices the selected carrier and its signature option when service IDs overlap', () => {
+		const usps = { service_id: 'Express', carrier_id: 'usps', title: 'USPS - Express', rate: 10, retail_rate: 12 };
+		const ups = { service_id: 'Express', carrier_id: 'ups', title: 'UPS - Express', rate: 20, retail_rate: 25 };
+		const rates = {
+			values: { box: { serviceId: 'Express', carrierId: 'ups', signatureRequired: 'signature_required' } },
+			available: {
+				box: {
+					default: { rates: [ usps, ups ] },
+					signature_required: { rates: [ { ...usps, rate: 11 }, { ...ups, rate: 23 } ] },
+				},
+			},
+		};
+		const breakdown = getTotalPriceBreakdown( getFullState( { form: { rates } } ), orderId, siteId );
+		expect( breakdown.total ).to.equal( 23 );
+		expect( breakdown.discount ).to.equal( 5 );
+		expect( breakdown.prices[ 0 ].carrierId ).to.equal( 'ups' );
+		expect( breakdown.prices[ 0 ].addons[ 0 ].rate ).to.equal( 3 );
+
+		delete rates.available.box.signature_required;
+		expect( getTotalPriceBreakdown( getFullState( { form: { rates } } ), orderId, siteId ) ).to.equal( null );
+	} );
+
 	it( 'getTotalPriceBreakdown - returns a breakdown when a rate is selected', () => {
 		const state = getFullState( {
 			form: {
 				rates: {
 					values: {
-						default_box: { serviceId: 'Priority', signatureRequired: false }
+						default_box: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false }
 					},
 					available: {
 						default_box: {
@@ -410,7 +537,7 @@ describe( 'Shipping label selectors', () => {
 			},
 		} );
 		const result = getTotalPriceBreakdown( state, orderId, siteId );
-		expect( result.prices ).to.eql( [ { title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] } ] );
+		expect( result.prices ).to.eql( [ { packageNumber: 1, title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] } ] );
 		expect( result.discount ).to.eql( 1.19 );
 		expect( result.total ).to.eql( 6.61 );
 	} );
@@ -420,7 +547,7 @@ describe( 'Shipping label selectors', () => {
 			form: {
 				rates: {
 					values: {
-						box1: { serviceId: 'Priority', signatureRequired: false },
+						box1: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false },
 						box2: { serviceId: '', signatureRequired: false },
 					},
 					available: {
@@ -459,7 +586,7 @@ describe( 'Shipping label selectors', () => {
 			},
 		} );
 		const result = getTotalPriceBreakdown( state, orderId, siteId );
-		expect( result.prices ).to.eql( [ { title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] } ] );
+		expect( result.prices ).to.eql( [ { packageNumber: 1, title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] } ] );
 		expect( result.discount ).to.eql( 1.19 );
 		expect( result.total ).to.eql( 6.61 );
 	} );
@@ -469,8 +596,8 @@ describe( 'Shipping label selectors', () => {
 			form: {
 				rates: {
 					values: {
-						box1: { serviceId: 'Priority', signatureRequired: false },
-						box2: { serviceId: 'Express', signatureRequired: false }
+						box1: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false },
+						box2: { serviceId: 'Express', carrierId: 'usps', signatureRequired: false }
 					},
 					available: {
 						box1: {
@@ -510,8 +637,8 @@ describe( 'Shipping label selectors', () => {
 		const result = getTotalPriceBreakdown( state, orderId, siteId );
 		expect( result.prices ).to.eql( [
 
-			{ title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] },
-			{ title: 'USPS - Express Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 23.85, rateWithDiscount: 21.18, addons: [] },
+			{ packageNumber: 1, title: 'USPS - Priority Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 7.8, rateWithDiscount: 6.61, addons: [] },
+			{ packageNumber: 2, title: 'USPS - Express Mail', carrierId: 'usps', carrierTitle: 'USPS', retailRate: 23.85, rateWithDiscount: 21.18, addons: [] },
 		] );
 		expect( result.discount ).to.eql( 3.86 );
 		expect( result.total ).to.eql( 27.79 );
