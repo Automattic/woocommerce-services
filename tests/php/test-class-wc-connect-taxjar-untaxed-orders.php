@@ -3635,6 +3635,35 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A payment through the Store API's route asks TaxJar for the order with the full time limit even when the shopper's cart sent the same lookup earlier in the request and it timed out on the cart's shorter limit (WOOTAX-506).
+	 */
+	public function test_store_api_payment_asks_again_after_the_same_lookup_timed_out_for_the_cart_in_the_same_request() {
+		$this->record_remembered_failures();
+		$order = $this->order_placed_during_an_outage( false );
+		// A minute later: the checkout's failure is no longer remembered, so the cart's lookup goes out.
+		foreach ( array_keys( $this->remembered_failures ) as $transient ) {
+			delete_transient( $transient );
+		}
+		$this->taxjar        = 'answer';
+		$lookups             = $this->lookups;
+		$this->seen_timeouts = array();
+		$this->total_cart_without_an_answer( 'timeout' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'The cart lookup went out' );
+		$this->assertSame( array( 10 ), $this->seen_timeouts, 'With the cart limit' );
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $response->get_data()['code'] );
+		$this->assertSame( $lookups + 2, $this->lookups, 'TaxJar is asked again, for the order' );
+		$this->assertSame( array( 10, 60 ), $this->seen_timeouts, 'The payment waits the full limit' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+	}
+
+	/**
 	 * @testdox A payment through the Store API's route after the shopper's cart was totalled in the same request without an answer, while TaxJar still does not answer, goes ahead with the note that says so, and no checkout note (WOOTAX-506).
 	 */
 	public function test_store_api_payment_after_a_failed_cart_lookup_while_the_tax_service_does_not_answer_goes_ahead_with_a_note() {

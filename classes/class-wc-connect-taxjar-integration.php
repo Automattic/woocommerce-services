@@ -505,7 +505,8 @@ class WC_Connect_TaxJar_Integration {
 	 * A server error, a rate limit or a timeout is not cached, so a cart totalled
 	 * several times in one request would ask TaxJar again each time. Keyed by cache
 	 * key, values are what smartcalcs_request() returned. Kept for this request only,
-	 * so the next request asks again.
+	 * so the next request asks again. The lookup before a payment clears it (see
+	 * ask_again_before_payment()).
 	 *
 	 * @var array<string, mixed>
 	 */
@@ -10148,8 +10149,9 @@ class WC_Connect_TaxJar_Integration {
 	 * Each payment makes one TaxJar request, or none when the same request was answered
 	 * within the hour (see smartcalcs_cache_request()). It waits the API client's full
 	 * time limit, as placing an order does, and asks even when the payment page's lookup
-	 * failed less than a minute ago: the tax charged now is final. A lookup that gets no
-	 * answer here is remembered for the payment page (see look_up_order_on_pay_page()).
+	 * failed less than a minute ago, or the same lookup failed for the cart earlier in this
+	 * request: the tax charged now is final. A lookup that gets no answer here is
+	 * remembered for the payment page (see look_up_order_on_pay_page()).
 	 *
 	 * @param WC_Order|mixed $order The order being paid.
 	 * @return bool Whether the recalculation changed the order's total, so the payment must not go ahead.
@@ -10179,7 +10181,10 @@ class WC_Connect_TaxJar_Integration {
 		// it. A new one, from an answer or from the saved rates a failed lookup fell back
 		// on, is not paid unseen.
 		$total_before = $this->order_totals_before_payment[ (int) $order->get_id() ] ?? wc_format_decimal( $order->get_total(), wc_get_price_decimals() );
-		$outcome      = $this->look_up_unanswered_order( $order, true );
+		// A cart lookup with the same body may have failed earlier in this request, under the
+		// cart's shorter time limit. The payment asks again, with the full one.
+		$this->failed_lookups_in_request = array();
+		$outcome                         = $this->look_up_unanswered_order( $order, true );
 		if ( 'unanswered' === $outcome ) {
 			$this->remember_tax_before_saved_rates( $order );
 		}
