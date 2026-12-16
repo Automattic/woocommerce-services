@@ -1217,6 +1217,81 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Turning automated taxes on through the REST settings API, as WooCommerce's tax task does,
+	 * empties the rate table with no tax rate hook: the damaged rows notice (WOOTAX-371) drops
+	 * its stored result and dismissed rows, so it lists no deleted row.
+	 */
+	public function test_turning_on_over_rest_resets_the_damaged_rows_notice() {
+		$damaged = $this->add_damaged_rate();
+		$notice  = new \Automattic\WCServices\Tax\DamagedRatesNotice();
+		wp_set_current_user( $this->owner );
+		$this->init_integration();
+		$this->assertSame( array( $damaged ), $this->damaged_ids( $notice ), 'Precondition: the notice must list the damaged rate.' );
+		$notice->dismiss();
+
+		$this->save_choice( 'rest', 'yes' );
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: turning on must clear the rates.' );
+		$this->assertSame( array(), $notice->get_damaged_rows(), 'The notice must list no deleted row.' );
+		$stored = get_option( \Automattic\WCServices\Tax\DamagedRatesNotice::OPTION_NAME, array() );
+		$this->assertSame( array(), $stored['dismissed'] ?? array(), 'The dismissed rows must be dropped: the row IDs start again from 1.' );
+	}
+
+	/**
+	 * The retry after a failed backup clears the rates there at the failed try with DELETE,
+	 * which fires no tax rate hook: the damaged rows notice (WOOTAX-371) checks the rows again,
+	 * so it lists no deleted row.
+	 */
+	public function test_retry_that_clears_the_rates_checks_the_damaged_rows_notice_again() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$damaged = $this->add_damaged_rate();
+		$this->init_integration_without_writable_uploads();
+		$this->assertIsArray( get_option( self::BACKUP_PENDING ), 'Precondition: the backup must fail.' );
+
+		$notice = new \Automattic\WCServices\Tax\DamagedRatesNotice();
+		$this->assertSame( array( $damaged ), $this->damaged_ids( $notice ), 'Precondition: the notice must list the damaged rate.' );
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$this->init_integration();
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: the retry must clear the rates there at the failed try.' );
+		$this->assertSame( array(), $notice->get_damaged_rows(), 'The notice must list no deleted row.' );
+	}
+
+	/**
+	 * Add a rate as a lookup before 3.7.1 could leave it: a rate for the whole state, renamed
+	 * after one town's tax and set to its 0% (WOOTAX-342).
+	 *
+	 * @return int Tax rate ID.
+	 */
+	private function add_damaged_rate() {
+		return (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'MI',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'WAYNE DETROIT : City Tax',
+				'tax_rate_priority' => '1',
+				'tax_rate_compound' => '0',
+				'tax_rate_shipping' => '1',
+				'tax_rate_order'    => '0',
+				'tax_rate_class'    => '',
+			)
+		);
+	}
+
+	/**
+	 * IDs of the rows the damaged rows notice lists, which stores its result.
+	 *
+	 * @param \Automattic\WCServices\Tax\DamagedRatesNotice $notice The notice.
+	 * @return int[]
+	 */
+	private function damaged_ids( $notice ) {
+		return array_map( 'intval', wp_list_pluck( $notice->get_damaged_rows(), 'id' ) );
+	}
+
+	/**
 	 * A retry that clears only the store's own rates keeps the addresses matched to the tax
 	 * areas' sets a lookup saved after the failed try: their rows stay, and still tax those
 	 * addresses when the tax service does not answer.

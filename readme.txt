@@ -77,6 +77,7 @@ This plugin relies on the following external services:
 = 3.7.9 - 2026-xx-xx =
 * Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
 * Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - Warn on the Tax settings screen about saved tax rates for a whole state that an earlier tax lookup may have given one town's rate.
 * Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
 * Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
 * Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
