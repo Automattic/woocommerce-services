@@ -228,13 +228,15 @@ final class DamagedRatesNotice {
 	 * Is this the name a lookup gave its one combined rate's row before 3.2.0?
 	 *
 	 * "US-CO-DENVER-DENVER Tax": country, state, county and city joined by "-", then " Tax",
-	 * never translated.
+	 * never translated. The name must have a county or city part. Lookups wrote the state
+	 * alone ("US-MI Tax") only when TaxJar returned no county or city, so the row took no
+	 * town's rate, and merchants name their own state rates that way ("US-NY Tax").
 	 *
 	 * @param string $name Row name.
 	 * @return bool
 	 */
 	private static function is_combined_lookup_name( $name ) {
-		return 1 === preg_match( '/^US-[A-Z]{2}(-.+)? Tax$/u', $name );
+		return 1 === preg_match( '/^US-[A-Z]{2}-.+ Tax$/u', $name );
 	}
 
 	/**

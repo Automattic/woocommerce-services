@@ -361,6 +361,28 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$this->add_rate( array( 'tax_rate_name' => 'US Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'US-MI Sales Tax' ) );
 		$this->add_rate( array( 'tax_rate_name' => 'US-MI-WAYNE-DETROIT Surtax' ) );
+		// A combined name with the state alone: lookups wrote it only when TaxJar returned no county or city.
+		$this->add_rate(
+			array(
+				'tax_rate_name' => 'US-MI Tax',
+				'tax_rate'      => '6.0000',
+			)
+		);
+		// Cezary's review: merchant rows named like that were flagged.
+		$this->add_rate(
+			array(
+				'tax_rate_name'  => 'US-NY Tax',
+				'tax_rate_state' => 'NY',
+				'tax_rate'       => '4.0000',
+			)
+		);
+		$this->add_rate(
+			array(
+				'tax_rate_name'  => 'US-CA Tax',
+				'tax_rate_state' => 'CA',
+				'tax_rate'       => '7.2500',
+			)
+		);
 
 		$this->assertSame( array(), $this->flagged_ids() );
 	}
@@ -396,7 +418,6 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 			'county and city' => array( 'US-CO-DENVER-DENVER Tax', 'CO', '8.8100' ),
 			'two-word city'   => array( 'US-MI-MARQUETTE-ISHPEMING TOWNSHIP Tax', 'MI', '6.0000' ),
 			'county only'     => array( 'US-MI-WAYNE Tax', 'MI', '0.0000' ),
-			'state only'      => array( 'US-MI Tax', 'MI', '6.0000' ),
 		);
 	}
 
