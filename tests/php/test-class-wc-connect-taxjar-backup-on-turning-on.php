@@ -1721,6 +1721,37 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Clearing the rates on turning on invalidates WooCommerce's taxes cache group, so a rate
+	 * cached for an address before the clear is not charged after it, also from a persistent
+	 * object cache when the tax service does not answer.
+	 *
+	 * @dataProvider provide_turning_on
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	public function test_turning_on_invalidates_the_taxes_cache( $how ) {
+		$location = array(
+			'country' => 'US',
+			'state'   => 'CA',
+		);
+		$this->assertCount( 1, WC_Tax::find_rates( $location ), 'Precondition: the manual rate must be found and cached.' );
+		$prefix = WC_Cache_Helper::get_cache_prefix( 'taxes' );
+		wp_set_current_user( $this->owner );
+
+		if ( 'setup_wizard' === $how ) {
+			update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+			$this->init_integration();
+		} else {
+			$this->init_integration();
+			$this->save_choice( $how, 'yes' );
+		}
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: the manual rate must be cleared.' );
+		$this->assertNotSame( $prefix, WC_Cache_Helper::get_cache_prefix( 'taxes' ), 'The taxes cache group must be invalidated.' );
+		$this->assertSame( array(), WC_Tax::find_rates( $location ), 'The cleared rate must not be found in the cache.' );
+	}
+
+	/**
 	 * Record the queries of the backup's database lock and of a reload of the autoloaded options.
 	 *
 	 * @param string $query SQL query.

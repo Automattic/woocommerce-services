@@ -6635,6 +6635,7 @@ class WC_Connect_TaxJar_Integration {
 		// Delete all tax rates
 		$rates_cleared     = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$locations_cleared = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
 
 		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
 		// so does a merge stopped part way: its rows are gone.
