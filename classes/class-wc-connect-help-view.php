@@ -401,8 +401,9 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 
 			$filename = isset( $_GET['file'] ) ? sanitize_file_name( wp_unslash( $_GET['file'] ) ) : '';
 
-			// Validate filename matches expected pattern: YYYY-MM-DD or legacy MM-DD-YYYY, with optional hash suffix.
-			if ( ! preg_match( '/^taxjar-wc_tax_rates-(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})-\d{1,10}(-[0-9a-f]{32})?\.csv$/', $filename ) ) {
+			// Validate filename matches expected pattern: YYYY-MM-DD or legacy MM-DD-YYYY, with the -2, -3, ...
+			// of a later backup in the same second and an optional hash suffix.
+			if ( ! preg_match( '/^taxjar-wc_tax_rates-(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})-\d{1,10}(-\d{1,4})?(-[0-9a-f]{32})?\.csv$/', $filename ) ) {
 				wp_die( esc_html__( 'Invalid file name.', 'woocommerce-services' ), '', array( 'response' => 400 ) );
 			}
 
