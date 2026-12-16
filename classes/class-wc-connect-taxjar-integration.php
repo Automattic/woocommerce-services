@@ -377,9 +377,9 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * How the lookup of each order recalculated in this request went, by order id, for
 	 * look_up_unanswered_order(): 'answered' (or nothing to ask), 'unanswered' (the tax
-	 * service did not answer), 'not_looked_up' (the order is not looked up, as an order
-	 * with refunded tax), or what lookup_order_taxes() returned when the address was
-	 * refused (see restore_order_taxes_after_recalculation()).
+	 * service did not answer), 'not_looked_up' (the order is not looked up), or what
+	 * lookup_order_taxes() returned when the address was refused (see
+	 * restore_order_taxes_after_recalculation()).
 	 *
 	 * @var array<int, string|false>
 	 */
@@ -7222,6 +7222,13 @@ class WC_Connect_TaxJar_Integration {
 	 * is not. Locking too early is safe; locking too late lets an edit change tax that is
 	 * already due.
 	 *
+	 * An order that has a refund is locked too, with or without a payment date (WOOTAX-413).
+	 * A refund corrects the tax that was charged, so that tax must not change after it:
+	 * an edit would re-tax a line the refund already took the tax off. Any refund counts,
+	 * also one with no tax (a line charged no tax, or an amount refunded with no lines,
+	 * which records no refunded tax). If the merchant deletes the order's only refund, the
+	 * order is not locked again.
+	 *
 	 * Only a WC_Order is locked here, never a refund: should_preserve_order_taxes()
 	 * leaves refunds alone before it matters. A checkout draft is not locked: nothing has
 	 * been charged on it, and the Store API recalculates it on every cart change.
@@ -7244,7 +7251,20 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		return null !== $order->get_date_paid( 'edit' ) || $this->order_has_fulfilled_shipment( $order );
+		return null !== $order->get_date_paid( 'edit' ) || $this->order_has_fulfilled_shipment( $order ) || $this->order_has_refund( $order );
+	}
+
+	/**
+	 * Whether an order has a refund, whatever it refunded. See order_tax_is_locked().
+	 *
+	 * WooCommerce caches the order's refund ids and clears them when a refund is created
+	 * or deleted, so a deleted refund no longer counts.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return bool
+	 */
+	private function order_has_refund( WC_Order $order ) {
+		return $order->get_id() && array() !== $order->get_refunds();
 	}
 
 	/**
@@ -7418,14 +7438,6 @@ class WC_Connect_TaxJar_Integration {
 		// too (see look_up_unanswered_order()).
 		$snapshot['lookup'] = ! $snapshot['locked'] && ( isset( $this->orders_asked_again[ (int) $order->get_id() ] ) || $this->order_needs_tax_lookup( $snapshot ) );
 
-		// A refund records its tax against the order's rate ids. TaxJar's rates can be
-		// stored under other ids (always for a new address), so after a lookup the
-		// refunded tax would belong to rates the order no longer has. Keep the recorded
-		// rates instead; the admin does not let a refunded order be edited at all.
-		$snapshot['kept_for_refunds'] = $snapshot['lookup'] && ! empty( $snapshot['tax_lines'] ) && $this->order_has_refunded_tax( $order );
-		if ( $snapshot['kept_for_refunds'] ) {
-			$snapshot['lookup'] = false;
-		}
 		if ( $snapshot['lookup'] ) {
 			$this->orders_looked_up_in_request[ (int) $order->get_id() ] = true;
 		}
@@ -7512,7 +7524,9 @@ class WC_Connect_TaxJar_Integration {
 	 * edited or recalculated, and the only explanation is a private order note the
 	 * merchant may not see. WooCommerce shows Recalculate only while the order can be
 	 * edited, so the hint shows only then too: in practice, a paid order moved back to on
-	 * hold. It shows nothing for an order that isn't locked, such as a subscription.
+	 * hold, or an order that has a refund. It shows nothing for an order that isn't
+	 * locked, such as a subscription. An order with a refund and no payment date gets a
+	 * hint that does not say it was paid.
 	 *
 	 * The order items box is printed on the order screen and again by the AJAX requests
 	 * that reload it, which both check the user can edit orders before printing it.
@@ -7528,9 +7542,13 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
+		$hint = null === $order->get_date_paid( 'edit' ) && $this->order_has_refund( $order )
+			? __( 'The tax on an order that has a refund stays at the amount charged. If you change the order, the order notes say what changed and what to do next.', 'woocommerce-services' )
+			: __( 'The tax on a paid order stays at the amount charged. If you change the order, the order notes say what changed and what to do next.', 'woocommerce-services' );
+
 		printf(
 			'<span class="description wc-connect-locked-order-tax-hint">%s</span>',
-			esc_html__( 'The tax on a paid order stays at the amount charged. If you change the order, the order notes say what changed and what to do next.', 'woocommerce-services' )
+			esc_html( $hint )
 		);
 	}
 
@@ -7602,9 +7620,6 @@ class WC_Connect_TaxJar_Integration {
 	 *   reapply_order_tax_rates()).
 	 * - Something changed but the order does not record its rates (orders from before
 	 *   WC 3.7): the recorded tax is restored and a note says it was not updated.
-	 * - Something changed on an order with refunded tax: TaxJar is not asked, so the
-	 *   refunds keep matching the order's rates. The cases above apply, and a note
-	 *   about a new address says why the tax was not updated for it.
 	 * - The order's tax is locked (see order_tax_is_locked()): none of the above. The tax
 	 *   charged stays exactly as it was, and an edit gets a note that says what changed
 	 *   and what to do next (see keep_charged_order_tax()).
@@ -7660,7 +7675,7 @@ class WC_Connect_TaxJar_Integration {
 		} elseif ( $snapshot['lookup'] ) {
 			$this->order_lookup_outcomes[ $order_id ] = 'answered';
 		} else {
-			// Nothing was asked, as for an order with refunded tax: that is not an answer.
+			// Nothing was asked: that is not an answer.
 			$this->order_lookup_outcomes[ $order_id ] = 'not_looked_up';
 		}
 		// A lookup before the customer pays that fails again says nothing here: the payment
@@ -7728,13 +7743,6 @@ class WC_Connect_TaxJar_Integration {
 		// A note about the new address says what was done instead, with the tax change.
 		if ( ! is_array( $lookup ) && null !== $lookup && ! empty( $snapshot['tax_lines'] ) && null !== $snapshot['address_before'] ) {
 			$notes[] = $this->get_failed_order_tax_update_note( $order, $lookup, $reapplied );
-		} elseif ( ! empty( $snapshot['kept_for_refunds'] ) && null !== $snapshot['address_before'] ) {
-			$notes[] = $this->get_kept_order_tax_note(
-				$order,
-				__( 'Tax was not updated for the new address, because this order has refunded tax.', 'woocommerce-services' ),
-				__( 'Check the order\'s address and its tax.', 'woocommerce-services' ),
-				$reapplied
-			);
 		} elseif ( null !== $reapplied && $reapplied['moved'] ) {
 			$notes[] = sprintf(
 				/* translators: 1: tax before the order changed, 2: tax after. */
@@ -9336,15 +9344,14 @@ class WC_Connect_TaxJar_Integration {
 	 * asked when there are none and no other shipping shows that the order's shipping is
 	 * not taxed.
 	 *
-	 * Not on a locked order: it keeps the tax it was charged. Not on an order with
-	 * refunded tax either: its refunds are recorded against the rates it has.
+	 * Not on a locked order: it keeps the tax it was charged.
 	 *
 	 * @param WC_Order $order    The order about to be recalculated.
 	 * @param array    $snapshot Snapshot with tax_lines, item_taxes, locked and base_changes.
 	 * @return string[] The lines' and shipping's names, keyed by item id.
 	 */
 	private function find_unrated_lines( $order, array $snapshot ) {
-		if ( empty( $snapshot['tax_lines'] ) || ! empty( $snapshot['locked'] ) || $this->order_has_refunded_tax( $order ) ) {
+		if ( empty( $snapshot['tax_lines'] ) || ! empty( $snapshot['locked'] ) ) {
 			return array();
 		}
 
@@ -9842,7 +9849,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param bool     $quiet Whether a lookup that fails again adds no note: the caller adds its own.
 	 * @return string|false 'answered' when the tax service answered (or there was nothing to
 	 *                      ask), 'unanswered' when it did not answer, 'not_looked_up' when the
-	 *                      order is not looked up (see order_has_refunded_tax()), or, when the
+	 *                      order is not looked up, or, when the
 	 *                      address was refused, what lookup_order_taxes() returned: false (a
 	 *                      400 or 404), ORDER_TAX_LOOKUP_BAD_ADDRESS or
 	 *                      ORDER_TAX_LOOKUP_BAD_STORE_ADDRESS.
@@ -9865,8 +9872,8 @@ class WC_Connect_TaxJar_Integration {
 			list( $this->response_rate_ids, $this->response_line_items, $this->response_cart_item_keys, $this->response_shipping_answer ) = $cart_answers;
 		}
 
-		// Not looked up at all (an order with refunded tax, or one made VAT exempt): it is
-		// still marked when the tax service has not answered for it.
+		// Not looked up at all (an order made VAT exempt): it is still marked when the tax
+		// service has not answered for it.
 		$outcome = $this->order_lookup_outcomes[ $order_id ] ?? ( $this->order_records_unanswered_lookup( $order ) ? 'unanswered' : 'answered' );
 		unset( $this->order_lookup_outcomes[ $order_id ] );
 
@@ -9879,15 +9886,13 @@ class WC_Connect_TaxJar_Integration {
 	 * An order that is not locked (see order_tax_is_locked()), still waits for payment,
 	 * and whose last lookup got no answer in an earlier request. Not one already asked
 	 * about in this request: WooCommerce shows the payment form again after a payment it
-	 * did not take. Not one with refunded tax either: it is not looked up (see
-	 * complete_order_tax_snapshot()), so recalculating it would ask nothing, and would
-	 * only save it again, with an order.updated webhook, on every view of its page.
+	 * did not take. An order that has a refund is locked, so it is not looked up either.
 	 *
 	 * @param mixed $order The order.
 	 * @return bool
 	 */
 	private function order_awaits_lookup_before_payment( $order ) {
-		return $this->order_is_marked_before_payment( $order ) && ! $this->order_has_refunded_tax( $order );
+		return $this->order_is_marked_before_payment( $order );
 	}
 
 	/**
@@ -9904,20 +9909,6 @@ class WC_Connect_TaxJar_Integration {
 			&& $this->order_records_unanswered_lookup( $order )
 			&& $order->needs_payment()
 			&& ! $this->order_tax_is_locked( $order );
-	}
-
-	/**
-	 * Whether some of an order's tax was refunded.
-	 *
-	 * Such an order is not looked up: a refund records its tax against the order's rate
-	 * ids, and the rates TaxJar answers can be stored under other ids. See
-	 * complete_order_tax_snapshot().
-	 *
-	 * @param WC_Order $order The order.
-	 * @return bool
-	 */
-	private function order_has_refunded_tax( WC_Order $order ) {
-		return 0.0 !== (float) $order->get_total_tax_refunded();
 	}
 
 	/**
@@ -10078,9 +10069,8 @@ class WC_Connect_TaxJar_Integration {
 	 * on WOOTAX-470: an outage does not stop a payment, as it does not stop a checkout).
 	 * When it refuses the order's address, the mark goes (the service answered), the note
 	 * says the address was not accepted, and the payment goes ahead unless the total
-	 * changed. An order with refunded tax is not looked up (see order_has_refunded_tax()):
-	 * the payment goes ahead with its current tax, it keeps the mark, and a note says why
-	 * (decision D-7 on WOOTAX-470).
+	 * changed. An order that has a refund is locked (see order_tax_is_locked()): it is not
+	 * looked up, and the payment goes ahead with the tax it was charged.
 	 *
 	 * Hooked to woocommerce_before_pay_action by init(), which WooCommerce fires before it
 	 * takes the payment. See look_up_order_before_store_api_payment() for the Store API.
@@ -10135,18 +10125,10 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool Whether the recalculation changed the order's total, so the payment must not go ahead.
 	 */
 	private function ask_again_before_payment( $order ) {
-		// An order with refunded tax is not looked up (decision D-7 on WOOTAX-470): the
-		// payment goes ahead with its current tax, it keeps its mark, and a note says why.
-		if ( $this->order_is_marked_before_payment( $order ) && $this->order_has_refunded_tax( $order ) ) {
-			$this->add_order_tax_note(
-				$order,
-				sprintf(
-					/* translators: %s: the order's tax. */
-					__( 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of %s. Check the tax on this order.', 'woocommerce-services' ),
-					wc_price( $order->get_total_tax(), array( 'currency' => $order->get_currency() ) )
-				)
-			);
-			// The note told the tax: a later answer's "Tax recalculated" note starts from it.
+		// A locked order is paid with the tax it was charged. Should it be unlocked later
+		// (its only refund deleted), a later answer's "Tax recalculated" note starts from
+		// that tax, not from the tax before the saved rates.
+		if ( $order instanceof WC_Order && $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) && $this->order_tax_is_locked( $order ) ) {
 			$this->restart_tax_before_saved_rates( $order );
 			return false;
 		}
@@ -10279,12 +10261,6 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax is the tax the order already had, or comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
-		// An order with refunded tax is not looked up again on an edit or before payment
-		// (decision D-7 on WOOTAX-470). Recalculate asks TaxJar for every order that is not
-		// locked (see calculate_backend_totals()), this one too.
-		if ( $this->order_has_refunded_tax( $order ) ) {
-			$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax is the tax the order already had, or comes from the store\'s saved tax rates, or is $0 where none applied. Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays: the refunds are recorded against the tax rates the order has now. Recalculate still looks it up, and can change those rates, so check the tax and the refunds after it.', 'woocommerce-services' );
-		}
 
 		printf(
 			'<tr class="wc-connect-tax-not-calculated"><td class="label">%1$s</td><td width="1%%"></td><td class="total">%2$s</td></tr>',

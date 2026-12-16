@@ -4057,33 +4057,35 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage no longer keeps the tax before the saved rate once its payment's note told its current tax, and Recalculate still answers it.
+	 * @testdox A marked order that a saved rate taxed during the outage and that then got a refund is locked: its payment asks nothing and adds no note, the tax before the saved rate goes (the payment went ahead with the tax charged), and Recalculate keeps its tax and shows no mark (WOOTAX-413).
 	 */
-	public function test_payment_note_with_refunded_tax_restarts_the_tax_before_saved_rates() {
+	public function test_payment_of_a_marked_order_with_a_refund_restarts_the_tax_before_saved_rates() {
 		$order = $this->order_placed_during_an_outage( false );
 		$this->save_colorado_rate();
 		$this->show_pay_page( $order );
 		$order = wc_get_order( $order->get_id() );
 		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
 		$this->refund_some_tax( $order );
-
-		$this->start_new_request();
-		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
-		$order = wc_get_order( $order->get_id() );
-		$this->assertCount( 1, $this->paid_with_refunded_tax_notes( $order ), 'The note' );
-		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The note told the tax' );
+		$notes = $this->notes( wc_get_order( $order->get_id() ) );
 
 		$this->start_new_request();
 		$this->taxjar = 'answer';
-		$order        = $this->press_recalculate( $order );
+		$lookups      = $this->lookups;
+		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( $notes, $this->notes( $order ), 'No note' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The payment went ahead with the tax charged' );
 
-		// Recalculate adds no "Tax recalculated" note here before or after the fix, so the
-		// note is tested where a merchant sees it: after the refund is deleted (below).
-		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->start_new_request();
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Locked: TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
 	}
 
 	/**
-	 * @testdox A marked order with refunded tax that a saved rate taxed during the outage, paid by cheque during the outage with the note of its current tax, gets no "Tax recalculated" note when the refund is deleted and a later REST edit's answer gives it that tax (Cezary).
+	 * @testdox A marked order with a refund that a saved rate taxed during the outage, paid by cheque during the outage, gets no "Tax recalculated" note when the refund is deleted and a later REST edit's answer gives it that tax (Cezary).
 	 */
 	public function test_answer_after_a_deleted_refund_starts_from_the_paid_tax() {
 		$order = $this->order_placed_during_an_outage( false );
@@ -4094,12 +4096,12 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_before_saved_rates' ), 'The tax before the saved rate is kept' );
 		$this->refund_some_tax( $order );
 
-		// The customer pays by cheque, still during the outage.
+		// The customer pays by cheque, still during the outage. The order has a refund, so it is locked.
 		$this->start_new_request();
 		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
 		$order = wc_get_order( $order->get_id() );
-		$this->assertStringContainsString( 'the payment went ahead with the order\'s current tax of $6.00.', $this->paid_with_refunded_tax_notes( $order )[0] ?? '' );
-		// A cheque leaves the order on hold with no payment date, so it is not locked.
+		$this->assertSame( array(), $this->tax_not_calculated_notes( $order ), 'Locked: no "Tax not calculated" note' );
+		// A cheque leaves the order on hold with no payment date.
 		$order->update_status( 'on-hold' );
 		$this->assertNull( $order->get_date_paid(), 'Not paid yet' );
 
@@ -4117,7 +4119,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$lookups      = $this->lookups;
 		$order        = $this->rest_rename_customer( $order );
 
-		$this->assertSame( $lookups + 1, $this->lookups, 'No refunded tax and not locked: the edit asks TaxJar' );
+		$this->assertSame( $lookups + 1, $this->lookups, 'No refund and not paid: not locked, the edit asks TaxJar' );
 		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer' );
 		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
 		$this->assertSame( array(), $this->recalculated_notes( $order ), 'Notes: ' . wp_json_encode( $this->plain_notes( $order ) ) );
@@ -4215,26 +4217,26 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The notes that say a payment went ahead without a lookup because the order has refunded tax.
+	 * The notes that start with "Tax not calculated", as plain text.
 	 *
 	 * @param WC_Order $order Order.
 	 * @return string[]
 	 */
-	private function paid_with_refunded_tax_notes( WC_Order $order ) {
+	private function tax_not_calculated_notes( WC_Order $order ) {
 		return array_values(
 			array_filter(
 				$this->plain_notes( $order ),
 				static function ( $note ) {
-					return 0 === strpos( $note, 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of ' );
+					return 0 === strpos( $note, 'Tax not calculated' );
 				}
 			)
 		);
 	}
 
 	/**
-	 * @testdox The payment page and Pay of an order whose lookup got no answer and which has refunded tax ask nothing and do not recalculate or save it; Pay goes ahead with one note that says why, the mark stays, and the order screen's tip says the tax is not looked up again (D-7 on WOOTAX-470, Abdalsalaam).
+	 * @testdox The payment page and Pay of an order whose lookup got no answer and which has a refund ask nothing and do not recalculate or save it; Pay goes ahead with no note, and the order screen shows no "Tax not calculated" mark: the order is locked (WOOTAX-413).
 	 */
-	public function test_order_with_refunded_tax_is_not_recalculated_before_payment() {
+	public function test_order_with_a_refund_is_locked_before_payment() {
 		$order = $this->order_placed_during_an_outage( true );
 		$this->refund_some_tax( $order );
 		$this->taxjar = 'answer';
@@ -4249,9 +4251,6 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->show_pay_page( $order );
 		$this->start_new_request();
 		$this->show_pay_page( wc_get_order( $order->get_id() ) );
-
-		$this->assertSame( $notes, $this->notes( wc_get_order( $order->get_id() ) ), 'A view adds no note' );
-
 		$this->start_new_request();
 		$this->assertTrue( $this->submit_payment( wc_get_order( $order->get_id() ) ), 'The payment goes ahead' );
 
@@ -4259,42 +4258,33 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertCount( 0, $saves, 'The order is not saved, so no order.updated webhook' );
 		$order = wc_get_order( $order->get_id() );
 		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
-		$this->assertCount( count( $notes ) + 1, $this->notes( $order ), 'One new note' );
-		$this->assertSame(
-			array( 'Tax not calculated: the tax was not looked up before the customer paid through the order\'s payment link, because this order has refunded tax, so the payment went ahead with the order\'s current tax of $6.00. Check the tax on this order.' ),
-			$this->paid_with_refunded_tax_notes( $order )
-		);
-		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
-		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
-		$this->assertStringContainsString( 'Tax not calculated:', $tip );
-		$this->assertStringContainsString( 'Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays', $tip );
+		$this->assertSame( $notes, $this->notes( $order ), 'No note' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
 	}
 
 	/**
-	 * @testdox Recalculate on an order whose lookup got no answer and which has refunded tax still asks TaxJar, as it does for every order that is not locked, and the order screen's tip says so (Abdalsalaam).
+	 * @testdox Recalculate on an order whose lookup got no answer and which has a refund asks nothing and keeps the tax it was charged: the order is locked (WOOTAX-413).
 	 */
-	public function test_recalculate_of_an_order_with_refunded_tax_asks_and_the_tip_says_so() {
+	public function test_recalculate_keeps_the_tax_of_an_order_with_a_refund() {
 		$order = $this->order_placed_during_an_outage( true );
 		$this->refund_some_tax( $order );
 		$this->taxjar = 'answer';
 		$this->start_new_request();
 		$order = wc_get_order( $order->get_id() );
-
-		$tip = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES, 'UTF-8' );
-		$this->assertStringContainsString( 'Recalculate still looks it up', $tip );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
 
 		$lookups = $this->lookups;
 		$order   = $this->press_recalculate( $order );
 
-		$this->assertSame( $lookups + 1, $this->lookups, 'Recalculate asks TaxJar' );
-		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes' );
-		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: no tip' );
+		$this->assertSame( $lookups, $this->lookups, 'Recalculate asks nothing' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
 	}
 
 	/**
-	 * @testdox A payment through the Store API's route of an order whose lookup got no answer and which has refunded tax asks nothing, goes through, and gets the note (D-7 on WOOTAX-470).
+	 * @testdox A payment through the Store API's route of an order whose lookup got no answer and which has a refund asks nothing, goes through, and adds no note (WOOTAX-413).
 	 */
-	public function test_store_api_payment_of_an_order_with_refunded_tax_goes_ahead_with_a_note() {
+	public function test_store_api_payment_of_an_order_with_a_refund_goes_ahead_without_a_note() {
 		$order = $this->order_placed_during_an_outage( true );
 		$this->refund_some_tax( $order );
 		$this->taxjar = 'answer';
@@ -4305,13 +4295,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
 		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
-		$this->assertCount( 1, $this->paid_with_refunded_tax_notes( wc_get_order( $order->get_id() ) ), 'The note' );
+		$this->assertSame( array(), $this->tax_not_calculated_notes( wc_get_order( $order->get_id() ) ), 'No "Tax not calculated" note' );
 	}
 
 	/**
-	 * @testdox A recalculation that skips the lookup of an order whose lookup got no answer, because it has refunded tax, leaves the mark: nothing was asked.
+	 * @testdox A REST edit of an order whose lookup got no answer and which has a refund asks nothing and shows no mark: the order is locked (WOOTAX-413).
 	 */
-	public function test_recalculation_that_skips_the_lookup_for_refunded_tax_keeps_the_mark() {
+	public function test_edit_of_a_marked_order_with_a_refund_asks_nothing_and_shows_no_mark() {
 		$order = $this->order_placed_during_an_outage( true );
 		$this->refund_some_tax( $order );
 		$this->taxjar = 'answer';
@@ -4321,7 +4311,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
 
 		$this->assertSame( $lookups, $this->lookups, 'No TaxJar request' );
-		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
 	}
 
 	/**
