@@ -123,6 +123,7 @@ import {
 
 const PRINTING_FAILED_NOTICE_ID = 'label-image-download-failed';
 const PRINTING_IN_PROGRESS_NOTICE_ID = 'label-image-download-printing';
+const purchaseErrorNoticeId = orderId => `wcs-label-purchase-error-${ orderId }`;
 
 export const fetchLabelsData = ( orderId, siteId ) => dispatch => {
 	dispatch( {
@@ -846,6 +847,7 @@ const purchaseLabelResponse = ( orderId, siteId, response, error ) => {
 const handleLabelPurchaseError = ( orderId, siteId, dispatch, getState, error ) => {
 	dispatch( purchaseLabelResponse( orderId, siteId, null, true ) );
 	const noticeOptions = {
+		id: purchaseErrorNoticeId( orderId ),
 		button: translate( 'Go to Credit Cards settings.' ),
 		onClick: () => { window.open('admin.php?page=wc-settings&tab=shipping&section=woocommerce-services-settings') },
 	}
@@ -1194,7 +1196,8 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 					NoticeActions.errorNotice(
 						translate(
 							'The shipping rate that was selected is no longer available. Please choose a rate and try again.'
-						)
+						),
+						{ id: purchaseErrorNoticeId( orderId ) }
 					)
 				);
 				dispatch( clearAvailableRates( orderId, siteId ) );
@@ -1214,6 +1217,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 				formData.email_receipt = emailReceipt;
 			}
 
+			dispatch( NoticeActions.removeNotice( purchaseErrorNoticeId( orderId ) ) );
 			setIsSaving( true );
 			return api
 				.post( siteId, api.url.orderLabels( orderId ), formData )

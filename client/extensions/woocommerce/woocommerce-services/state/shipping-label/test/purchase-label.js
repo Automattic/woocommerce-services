@@ -8,6 +8,8 @@ import { expect } from 'chai';
 /**
  * Internal dependencies
  */
+import { errorNotice } from 'state/notices/actions';
+import { items as noticeItems } from 'state/notices/reducer';
 import * as api from 'woocommerce/woocommerce-services/api';
 import initializeLabelsState from 'woocommerce/woocommerce-services/lib/initialize-labels-state';
 import { confirmPackages, purchaseLabel, updatePackageWeight, updateRate } from '../actions';
@@ -38,6 +40,7 @@ const quotes = {
 
 describe( 'Shipping label purchase', () => {
 	let post, dispatch, getState, notices, labelSettings;
+	const noticeTexts = () => Object.values( notices ).map( notice => notice.text );
 
 	beforeEach( () => {
 		post = jest.spyOn( api, 'post' ).mockResolvedValue( { rates: quotes } );
@@ -57,14 +60,12 @@ describe( 'Shipping label purchase', () => {
 		getState = () => ( {
 			extensions: { woocommerce: { woocommerceServices: { [ siteId ]: { shippingLabel, labelSettings } } } },
 		} );
-		notices = [];
+		notices = {};
 		dispatch = action => {
 			if ( 'function' === typeof action ) {
 				return action( dispatch, getState );
 			}
-			if ( action.notice ) {
-				notices.push( action.notice.text );
-			}
+			notices = noticeItems( notices, action );
 			shippingLabel = reducer( shippingLabel, action );
 		};
 	} );
@@ -118,7 +119,7 @@ describe( 'Shipping label purchase', () => {
 		post.mockClear();
 		await dispatch( purchaseLabel( orderId, siteId ) );
 		expect( post.mock.calls.map( call => call[ 1 ] ) ).to.eql( [ api.url.getLabelRates( orderId ) ] );
-		expect( notices ).to.eql( [ 'The shipping rate that was selected is no longer available. Please choose a rate and try again.' ] );
+		expect( noticeTexts() ).to.eql( [ 'The shipping rate that was selected is no longer available. Please choose a rate and try again.' ] );
 		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( true );
 	} );
 
@@ -137,10 +138,27 @@ describe( 'Shipping label purchase', () => {
 		const [ first, second ] = post.mock.calls[ 0 ][ 2 ].packages;
 		expect( first ).to.include( { carrier_id: 'usps', shipment_id: 'shp_sig', rate_id: 'sig' } );
 		expect( second ).to.include( { carrier_id: 'ups', shipment_id: 'shp_2', rate_id: 'c' } );
-		expect( notices ).to.eql( [ 'Purchase failed' ] );
+		expect( noticeTexts() ).to.eql( [ 'Purchase failed' ] );
 		expect( getForm( getState(), orderId, siteId ).isSubmitting ).to.equal( false );
 		expect( getFormErrors( getState(), orderId, siteId ).rates.first ).to.eql( [ 'Please choose a rate' ] );
 		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( false );
+	} );
+
+	it( 'clears only the previous purchase error when retrying with fresh rates', async () => {
+		await dispatch( confirmPackages( orderId, siteId ) );
+		dispatch( errorNotice( 'Unrelated error' ) );
+		post.mockRejectedValueOnce( 'Invalid customs description' );
+		await dispatch( purchaseLabel( orderId, siteId ) );
+		expect( noticeTexts() ).to.eql( [ 'Unrelated error', 'Invalid customs description' ] );
+
+		let noticesAtRetry;
+		post.mockImplementationOnce( () => {
+			noticesAtRetry = noticeTexts();
+			return Promise.reject( 'Carrier unavailable' );
+		} );
+		await dispatch( purchaseLabel( orderId, siteId ) );
+		expect( noticesAtRetry ).to.eql( [ 'Unrelated error' ] );
+		expect( noticeTexts() ).to.eql( [ 'Unrelated error', 'Carrier unavailable' ] );
 	} );
 
 	it( 'requires a quote for every package, even when the response omits one', async () => {
