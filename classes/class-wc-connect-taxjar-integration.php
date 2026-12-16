@@ -812,6 +812,14 @@ class WC_Connect_TaxJar_Integration {
 	private const TAX_AREA_LOCATION_KEY = 'tax_area';
 
 	/**
+	 * Option that records a tax area merge stopped part way: TaxAreaRates::MERGE_RUN_OPTION.
+	 * Named here too, so clearing the rates drops it also on a request served mid-update that
+	 * does not load TaxAreaRates (see has_tax_area_classes()). The run lists rate IDs, and the
+	 * IDs start over after the table is emptied.
+	 */
+	private const TAX_AREA_MERGE_RUN_OPTION = 'wc_connect_tax_area_merge_run';
+
+	/**
 	 * Where typed addresses are matched to their tax area. Built on first use.
 	 *
 	 * @var TaxAreaLookup|null
@@ -6658,9 +6666,13 @@ class WC_Connect_TaxJar_Integration {
 		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
 
 		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
-		// so does a merge stopped part way: its rows are gone.
-		$this->get_tax_area_lookup()->forget_all();
-		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+		// so does a merge stopped part way: its rows are gone. A request served mid-update
+		// may not load the tax area classes (see has_tax_area_classes()): it still drops the
+		// stopped merge, and keeps the matches. A match to a set with no rows changes nothing.
+		if ( self::has_tax_area_classes() ) {
+			$this->get_tax_area_lookup()->forget_all();
+		}
+		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
 		if ( false === $rates_cleared || false === $locations_cleared ) {
 			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
@@ -6978,7 +6990,9 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$clears_a_set = $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
+		// A request served mid-update may not load the tax area classes (see
+		// has_tax_area_classes()): it keeps the matches, as backup_existing_tax_rates() does.
+		$clears_a_set = self::has_tax_area_classes() && $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk clear of the rates backed up above, as backup_existing_tax_rates() does with TRUNCATE; the taxes cache group is invalidated below.
 		$locations_cleared = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id <= %d", $max_rate_id ) );
@@ -6994,7 +7008,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( $clears_a_set ) {
 			$this->get_tax_area_lookup()->forget_all();
 		}
-		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
 		if ( false === $rates_cleared || false === $locations_cleared ) {
 			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );

@@ -1206,6 +1206,17 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Clearing the rates drops a stopped merge by the option's name, so it does so also on a
+	 * request served mid-update that does not load TaxAreaRates. That request cannot be made
+	 * here (a loaded class cannot be unloaded), so this pins the name to the class's.
+	 */
+	public function test_merge_run_option_name_matches_tax_area_rates() {
+		$name = new ReflectionClassConstant( 'WC_Connect_TaxJar_Integration', 'TAX_AREA_MERGE_RUN_OPTION' );
+
+		$this->assertSame( \Automattic\WCServices\Tax\TaxAreaRates::MERGE_RUN_OPTION, $name->getValue() );
+	}
+
+	/**
 	 * A retry that clears only the store's own rates keeps the addresses matched to the tax
 	 * areas' sets a lookup saved after the failed try: their rows stay, and still tax those
 	 * addresses when the tax service does not answer.
