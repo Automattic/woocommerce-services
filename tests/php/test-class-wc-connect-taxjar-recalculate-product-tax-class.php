@@ -974,4 +974,61 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 	public function test_tax_class_origin_meta_is_hidden_on_order_screen() {
 		$this->assertContains( self::ORIGIN_META, apply_filters( 'woocommerce_hidden_order_itemmeta', array() ) );
 	}
+
+	/**
+	 * @testdox Recalculate keeps the class of a line whose record is malformed or no longer matches it, after its product moved: $record.
+	 *
+	 * @testWith ["not an array"]
+	 *           ["copied not true"]
+	 *           ["class changed without a save"]
+	 *
+	 * @param string $record Which record the line carries.
+	 */
+	public function test_recalculate_keeps_class_of_line_with_unusable_record( $record ) {
+		$fixture = $this->create_placed_order();
+		$values  = array(
+			'not an array'                 => 'copied',
+			'copied not true'              => array(
+				'product_tax_class' => '',
+				'copied'            => 1,
+			),
+			'class changed without a save' => array(
+				'product_tax_class' => 'reduced-rate',
+				'copied'            => true,
+			),
+		);
+		$shirt   = $fixture['order']->get_item( $fixture['shirt'], false );
+		$shirt->update_meta_data( self::ORIGIN_META, $values[ $record ] );
+		$shirt->save_meta_data();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+
+		$order = $this->press_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps its class' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
+
+	/**
+	 * @testdox Recalculate keeps a line's class when a woocommerce_product_get_tax_class filter gives every visitor another class than the product's new own class: a checkout would not use the product's own class either.
+	 */
+	public function test_recalculate_keeps_class_when_a_filter_maps_the_products_new_class() {
+		$clothing = $this->clothing_slug;
+		$filter   = static function ( $tax_class ) use ( $clothing ) {
+			return $clothing === $tax_class ? 'reduced-rate' : $tax_class;
+		};
+		$fixture  = $this->create_placed_order();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		add_filter( 'woocommerce_product_get_tax_class', $filter );
+
+		try {
+			$order = $this->press_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+		} finally {
+			remove_filter( 'woocommerce_product_get_tax_class', $filter );
+		}
+
+		$this->assertSame( '', $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line keeps Standard, as before version 3.7.9' );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertSame( '', $this->sent_tax_code( $this->requests[0], $order, $fixture['shirt'] ), 'the T-shirt is asked about in its own class' );
+		$this->assertSame( array(), $this->class_notes( $order ), 'no line moved' );
+	}
 }

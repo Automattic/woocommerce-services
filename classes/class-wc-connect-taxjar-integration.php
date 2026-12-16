@@ -2066,7 +2066,9 @@ class WC_Connect_TaxJar_Integration {
 	 * the line at checkout, or that was set on the line on purpose, stays: the admin's
 	 * Recalculate cannot tell what the customer's class would be. So does the class of
 	 * a line with no record, saved before it was written, of a line whose product was
-	 * deleted, and of one whose product is in a class the store no longer has.
+	 * deleted, and of one whose product is in a class the store no longer has. So does a
+	 * line whose product a woocommerce_product_get_tax_class filter gives another class
+	 * than its own in this request: a checkout would not use the product's own class.
 	 *
 	 * @param WC_Order $order The order, before the form is saved.
 	 * @return array<int, string> The new class of each line that moves, by line id.
@@ -2088,7 +2090,12 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
+			// A filter that gives this request another class than the product's own means a
+			// checkout would not use the product's own class either: the line stays.
 			$tax_class = self::get_product_own_tax_class( $product );
+			if ( $tax_class !== (string) $product->get_tax_class() ) {
+				continue;
+			}
 			if ( $tax_class === $origin['product_tax_class'] || ( '' !== $tax_class && ! in_array( $tax_class, WC_Tax::get_tax_class_slugs(), true ) ) ) {
 				continue;
 			}
