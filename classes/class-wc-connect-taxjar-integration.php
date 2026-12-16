@@ -3,6 +3,7 @@
 use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\Address;
 use Automattic\WCServices\Tax\CustomerAddressValidator;
+use Automattic\WCServices\Tax\DamagedRatesNotice;
 use Automattic\WCServices\Tax\OrderTaxAddress;
 use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
@@ -1039,8 +1040,18 @@ class WC_Connect_TaxJar_Integration {
 
 		$this->back_up_rates_turned_on_before_tos();
 
+		$automated_taxes_on = $this->is_enabled();
+
+		// Tell the merchant on the Tax settings screen about rate rows an earlier lookup may
+		// have damaged (WOOTAX-371). With automated taxes off, which support suggested for
+		// WOOTAX-342, the rate table decides every order, so it shows then too, on a US store:
+		// lookups damaged only US rows. Guarded like the store address check below.
+		if ( ( $automated_taxes_on || 'US' === strtoupper( (string) $store_country ) ) && class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice( $automated_taxes_on ) )->init();
+		}
+
 		// Bow out if we're not wanted
-		if ( ! $this->is_enabled() ) {
+		if ( ! $automated_taxes_on ) {
 			return;
 		}
 
@@ -6642,6 +6653,12 @@ class WC_Connect_TaxJar_Integration {
 		$this->get_tax_area_lookup()->forget_all();
 		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
 
+		// TRUNCATE fires no tax rate hook: drop the damaged rows notice's stored result and
+		// dismissed rows, so it lists no deleted row.
+		if ( class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice() )->reset();
+		}
+
 		if ( false === $rates_cleared || false === $locations_cleared ) {
 			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
 		}
@@ -6975,6 +6992,12 @@ class WC_Connect_TaxJar_Integration {
 			$this->get_tax_area_lookup()->forget_all();
 		}
 		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+
+		// DELETE fires no tax rate hook either: drop the damaged rows notice's stored result, so
+		// it lists no deleted row. Dismissed rows can stay, as DELETE does not reuse row IDs.
+		if ( class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice() )->forget();
+		}
 
 		if ( false === $rates_cleared || false === $locations_cleared ) {
 			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
