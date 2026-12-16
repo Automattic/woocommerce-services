@@ -12,7 +12,7 @@ import * as api from 'woocommerce/woocommerce-services/api';
 import initializeLabelsState from 'woocommerce/woocommerce-services/lib/initialize-labels-state';
 import { confirmPackages, purchaseLabel, updatePackageWeight, updateRate } from '../actions';
 import reducer from '../reducer';
-import { canPurchase, getFormErrors, getForm } from '../selectors';
+import { canPurchase, getFormErrors, getForm, getSelectedRateCount, getTotalPriceBreakdown } from '../selectors';
 
 const orderId = 1;
 const siteId = 10;
@@ -98,9 +98,14 @@ describe( 'Shipping label purchase', () => {
 			first: '',
 			second: { serviceId: 'Ground', carrierId: 'ups', signatureRequired: false },
 		} );
+		expect( getSelectedRateCount( getForm( getState(), orderId, siteId ).rates ) ).to.equal( 1 );
+		const { prices } = getTotalPriceBreakdown( getState(), orderId, siteId );
+		expect( prices ).to.have.lengthOf( 1 );
+		expect( prices[ 0 ] ).to.include( { packageNumber: 2, carrierId: 'ups', rateWithDiscount: 12 } );
 		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( false );
 		dispatch( updateRate( orderId, siteId, 'first', 'Express', 'usps', false ) );
 		expect( canPurchase( getState(), orderId, siteId ) ).to.equal( true );
+		expect( getSelectedRateCount( getForm( getState(), orderId, siteId ).rates ) ).to.equal( 2 );
 	} );
 
 	it( 'blocks the entire purchase and refreshes the rates if one selection goes stale', async () => {

@@ -4,8 +4,8 @@
  * External dependencies
  */
 import {
-	every,
 	fill,
+	filter,
 	find,
 	flatten,
 	forEach,
@@ -153,7 +153,10 @@ export const getTotalPriceBreakdown = ( state, orderId, siteId = getSelectedSite
 	const prices = [];
 	let discount = 0;
 	let total = 0;
+	let packageNumber = 0;
 	for ( const packageId in selectedRates ) {
+		// Keep the package's position even when an earlier package has no selection.
+		packageNumber++;
 		const selection = selectedRates[ packageId ];
 		const rate = getSelectedRate( availableRates, packageId, selection );
 		if ( ! rate ) {
@@ -163,6 +166,7 @@ export const getTotalPriceBreakdown = ( state, orderId, siteId = getSelectedSite
 			? getSelectedRate( availableRates, packageId, { ...selection, signatureRequired: false } )
 			: rate;
 		const price = {
+			packageNumber,
 			title: baseRate.title,
 			retailRate: baseRate.retail_rate,
 			rateWithDiscount: baseRate.rate,
@@ -449,9 +453,11 @@ export const getCustomsErrors = (
 	};
 };
 
-export const hasSelectedRates = ( { values, available } ) =>
-	! isEmpty( available ) &&
-	every( available, ( rate, boxId ) => getSelectedRate( available, boxId, values[ boxId ] ) );
+export const getSelectedRateCount = ( { values, available } ) =>
+	filter( available, ( rate, boxId ) => getSelectedRate( available, boxId, values[ boxId ] ) ).length;
+
+export const hasSelectedRates = rates =>
+	! isEmpty( rates.available ) && getSelectedRateCount( rates ) === Object.keys( rates.available ).length;
 
 export const getRatesErrors = ( { values: selectedRates, available: allRates } ) =>
 	mapValues( allRates, ( rate, boxId ) => {
