@@ -12,22 +12,15 @@ const signatureLabels = {
 	'adult_signature_required': i18n.translate( 'Adult signature required' ),
 }
 
-// Get the base cost (no special signature options, etc.) for a service.
-const getBaseServiceCost = ( pckgId, serviceId, availableRates ) => {
-	const defaultRate = find( availableRates[ pckgId ].default.rates, r => serviceId === r.service_id );
-	return ( typeof defaultRate !== 'undefined' ) ? defaultRate.rate : 0;
-}
-
 // Business logic check.
-const getValidSignatureRate = ( serviceId, signatureRateKey, optionRates, baseCost ) => {
-	const serviceRate = find( optionRates, r => serviceId === r.service_id );
-	// Skip if there was no rate for this service type.
-	if ( typeof serviceRate === 'undefined' ) {
+const getValidSignatureRate = ( baseRate, signatureRateKey, optionRates ) => {
+	if ( ! ( signatureRateKey in signatureLabels ) ) {
 		return null;
 	}
 
-	// Only return rates associated with signature options.
-	if ( ! ( signatureRateKey in signatureLabels ) ) {
+	const { service_id, carrier_id } = baseRate;
+	const serviceRate = find( optionRates, { service_id, carrier_id } );
+	if ( ! serviceRate ) {
 		return null;
 	}
 
@@ -37,22 +30,20 @@ const getValidSignatureRate = ( serviceId, signatureRateKey, optionRates, baseCo
 	 * base cost. Priority Express service is the exception because signature
 	 * can be required free-of-charge.
 	 */
-	if ( ( serviceRate.rate === baseCost ) && ( 'Express' !== serviceId ) ) {
+	if ( serviceRate.rate === baseRate.rate && 'Express' !== service_id ) {
 		return null;
 	}
 	return serviceRate;
 }
 
 // Get valid signature-related rates for the given package and service.
-export const getSignatureServiceRates = ( pckgId, serviceId, availableRates ) => {
-	const baseCost = getBaseServiceCost( pckgId, serviceId, availableRates );
-
-	return pickBy( mapValues( availableRates[ pckgId ], ( p, k ) => {
-		const optionRate = getValidSignatureRate( serviceId, k, p.rates, baseCost )
+export const getSignatureServiceRates = ( packageRates, baseRate ) => {
+	return pickBy( mapValues( packageRates, ( p, k ) => {
+		const optionRate = getValidSignatureRate( baseRate, k, p.rates );
 		return ( optionRate !== null ) ? {
 			rate: optionRate,
 			'label': signatureLabels[ k ],
-			optionNetCost: optionRate.rate - baseCost,
+			optionNetCost: optionRate.rate - baseRate.rate,
 		} : null;
 	} ), ( o ) => o !== null );
 };
