@@ -5,11 +5,10 @@
  */
 import {
 	each,
-	find,
+	filter,
 	findIndex,
 	get,
 	includes,
-	isEqual,
 	mapValues,
 	omit,
 	round,
@@ -377,6 +376,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_UPDATE_PACKAGE_WEIGHT ] = (
 					},
 				},
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -412,6 +412,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_PACKAGE_SIGNATURE ] = (
 					},
 				},
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -522,6 +523,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_MOVE_ITEM ] = (
 						signatureRequired: false,
 				} ) ),
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -632,6 +634,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_ADD_PACKAGE ] = state => {
 						signatureRequired: false,
 				} ) ),
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -666,6 +669,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_REMOVE_PACKAGE ] = ( state, { pack
 						signatureRequired: false,
 				} ) ),
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -724,6 +728,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_PACKAGE_TYPE ] = (
 					signatureRequired: false,
 				} ) ),
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
@@ -1110,6 +1115,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_RATES_RETRIEVAL_IN_PROGRESS ] = (
 			...state.form,
 			rates: {
 				...state.form.rates,
+				available: {},
 				retrievalInProgress: requestData,
 			},
 		},
@@ -1117,7 +1123,52 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_RATES_RETRIEVAL_IN_PROGRESS ] = (
 };
 
 reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_RATES ] = ( state, { rates, requestData } ) => {
-	if ( ! isEqual( requestData, state.form.rates.retrievalInProgress ) ) {
+	// Each fetch passes the same object through its actions. Identical inputs can
+	// still produce different shipment IDs, so only accept the latest request.
+	if ( requestData !== state.form.rates.retrievalInProgress ) {
+		return state;
+	}
+
+	// Keep every requested package in validation, even if its quote was omitted.
+	const available = mapValues( state.form.packages.selected, ( pckg, packageId ) => {
+		const quote = rates && rates[ packageId ];
+		if ( ! quote || ! quote.default ) {
+			return { default: { rates: [] } };
+		}
+
+		// Purchase needs the selected rate's shipment ID. The package-level ID
+		// can belong to a different carrier, even for the same service.
+		return mapValues( quote, group => ( {
+			...group,
+			rates: filter( group && group.rates, rate =>
+				rate && rate.service_id && rate.carrier_id &&
+				'string' === typeof rate.shipment_id && rate.shipment_id.trim()
+			),
+		} ) );
+	} );
+	const values = mapValues( available, quote => {
+		const options = quote.default.rates;
+		if ( ! options || 1 !== options.length ) {
+			return '';
+		}
+
+		const { service_id, carrier_id } = options[ 0 ];
+		return { serviceId: service_id, carrierId: carrier_id, signatureRequired: false };
+	} );
+
+	return {
+		...state,
+		form: {
+			...state.form,
+			rates: { values, available },
+		},
+	};
+};
+
+reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_DEFAULT_RATE ] = ( state, { packageId, serviceId, carrierId } ) => {
+	// The service was checked against this package's rates, so it must not leak into the
+	// other packages of a multi-package shipment, whose rates can offer other services.
+	if ( get( state.form.rates.values, [ packageId, 'serviceId' ] ) ) {
 		return state;
 	}
 
@@ -1126,39 +1177,11 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_RATES ] = ( state, { rates, re
 		form: {
 			...state.form,
 			rates: {
-				values: mapValues( rates, rate => {
-					const packageRates = get( rate, 'rates', [] );
-					const selected =
-						packageRates.length === 1
-							? packageRates[ 0 ]
-							: find( packageRates, r => r.is_selected );
-
-					if ( selected ) {
-						return selected.service_id;
-					}
-
-					return '';
-				} ),
-				available: rates,
-			},
-		},
-	};
-};
-
-reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_SET_DEFAULT_RATE ] = ( state, { serviceId, carrierId } ) => {
-	return {
-		...state,
-		form: {
-			...state.form,
-			rates: {
 				...state.form.rates,
-				values: mapValues( state.form.rates.values, val => {
-					if ( ! val ) {
-						return { serviceId, carrierId }
-					}
-
-					return val;
-				} ),
+				values: {
+					...state.form.rates.values,
+					[ packageId ]: { serviceId, carrierId },
+				},
 			},
 		},
 	};
@@ -1168,7 +1191,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_RATES_RETRIEVAL_COMPLETED ] = (
 	state,
 	{ requestData }
 ) => {
-	if ( ! isEqual( requestData, state.form.rates.retrievalInProgress ) ) {
+	if ( requestData !== state.form.rates.retrievalInProgress ) {
 		return state;
 	}
 
@@ -1193,6 +1216,7 @@ reducers[ WOOCOMMERCE_SERVICES_SHIPPING_LABEL_CLEAR_AVAILABLE_RATES ] = state =>
 			rates: {
 				...state.form.rates,
 				available: {},
+				retrievalInProgress: null,
 			},
 		},
 	};
