@@ -39,6 +39,10 @@ $notice-accent-hover: #213fd4;
 		}
 	}
 
+	.wcs-nux__notice-content-title {
+		display: block;
+	}
+
 	.wcs-nux__notice-action {
 		flex-shrink: 0;
 	}

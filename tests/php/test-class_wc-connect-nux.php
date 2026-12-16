@@ -152,7 +152,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The rendered "Enable WooCommerce Tax" link carries a nonce for the accept action.
+	 * The rendered "Connect" link carries a nonce for the accept action.
 	 */
 	public function test_tos_banner_link_carries_a_nonce() {
 		$nux    = $this->arm_banner();
@@ -754,23 +754,23 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		return array(
 			'before connection'    => array(
 				'show_banner_before_connection',
-				"Once you connect your store to WordPress.com, you'll have access to automated sales tax calculation for US stores.",
-				"Once you connect your store to WordPress.com, you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
 			),
 			'site-only connection' => array(
 				'show_banner_site_only_connection',
-				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access automated sales tax calculation for US stores.',
-				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated sales tax calculation for US stores.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'after connection'     => array(
 				'show_banner_after_connection',
-				'WooCommerce Tax gives you access to automated sales tax calculation for US stores.',
-				'WooCommerce Tax gives you access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+				'You can now enjoy automated sales tax calculation for US stores.',
+				'You can now enjoy automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'terms of service'     => array(
 				'show_tos_banner',
-				'Accept our terms to activate <strong>WooCommerce Tax</strong> and access automated sales tax calculation for US stores.',
-				'Accept our terms to activate <strong>WooCommerce Tax</strong> and access automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
+				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
 			),
 		);
 	}
@@ -790,7 +790,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		$result = $this->run_banner( $nux, $method );
 
 		$this->assertNull( $result['redirect'] );
-		$this->assertStringContainsString( $us_text, $result['output'] );
+		$this->assertStringContainsString( esc_html( $us_text ), $result['output'] );
 		$this->assertStringNotContainsString( 'designed for stores based in the United States', $result['output'] );
 	}
 
@@ -813,23 +813,23 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 			$result = $this->run_banner( $nux, $method );
 
 			$this->assertNull( $result['redirect'], $default_country );
-			$this->assertStringContainsString( $non_us_text, $result['output'], $default_country );
+			$this->assertStringContainsString( esc_html( $non_us_text ), $result['output'], $default_country );
 			$this->assertStringNotContainsString( 'sales tax', $result['output'], $default_country );
 		}
 	}
 
 	/**
-	 * Each connection state, with the notice status it shows and its button label, if it has one.
+	 * The existing Tax titles and actions for each notice state.
 	 *
 	 * @return array[]
 	 */
 	public function provide_banner_states() {
 		return array(
-			'before connection'    => array( 'show_banner_before_connection', true, 'warning', 'Connect', true ),
-			'site-only connection' => array( 'show_banner_site_only_connection', true, 'warning', 'Finish connecting', true ),
-			'terms of service'     => array( 'show_tos_banner', true, 'warning', 'Enable WooCommerce Tax', true ),
-			'waiting for owner'    => array( 'show_tos_informational_banner', false, 'warning', null, false ),
-			'after connection'     => array( 'show_banner_after_connection', true, 'success', 'Got it, thanks!', false ),
+			'before connection'    => array( 'show_banner_before_connection', true, 'warning', 'Connect', true, 'Connect your site to activate WooCommerce Tax' ),
+			'site-only connection' => array( 'show_banner_site_only_connection', true, 'warning', 'Finish connecting', true, 'Finish connecting your WordPress.com account' ),
+			'terms of service'     => array( 'show_tos_banner', true, 'warning', 'Connect', true, 'Connect your site to activate WooCommerce Tax' ),
+			'waiting for owner'    => array( 'show_tos_informational_banner', false, 'warning', null, false, 'WooCommerce Tax requires Terms of Service acceptance' ),
+			'after connection'     => array( 'show_banner_after_connection', true, 'success', 'Got it, thanks!', false, 'Setup complete.' ),
 		);
 	}
 
@@ -844,8 +844,9 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	 * @param string      $status      Expected notice status.
 	 * @param string|null $button_text Expected button label, or null for no button.
 	 * @param bool        $shows_terms Whether the Terms of Service line shows.
+	 * @param string      $title       Original notice title.
 	 */
-	public function test_banner_states_render_as_core_notices( $method, $as_owner, $status, $button_text, $shows_terms ) {
+	public function test_banner_states_render_as_core_notices( $method, $as_owner, $status, $button_text, $shows_terms, $title ) {
 		$output = $this->run_banner( $this->arm_banner( $as_owner ), $method )['output'];
 
 		$tags = new WP_HTML_Tag_Processor( $output );
@@ -854,7 +855,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		$this->assertTrue( $tags->has_class( 'notice-' . $status ) );
 		$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-text' ) ) );
 		$this->assertSame( 'success' === $status ? 'status' : null, $tags->get_attribute( 'role' ) );
-		$this->assertStringContainsString( 'WooCommerce Tax', $output );
+		$this->assertStringContainsString( '>' . esc_html( $title ) . '</strong>', $output );
 		$this->assertStringNotContainsString( '<img', $output );
 		$this->assertStringNotContainsString( '<h1', $output );
 
@@ -869,7 +870,10 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		}
 
 		if ( $shows_terms ) {
-			$this->assertStringContainsString( 'By clicking "' . $button_text . '", you agree', $output );
+			$this->assertStringContainsString(
+				'By clicking "' . $button_text . '", you agree to our <a href="https://wordpress.com/tos/">Terms of Service</a> and have read our <a href="https://automattic.com/privacy/">Privacy Policy</a>.',
+				$output
+			);
 		} else {
 			$this->assertStringNotContainsString( 'By clicking', $output );
 		}
@@ -893,9 +897,9 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The description keeps its <strong> tags and loses any other markup, and the title is text.
+	 * The renderer escapes both strings, including markup in names or translations.
 	 */
-	public function test_banner_allows_only_strong_in_the_description() {
+	public function test_banner_escapes_title_and_description() {
 		ob_start();
 		$this->get_nux()->show_nux_banner(
 			array(
@@ -906,7 +910,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		$output = ob_get_clean();
 
 		$this->assertStringContainsString( '&lt;em&gt;Title&lt;/em&gt;', $output );
-		$this->assertStringContainsString( '<strong>Bold</strong> text', $output );
+		$this->assertStringContainsString( '&lt;strong&gt;Bold&lt;/strong&gt;', $output );
 		$this->assertStringNotContainsString( '<img', $output );
 	}
 

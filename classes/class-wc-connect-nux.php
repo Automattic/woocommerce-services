@@ -669,8 +669,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( "Connect your store to activate <strong>WooCommerce Tax</strong>. Once you connect your store to WordPress.com, you'll have access to %s.", 'woocommerce-services' );
+			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
 			$banner_content   = array(
+				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
 				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
 				'should_show_terms' => true,
@@ -714,10 +715,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access %s.', 'woocommerce-services' );
+			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock %s.', 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
+					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
 					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
 					'should_show_terms' => true,
@@ -777,13 +779,13 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( 'WooCommerce Tax gives you access to %s.', 'woocommerce-services' );
+			$description_base = __( 'You can now enjoy %s.', 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
 					'status'            => 'success',
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
-					'description'       => $this->get_banner_description( $description_base, $country ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
@@ -828,12 +830,13 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( 'Your store is connected to WordPress.com. Accept our terms to activate <strong>WooCommerce Tax</strong> and access %s.', 'woocommerce-services' );
+			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
-					'description'       => $this->get_banner_description( $description_base, $country ),
-					'button_text'       => __( 'Enable WooCommerce Tax', 'woocommerce-services' ),
+					'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
+					'button_text'       => __( 'Connect', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
 							array(
@@ -859,13 +862,14 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$connection_owner = WC_Connect_Jetpack::get_connection_owner();
 			if ( $connection_owner ) {
 				/* translators: %s: display name of the Jetpack connection owner */
-				$description = sprintf( __( 'The Jetpack connection owner (%s) needs to accept the Terms of Service to activate <strong>WooCommerce Tax</strong> features.', 'woocommerce-services' ), esc_html( $connection_owner->display_name ) );
+				$description = sprintf( __( 'The Jetpack connection owner (%s) needs to accept the Terms of Service to activate WooCommerce Tax features.', 'woocommerce-services' ), $connection_owner->display_name );
 			} else {
-				$description = __( 'The Jetpack connection owner needs to accept the Terms of Service to activate <strong>WooCommerce Tax</strong> features.', 'woocommerce-services' );
+				$description = __( 'The Jetpack connection owner needs to accept the Terms of Service to activate WooCommerce Tax features.', 'woocommerce-services' );
 			}
 
 			$this->show_nux_banner(
 				array(
+					'title'             => __( 'WooCommerce Tax requires Terms of Service acceptance', 'woocommerce-services' ),
 					'description'       => $description,
 					'should_show_terms' => false,
 				)
@@ -878,7 +882,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		 * @param array $content {
 		 *     What the notice shows.
 		 *
-		 *     @type string $description       Text of the notice. May contain <strong> tags.
+		 *     @type string $description       Plain text of the notice.
 		 *     @type string $title             Optional. Shown in bold before the description.
 		 *     @type string $status            Optional. 'warning', 'success' or 'info'. Default 'warning'.
 		 *     @type string $button_text       Optional. Without it the notice has no button.
@@ -904,14 +908,14 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 						<?php if ( ! empty( $content['title'] ) ) : ?>
 							<strong class="wcs-nux__notice-content-title"><?php echo esc_html( $content['title'] ); ?></strong>
 						<?php endif; ?>
-						<?php echo wp_kses( $content['description'], array( 'strong' => array() ) ); ?>
+						<?php echo esc_html( $content['description'] ); ?>
 					</p>
 					<?php if ( isset( $content['button_text'] ) && ! empty( $content['should_show_terms'] ) ) : ?>
 						<p class="wcs-nux__notice-content-tos">
 							<?php
 							printf(
 								wp_kses(
-									/* translators: %1$s: button text, e.g. "Enable WooCommerce Tax", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
+									/* translators: %1$s: button text, e.g. "Connect" or "Finish connecting", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
 									__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
 									array(
 										'a' => array(
