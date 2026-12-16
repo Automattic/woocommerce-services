@@ -13,6 +13,7 @@ import {
 	getRawAddressErrors,
 	getSelectedRate,
 	getTotalPriceBreakdown,
+	hasSelectedRates,
 	isAddressUsable,
 } from '../selectors';
 
@@ -20,10 +21,10 @@ describe( '#getRatesErrors', () => {
 	// when there are selected rates
 	// the values match `service_id` in the rate object
 	const firstBoxSelectedValues = {
-		serviceId: 'Priority', signatureRequired: false,
+		serviceId: 'Priority', carrierId: 'usps', signatureRequired: false,
 	};
 	const secondBoxSelectedValues = {
-		serviceId: 'Express', signatureRequired: false,
+		serviceId: 'Express', carrierId: 'usps', signatureRequired: false,
 	};
 
 	// rates when there are no server errors, for each box
@@ -243,7 +244,7 @@ describe( '#getRatesErrors', () => {
 			// shipment is not offered the domestic service that is still selected.
 			const rates = {
 				values: {
-					box_1: { serviceId: 'PriorityMailInternational', signatureRequired: false }
+					box_1: { serviceId: 'PriorityMailInternational', carrierId: 'usps', signatureRequired: false }
 				},
 				available: firstBoxRatesWithNoServerErrors,
 			};
@@ -268,6 +269,14 @@ describe( '#getRatesErrors', () => {
 				expect( getRatesErrors( rates ) ).to.eql( {
 					box_1: [ 'Please choose a rate' ],
 				} );
+				expect( hasSelectedRates( rates ) ).to.equal( false );
+			} );
+
+			it( 'does not guess the carrier when a selection has none', () => {
+				expect( getRatesErrors( {
+					...rates,
+					values: { box_1: { serviceId: 'Priority' } },
+				} ) ).to.eql( { box_1: [ 'Please choose a rate' ] } );
 			} );
 		} );
 
@@ -306,6 +315,19 @@ describe( '#getRatesErrors', () => {
 				expect( getRatesErrors( ratesWithoutSignatureOptions ) ).to.eql( {
 					box_1: [ 'Please choose a rate' ],
 				} );
+			} );
+
+			it( 'rejects a signature option without its base service', () => {
+				const { rates: [ priority, express ] } = firstBoxRatesWithNoServerErrors.box_1.default;
+				expect( getRatesErrors( {
+					...rates,
+					available: {
+						box_1: {
+							default: { rates: [ express ] },
+							signature_required: { rates: [ priority ] },
+						},
+					},
+				} ) ).to.eql( { box_1: [ 'Please choose a rate' ] } );
 			} );
 		} );
 	} );
@@ -465,12 +487,34 @@ describe( 'Shipping label selectors', () => {
 		expect( result ).to.eql( null );
 	} );
 
+	it( 'prices the selected carrier and its signature option when service IDs overlap', () => {
+		const usps = { service_id: 'Express', carrier_id: 'usps', title: 'USPS - Express', rate: 10, retail_rate: 12 };
+		const ups = { service_id: 'Express', carrier_id: 'ups', title: 'UPS - Express', rate: 20, retail_rate: 25 };
+		const rates = {
+			values: { box: { serviceId: 'Express', carrierId: 'ups', signatureRequired: 'signature_required' } },
+			available: {
+				box: {
+					default: { rates: [ usps, ups ] },
+					signature_required: { rates: [ { ...usps, rate: 11 }, { ...ups, rate: 23 } ] },
+				},
+			},
+		};
+		const breakdown = getTotalPriceBreakdown( getFullState( { form: { rates } } ), orderId, siteId );
+		expect( breakdown.total ).to.equal( 23 );
+		expect( breakdown.discount ).to.equal( 5 );
+		expect( breakdown.prices[ 0 ].carrierId ).to.equal( 'ups' );
+		expect( breakdown.prices[ 0 ].addons[ 0 ].rate ).to.equal( 3 );
+
+		delete rates.available.box.signature_required;
+		expect( getTotalPriceBreakdown( getFullState( { form: { rates } } ), orderId, siteId ) ).to.equal( null );
+	} );
+
 	it( 'getTotalPriceBreakdown - returns a breakdown when a rate is selected', () => {
 		const state = getFullState( {
 			form: {
 				rates: {
 					values: {
-						default_box: { serviceId: 'Priority', signatureRequired: false }
+						default_box: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false }
 					},
 					available: {
 						default_box: {
@@ -503,7 +547,7 @@ describe( 'Shipping label selectors', () => {
 			form: {
 				rates: {
 					values: {
-						box1: { serviceId: 'Priority', signatureRequired: false },
+						box1: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false },
 						box2: { serviceId: '', signatureRequired: false },
 					},
 					available: {
@@ -552,8 +596,8 @@ describe( 'Shipping label selectors', () => {
 			form: {
 				rates: {
 					values: {
-						box1: { serviceId: 'Priority', signatureRequired: false },
-						box2: { serviceId: 'Express', signatureRequired: false }
+						box1: { serviceId: 'Priority', carrierId: 'usps', signatureRequired: false },
+						box2: { serviceId: 'Express', carrierId: 'usps', signatureRequired: false }
 					},
 					available: {
 						box1: {

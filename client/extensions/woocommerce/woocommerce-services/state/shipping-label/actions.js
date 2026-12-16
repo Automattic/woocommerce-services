@@ -12,7 +12,6 @@ import {
 	filter,
 	find,
 	flatten,
-	get,
 	includes,
 	isBoolean,
 	isEqual,
@@ -347,47 +346,26 @@ export const getDefaultBoxSelection = ( orderId, siteId, getState ) => {
 }
 
 /**
- * If no service has been selected for this package, then get the last used service.
- *
- * The last used service is only offered when the rates that were just retrieved still
- * carry it. Carriers offer different services per destination, so the service from the
- * previous label is often missing from, say, an international shipment's rates, and
- * selecting it would leave the form pointing at a rate that cannot be purchased.
+ * The last service may not be offered for this destination or package.
  *
  * @param {Number} orderId order ID
  * @param {Number} siteId site ID
  * @param {Function} getState getState function
- * @return {Object|undefined} packageId and boxId if default is needed.
+ * @return {Object|undefined} Package, service and carrier IDs if the rate is available.
  */
 export const getDefaultServiceSelection = ( orderId, siteId, getState ) => {
 	const state = getState();
 	const userMeta = getLabelSettingsUserMeta( state, siteId );
-	const labelState = getShippingLabel( state, orderId, siteId );
-	const selected = labelState.form.packages.selected;
-	const packageId = labelState.openedPackageId;
-	const pckg = selected[ packageId ];
-
-	if ( ! pckg || ! userMeta.last_service_id || ! userMeta.last_carrier_id ) {
+	const { form, openedPackageId: packageId } = getShippingLabel( state, orderId, siteId );
+	if ( ! userMeta || ! form.packages.selected[ packageId ] ) {
 		return;
 	}
 
-	const availableRates = get(
-		labelState.form.rates.available,
-		[ packageId, 'default', 'rates' ],
-		[]
-	);
-
-	if ( ! find(
-		availableRates,
-		rate =>
-			userMeta.last_service_id === rate.service_id &&
-			userMeta.last_carrier_id === rate.carrier_id
-	) ) {
-		return;
+	const selection = { serviceId: userMeta.last_service_id, carrierId: userMeta.last_carrier_id };
+	if ( getSelectedRate( form.rates.available, packageId, selection ) ) {
+		return { packageId, ...selection };
 	}
-
-	return { packageId, serviceId: userMeta.last_service_id, carrierId: userMeta.last_carrier_id };
-}
+};
 
 export const openPrintingFlow = ( orderId, siteId ) => ( dispatch, getState ) => {
 	const state = getShippingLabel( getState(), orderId, siteId );

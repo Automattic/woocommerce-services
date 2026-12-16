@@ -16,6 +16,7 @@ import Notice from 'components/notice';
 import ShippingRate from './shipping-rate';
 import getPackageDescriptions from '../packages-step/get-package-descriptions';
 import { getSignatureServiceRates } from '../../../../lib/special-rates';
+import { getSelectedRate } from '../../../../state/shipping-label/selectors';
 
 const renderRateNotice = translate => {
 	return (
@@ -50,7 +51,7 @@ export const ShippingRates = ( {
 		if ( ! ( pckgId in availableRates ) ) {
 			return null;
 		}
-		const selectedRate = selectedRates[ pckgId ] || '';
+		const selectedRate = getSelectedRate( availableRates, pckgId, selectedRates[ pckgId ] );
 		const packageRates = availableRates[ pckgId ].default.rates;
 		// filter out duplicate error messages
 		const packageErrors = ( errors[ pckgId ] || [] ).filter( ( item, index ) => errors[ pckgId ].indexOf( item ) === index );
@@ -66,15 +67,17 @@ export const ShippingRates = ( {
 				) : null }
 				{ Object.values(
 					mapValues( packageRates, ( ( serviceRateObject ) => {
-						const { service_id } = serviceRateObject;
+						const { service_id, carrier_id, rate_id } = serviceRateObject;
 						return <ShippingRate
 							id={ id + '_' + pckgId }
-							key={ id + '_' + pckgId + '_' + service_id }
+							key={ carrier_id + '_' + service_id + '_' + rate_id }
 							currency={ currency }
 							rateObject={ serviceRateObject }
-							signatureRates={ getSignatureServiceRates( pckgId, service_id, availableRates ) }
+							signatureRates={ getSignatureServiceRates( availableRates[ pckgId ], serviceRateObject ) }
 							updateValue={ onRateUpdate }
-							isSelected={ service_id === selectedRate.serviceId }
+							isSelected={ !! selectedRate &&
+								service_id === selectedRate.service_id &&
+								carrier_id === selectedRate.carrier_id }
 						/>
 					} ) )
 				) }
