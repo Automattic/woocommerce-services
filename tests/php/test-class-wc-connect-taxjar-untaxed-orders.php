@@ -3655,6 +3655,25 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A payment through the Store API's route for an order that was not placed from the cart gets no checkout note and no mark when the shopper's cart was totalled in the same request without an answer (WOOTAX-506).
+	 */
+	public function test_store_api_payment_after_a_failed_cart_lookup_leaves_an_unmarked_order_alone() {
+		$order        = $this->admin_order();
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$this->total_cart_without_an_answer( 503 );
+		$lookups = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups, $this->lookups, 'TaxJar is not asked for an order that is not marked' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No checkout note for an order that was not placed from the cart' );
+	}
+
+	/**
 	 * The notes that say the order's tax was recalculated, as plain text.
 	 *
 	 * @param WC_Order $order Order.
