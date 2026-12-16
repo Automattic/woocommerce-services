@@ -7,7 +7,7 @@
 * Add   - wc_services_save_tax_rates_by_tax_area filter, off by default. When on, tax rates are saved per county and city instead of per postcode, with tools to merge the rates saved before.
 * Fix   - Look up the tax at the address TaxJar's address check finds, with its full ZIP+4, so a made-up ZIP+4 or a misspelled town no longer charges another place's tax. The order keeps the address as typed.
 * Fix   - Ask the tax service again for an unpaid, unshipped order whose last tax lookup failed, instead of keeping $0 tax or the saved rates. Until then the order screen shows "Tax not calculated".
-* Fix   - Remove the $0 tax lines that subscriptions created before 3.7.8 still have, before their next renewal, so renewal orders stop copying them. Totals do not change.
+* Fix   - Remove leftover $0 tax lines from subscriptions created before 3.7.8, so renewals stop copying them. Your own rates keep them, unless limited to a ZIP code or city and named like "County Tax".
 * Fix   - Ask the tax service again when a REST API or app edit changes an unpaid order's items, amounts, shipping or tax classes. The order kept its old rates and could get the wrong tax.
 * Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of tax rates, so importing it restores the rates as they were.
 * Fix   - Take only the tax the order was charged off a discount fee that is not taxable. The cart, checkout, Recalculate and the REST API now give the same total.
