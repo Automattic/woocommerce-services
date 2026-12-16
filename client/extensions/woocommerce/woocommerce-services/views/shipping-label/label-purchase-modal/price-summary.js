@@ -67,7 +67,7 @@ class PriceSummary extends Component {
 				{ prices.map( ( service, index ) => {
 					const title = translate( 'Package %(index)s – %(title)s', {
 						args: {
-							index: index + 1,
+							index: service.packageNumber,
 							title: service.carrierTitle,
 						}
 					} );

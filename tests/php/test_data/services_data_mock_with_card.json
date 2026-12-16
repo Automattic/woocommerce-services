@@ -39,6 +39,7 @@
           "rates": [
             {
               "rate_id": "rate_1",
+              "shipment_id": "1234",
               "service_id": "Mock1",
               "carrier_id": "usps",
               "title": "USPS - Mock 1",
@@ -48,6 +49,7 @@
             },
             {
               "rate_id": "rate_2",
+              "shipment_id": "1234",
               "service_id": "Mock2",
               "carrier_id": "usps",
               "title": "USPS - Mock 2",

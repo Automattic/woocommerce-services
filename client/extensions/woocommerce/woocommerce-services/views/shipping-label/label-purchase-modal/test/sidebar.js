@@ -104,7 +104,7 @@ describe( 'Sidebar', () => {
 
 	describe( 'for no payment method and UPS selected rate', () => {
 		const upsFormRates = {
-			available: { default_box: { serviceId: 'Ground', carrierId: 'ups' } },
+			available: { default_box: { default: { rates: [ { service_id: 'Ground', carrier_id: 'ups' } ] } } },
 			values: { default_box: { serviceId: 'Ground', carrierId: 'ups' } },
 		};
 
@@ -123,7 +123,7 @@ describe( 'Sidebar', () => {
 
 	describe( 'for no payment method and non-UPS selected rate', () => {
 		const uspsFormRates = {
-			available: { default_box: { serviceId: 'Priority', carrierId: 'usps' } },
+			available: { default_box: { default: { rates: [ { service_id: 'Priority', carrier_id: 'usps' } ] } } },
 			values: { default_box: { serviceId: 'Priority', carrierId: 'usps' } },
 		};
 
