@@ -377,6 +377,29 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Add a merchant's own New York rate, limited to no postcode or city, in the Standard class.
+	 *
+	 * @param string $name     Rate name.
+	 * @param int    $priority Priority.
+	 * @param float  $rate     Rate as a percentage.
+	 * @return int Row id.
+	 */
+	private function add_state_wide_rate( $name, $priority, $rate ) {
+		return (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'NY',
+				'tax_rate_name'     => $name,
+				'tax_rate_priority' => $priority,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate'          => $rate,
+				'tax_rate_class'    => '',
+			)
+		);
+	}
+
+	/**
 	 * Read the record of the rows saved before the update, as a lookup does when it starts.
 	 *
 	 * @param WC_Connect_TaxJar_Integration $integration Integration under test.
@@ -887,6 +910,84 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 			wp_list_pluck( $this->rows_by_name(), 'id' )
 		);
 		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * Carts with the shirt, which the state exempts, and a line the state taxes: the coat,
+	 * before or after the shirt, or shipping, which TaxJar answers as for the coat.
+	 *
+	 * @return array
+	 */
+	public function data_shirt_with_a_line_the_state_taxes() {
+		return array(
+			'shirt first'    => array( array( 'shirt', 'coat' ), false ),
+			'coat first'     => array( array( 'coat', 'shirt' ), false ),
+			'taxed shipping' => array( array( 'shirt' ), true ),
+		);
+	}
+
+	/**
+	 * The same 3.7.7 table, with the merchant's own New York rates, limited to no ZIP or
+	 * city, at the priorities of its Special (1) and City (3) rows: 0.5% and 1%. The
+	 * address's rows outrank them there, so the table charges 12%.
+	 *
+	 * The coat's lookup deletes the 0% Special and City rows saved before the update. Then
+	 * nothing outranks the merchant's rates at those priorities, so a 0% row is added
+	 * beside each (see shadow_unscoped_rates_above_components()): 8%. The shirt in the
+	 * same cart, which the state exempts, keeps the old rows when it answers them at 0%,
+	 * yet the coat's answer deletes them at the end of the lookup. The 0% rows are added
+	 * all the same, so an order taxed from the table (a failed lookup, a REST or POS order)
+	 * pays 8%, not 9.5%. The same for the shirt alone with shipping the state taxes. One
+	 * TaxJar request. The merchant's rates stay as they were, and another New York address
+	 * (10001) still pays them: 1.5%. A fix that deleted or zeroed them would also give 8%.
+	 *
+	 * @dataProvider data_shirt_with_a_line_the_state_taxes
+	 *
+	 * @param string[] $cart     Products in the cart, by name.
+	 * @param bool     $shipping Whether shipping is answered and taxed, as for the coat.
+	 */
+	public function test_merchant_state_wide_rates_stay_outranked_where_a_cart_deletes_old_rows( array $cart, $shipping ) {
+		$ids      = $this->save_rows_as_3_7_7(
+			array(
+				'special_tax_rate'     => 0.0,
+				'county_tax_rate'      => 4.0,
+				'city_tax_rate'        => 4.0,
+				'state_sales_tax_rate' => 4.0,
+			)
+		);
+		$merchant = array(
+			$this->add_state_wide_rate( 'New York extra', 1, 0.5 ) => 0.5,
+			$this->add_state_wide_rate( 'New York local', 3, 1.0 ) => 1.0,
+		);
+		$this->assertEqualsWithDelta( 12.0, $this->table_rate(), 0.0001 );
+
+		$answers        = array(
+			'coat'  => self::coat_as_answered(),
+			'shirt' => self::shirt_as_answered(),
+		);
+		$this->requests = 0;
+
+		$this->look_up(
+			$this->albany_integration( $this->answer_by_product( $answers ), $shipping ? self::coat_as_answered() : null ),
+			$cart,
+			$shipping ? 10 : 0
+		);
+
+		$names = array();
+		foreach ( $ids as $id ) {
+			$row = WC_Tax::_get_tax_rate( $id );
+			if ( $row ) {
+				$names[] = $row['tax_rate_name'];
+			}
+		}
+		$this->assertEqualsCanonicalizing( array( 'ALBANY ALBANY : County Tax', 'ALBANY ALBANY : State Sales Tax' ), $names, 'The 0% Special and City rows saved before the update were not deleted, or the others were.' );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001, 'The merchant\'s state-wide rates are charged on top of the address\'s rates.' );
+		foreach ( $merchant as $id => $rate ) {
+			$row = WC_Tax::_get_tax_rate( $id );
+			$this->assertEqualsWithDelta( $rate, (float) ( $row['tax_rate'] ?? -1 ), 0.0001, 'A merchant\'s state-wide rate was changed or deleted.' );
+		}
+		$this->assertEqualsWithDelta( 1.5, $this->table_rate( '10001' ), 0.0001, 'Another New York address lost the merchant\'s state-wide rates.' );
+		$this->assertSame( 1, $this->requests, 'TaxJar requests' );
 	}
 
 	/**

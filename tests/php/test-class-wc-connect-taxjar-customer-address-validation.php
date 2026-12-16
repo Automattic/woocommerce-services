@@ -695,6 +695,122 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertSame( '81323-2100', $this->sent( 'taxes' )[0]['to_zip'] );
 	}
 
+	/**
+	 * @testdox The woocommerce_services_override_tax_rate filter gets the address as typed in its third argument, as before the check, and the request sent to TaxJar in its fourth (WOOTAX-515).
+	 */
+	public function test_override_filter_gets_typed_address_and_sent_body() {
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		// The typed city and street differ from the checked ones the stand-in answers, so a
+		// fix that put back only the typed ZIP fails here.
+		$this->look_up(
+			array(
+				'to_zip'    => '81323',
+				'to_city'   => 'Dolors',
+				'to_street' => '1000 Railroad Avenue N',
+			)
+		);
+
+		$this->assertCount( 1, $this->sent( 'taxes' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'], 'TaxJar still gets the checked address' );
+		$this->assertSame( 'Dolores', $this->sent( 'taxes' )[0]['to_city'], 'TaxJar still gets the checked city' );
+		$this->assertSame( '1000 Railroad Ave N', $this->sent( 'taxes' )[0]['to_street'], 'TaxJar still gets the checked street' );
+
+		$this->assertCount( 1, $calls );
+		list( $body, $sent_body ) = $calls[0];
+
+		$this->assertSame( '81323', $body['to_zip'], 'the third argument holds the ZIP as typed' );
+		$this->assertSame( 'Dolors', $body['to_city'], 'the third argument holds the city as typed' );
+		$this->assertSame( '1000 Railroad Avenue N', $body['to_street'], 'the third argument holds the street as typed' );
+		$this->assertSame( 'CO', $body['to_state'] );
+		$this->assertSame( 'US', $body['to_country'] );
+		$this->assertArrayHasKey( 'line_items', $body, 'the third argument is still the whole request body' );
+
+		$sent = $this->sent( 'taxes' )[0];
+		foreach ( array( 'to_country', 'to_state', 'to_zip', 'to_city', 'to_street' ) as $key ) {
+			$this->assertSame( $sent[ $key ], $sent_body[ $key ], "the fourth argument holds the {$key} sent to TaxJar" );
+		}
+		$this->assertSame( array_diff_key( $body, array_flip( array( 'to_zip', 'to_city', 'to_street' ) ) ), array_diff_key( $sent_body, array_flip( array( 'to_zip', 'to_city', 'to_street' ) ) ), 'only the checked address fields differ' );
+	}
+
+	/**
+	 * @testdox An override for the typed ZIP still applies when TaxJar's check returns a ZIP+4 (WOOTAX-515's snippet).
+	 */
+	public function test_override_for_typed_zip_still_applies_after_check() {
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body ) {
+				return '81323' === $body['to_zip'] ? 0 : $rate;
+			},
+			10,
+			3
+		);
+
+		$taxes = $this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 1, $this->sent( 'validate' ) );
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'] );
+		$this->assertEqualsWithDelta( 0.0, (float) $taxes['tax_rate'], 0.00001, 'the merchant\'s override applies' );
+	}
+
+	/**
+	 * @testdox Without a check, the override filter's third and fourth arguments are the same body.
+	 */
+	public function test_override_filter_bodies_match_without_check() {
+		add_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up();
+
+		$this->assertCount( 1, $calls );
+		$this->assertSame( $calls[0][0], $calls[0][1] );
+		$this->assertSame( '81323-2100', $calls[0][0]['to_zip'] );
+	}
+
+	/**
+	 * @testdox A direct call to maybe_override_taxjar_tax() after a lookup gives the filter its own body as the fourth argument, not the body that lookup sent (WOOTAX-515).
+	 */
+	public function test_override_filter_direct_call_after_lookup_gets_its_own_body() {
+		$sent_bodies = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$sent_bodies ) {
+				$sent_bodies[] = $sent_body;
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$body = array( 'to_zip' => '80202' );
+		$this->integration->maybe_override_taxjar_tax( (object) array( 'rate' => 0.05 ), $body );
+
+		$this->assertCount( 2, $sent_bodies );
+		$this->assertSame( '81323-9733', $sent_bodies[0]['to_zip'], 'the lookup passes the body it sent' );
+		$this->assertSame( $body, $sent_bodies[1], 'the direct call does not get the body the lookup sent' );
+	}
+
 	// -------------------------------------------------------------------------
 	// Orders
 	// -------------------------------------------------------------------------
