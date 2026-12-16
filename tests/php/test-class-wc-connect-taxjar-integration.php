@@ -175,6 +175,65 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * init() no longer hooks the deprecated override_woocommerce_tax_rates() on
+	 * woocommerce_calc_tax, while it still registers the tax hooks next to it.
+	 */
+	public function test_init_does_not_hook_deprecated_calc_tax_override() {
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+
+		$this->integration->init();
+
+		// init() got as far as the tax calculation hooks.
+		$this->assertSame( 10, has_filter( 'woocommerce_matched_rates', array( $this->integration, 'allow_street_address_for_matched_rates' ) ) );
+		$this->assertSame( 10, has_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this->integration, 'override_cart_item_tax_rates' ) ) );
+		$this->assertFalse( has_filter( 'woocommerce_calc_tax', array( $this->integration, 'override_woocommerce_tax_rates' ) ) );
+
+		remove_all_filters( 'woocommerce_matched_rates' );
+		remove_all_filters( 'woocommerce_cart_totals_get_item_tax_rates' );
+		remove_all_actions( 'woocommerce_order_before_calculate_taxes' );
+		delete_option( WC_Connect_TaxJar_Integration::OPTION_NAME );
+	}
+
+	/**
+	 * Calling the deprecated override_woocommerce_tax_rates() raises a deprecation notice
+	 * and returns the taxes it was given, even when the old per-line match would apply.
+	 */
+	public function test_deprecated_calc_tax_override_returns_its_input() {
+		$this->setExpectedDeprecated( 'WC_Connect_TaxJar_Integration::override_woocommerce_tax_rates' );
+
+		// The one-id-per-line shape the old body matched on, with a line answer that
+		// differs from the calculated tax, so any override would show.
+		$set = function ( $name, $value ) {
+			$property = new ReflectionProperty( 'WC_Connect_TaxJar_Integration', $name );
+			$property->setAccessible( true );
+			$property->setValue( $this->integration, $value );
+		};
+		$set( 'response_rate_ids', array( 'line-0' => 7 ) );
+		$set(
+			'response_line_items',
+			array(
+				'line-0' => (object) array(
+					'line_total'      => 10,
+					'tax_collectable' => 9.99,
+				),
+			)
+		);
+
+		$taxes = array( 7 => wc_add_number_precision( 0.825 ) );
+		$rates = array(
+			7 => array(
+				'rate'     => 8.25,
+				'label'    => 'Tax',
+				'shipping' => 'yes',
+				'compound' => 'no',
+			),
+		);
+
+		$this->assertSame( $taxes, $this->integration->override_woocommerce_tax_rates( $taxes, wc_add_number_precision( 10 ), $rates ) );
+	}
+
+	/**
 	 * Whether any callback registered on a hook is a method of an instance of the given class.
 	 *
 	 * @param string $hook_name  Hook to inspect.
@@ -833,6 +892,91 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		WC()->customer = $original_customer;
 	}
 
+	/**
+	 * Fire get_taxable_address() with a callback on `woocommerce_customer_taxable_address`
+	 * that requires two arguments, as WooCommerce 11.4's BaseLocationTaxEstimate does.
+	 *
+	 * @param string $location_type Location type passed to get_taxable_address().
+	 * @return array{address: array, calls: array<int, array{0: mixed, 1: mixed}>}
+	 */
+	private function get_taxable_address_with_two_argument_callback( $location_type ) {
+		$calls    = array();
+		$callback = static function ( $taxable_address, $customer ) use ( &$calls ) {
+			$calls[] = array( $taxable_address, $customer );
+			return $taxable_address;
+		};
+		add_filter( 'woocommerce_customer_taxable_address', $callback, 10, 2 );
+
+		try {
+			$address = $this->invoke_protected_method( 'get_taxable_address', array( $location_type ) );
+		} finally {
+			remove_filter( 'woocommerce_customer_taxable_address', $callback, 10 );
+		}
+
+		return array(
+			'address' => $address,
+			'calls'   => $calls,
+		);
+	}
+
+	/**
+	 * Location types get_taxable_address() resolves from the customer or the store.
+	 *
+	 * @return array<string, array{0: string}>
+	 */
+	public function provider_taxable_address_location_types() {
+		return array(
+			'shipping' => array( 'shipping' ),
+			'billing'  => array( 'billing' ),
+			'base'     => array( 'base' ),
+		);
+	}
+
+	/**
+	 * @testdox Should pass the customer as the 2nd argument of woocommerce_customer_taxable_address, as WooCommerce core does.
+	 *
+	 * WooCommerce 11.4 adds a callback that requires two arguments. Applying the filter
+	 * with one argument threw an ArgumentCountError on the cart and the shortcode checkout.
+	 *
+	 * @dataProvider provider_taxable_address_location_types
+	 *
+	 * @param string $location_type Location type passed to get_taxable_address().
+	 */
+	public function test_get_taxable_address_passes_customer_to_filter( $location_type ) {
+		WC()->customer->set_shipping_country( 'US' );
+		WC()->customer->set_shipping_state( 'NY' );
+		WC()->customer->set_shipping_postcode( '10001' );
+
+		$result = $this->get_taxable_address_with_two_argument_callback( $location_type );
+
+		$this->assertCount( 1, $result['calls'], 'The filter should run once.' );
+		$this->assertSame( WC()->customer, $result['calls'][0][1], 'The 2nd argument should be WC()->customer.' );
+		$this->assertSame( $result['calls'][0][0], $result['address'], 'The filtered tuple should be returned.' );
+	}
+
+	/**
+	 * @testdox Should pass a WC_Customer, not null, to woocommerce_customer_taxable_address for the base address when WC()->customer is null.
+	 *
+	 * Core only fires the filter from WC_Customer::get_taxable_address(), so callbacks may
+	 * rely on a customer object. A request with no customer (admin, REST, cron) gets an
+	 * empty guest customer.
+	 */
+	public function test_get_taxable_address_base_passes_guest_customer_to_filter_when_customer_is_null() {
+		$original_customer = WC()->customer;
+		WC()->customer     = null;
+
+		try {
+			$result = $this->get_taxable_address_with_two_argument_callback( 'base' );
+		} finally {
+			WC()->customer = $original_customer;
+		}
+
+		$this->assertCount( 1, $result['calls'], 'The filter should still run for the base address.' );
+		$this->assertInstanceOf( WC_Customer::class, $result['calls'][0][1] );
+		$this->assertSame( 0, $result['calls'][0][1]->get_id(), 'The stand-in customer should be a guest.' );
+		$this->assertSame( WC()->countries->get_base_country(), $result['address'][0] );
+	}
+
 	// -------------------------------------------------------------------------
 	// aggregate_tax_totals() tests
 	// -------------------------------------------------------------------------
@@ -1185,6 +1329,153 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		}
 		$shirt->delete( true );
 		$coat->delete( true );
+	}
+
+	/**
+	 * Total an order the way the Store API does at checkout: TaxJar has answered with a
+	 * rate row for every line, and the row also carries the shipping tax.
+	 *
+	 * @param array $lines Lines, each as array( tax status, line total ).
+	 * @return array {
+	 *     @type WC_Order $order Order, read back.
+	 *     @type float[]  $item_taxes Tax on each line, in the order given.
+	 * }
+	 */
+	private function total_order_as_store_api_checkout( array $lines ) {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_shipping_tax_class', 'inherit' );
+
+		$rate_id = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'NY',
+				'tax_rate'          => '8.875',
+				'tax_rate_name'     => 'NY Tax',
+				'tax_rate_shipping' => 1,
+				'tax_rate_compound' => 'no',
+				'tax_rate_priority' => 1,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$order = new WC_Order();
+		$order->set_shipping_country( 'US' );
+		$order->set_shipping_state( 'NY' );
+		$order->set_shipping_postcode( '10001' );
+		$order->set_shipping_city( 'New York' );
+
+		$response_rate_ids = array();
+		$products          = array();
+		$items             = array();
+		foreach ( $lines as $index => list( $tax_status, $total ) ) {
+			$product = WC_Helper_Product::create_simple_product();
+			$product->set_tax_status( $tax_status );
+			$product->save();
+			$products[] = $product;
+
+			$item = new WC_Order_Item_Product();
+			$item->set_product( $product );
+			$item->set_quantity( 1 );
+			$item->set_total( $total );
+			$item->set_subtotal( $total );
+			$order->add_item( $item );
+			$items[] = $item;
+
+			$response_rate_ids[ $product->get_id() . '-line-' . $index ] = array( $rate_id );
+		}
+
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '10.00' );
+		$order->add_item( $shipping );
+		$order->save();
+
+		$this->set_private_property( 'response_rate_ids', $response_rate_ids );
+
+		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this->integration, 'override_order_item_taxes' ), 10, 2 );
+		try {
+			$order->calculate_totals();
+		} finally {
+			remove_action( 'woocommerce_order_item_after_calculate_taxes', array( $this->integration, 'override_order_item_taxes' ), 10 );
+		}
+
+		$item_taxes = array();
+		foreach ( $items as $item ) {
+			$item_taxes[] = (float) array_sum( $item->get_taxes()['total'] );
+		}
+
+		$order = wc_get_order( $order->get_id() );
+
+		WC_Tax::_delete_tax_rate( $rate_id );
+		delete_option( 'woocommerce_shipping_tax_class' );
+		foreach ( $products as $product ) {
+			$product->delete( true );
+		}
+
+		return array(
+			'order'      => $order,
+			'item_taxes' => $item_taxes,
+		);
+	}
+
+	/**
+	 * A "Shipping only" product pays no item tax on the order, as at checkout, and its
+	 * rate row still carries the shipping tax. A $200 product and $10 shipping at 8.875%
+	 * come to $210.89, the amount the checkout page showed.
+	 */
+	public function test_order_charges_no_item_tax_on_shipping_only_product() {
+		$result = $this->total_order_as_store_api_checkout( array( array( 'shipping', '200.00' ) ) );
+
+		$this->assertEqualsWithDelta( 0.0, $result['item_taxes'][0], 0.0001 );
+		$this->assertEqualsWithDelta( 0.0, (float) $result['order']->get_cart_tax(), 0.0001 );
+		$this->assertEqualsWithDelta( 0.89, (float) $result['order']->get_shipping_tax(), 0.0001 );
+		$this->assertEqualsWithDelta( 210.89, (float) $result['order']->get_total(), 0.0001 );
+	}
+
+	/**
+	 * The same order with a taxable product does pay item tax from the row, so the test
+	 * above passes because of the product's tax status and not because of its setup.
+	 */
+	public function test_order_charges_item_tax_on_taxable_product_from_the_same_row() {
+		$result = $this->total_order_as_store_api_checkout( array( array( 'taxable', '200.00' ) ) );
+
+		$this->assertEqualsWithDelta( 17.75, $result['item_taxes'][0], 0.0001 );
+		$this->assertEqualsWithDelta( 0.89, (float) $result['order']->get_shipping_tax(), 0.0001 );
+		$this->assertEqualsWithDelta( 228.64, (float) $result['order']->get_total(), 0.0001 );
+	}
+
+	/**
+	 * Only the line that isn't taxable loses its item tax. The taxable line beside it,
+	 * which shares its rate row, keeps its own.
+	 *
+	 * @dataProvider provide_untaxed_tax_statuses
+	 *
+	 * @param string $tax_status Tax status of the line that pays no item tax.
+	 */
+	public function test_order_charges_item_tax_only_on_the_taxable_line( $tax_status ) {
+		$result = $this->total_order_as_store_api_checkout(
+			array(
+				array( $tax_status, '200.00' ),
+				array( 'taxable', '80.00' ),
+			)
+		);
+
+		$this->assertEqualsWithDelta( 0.0, $result['item_taxes'][0], 0.0001 );
+		$this->assertEqualsWithDelta( 7.10, $result['item_taxes'][1], 0.0001 );
+		$this->assertEqualsWithDelta( 0.89, (float) $result['order']->get_shipping_tax(), 0.0001 );
+		$this->assertEqualsWithDelta( 297.99, (float) $result['order']->get_total(), 0.0001 );
+	}
+
+	/**
+	 * Tax statuses WooCommerce charges no item tax for.
+	 *
+	 * @return array
+	 */
+	public function provide_untaxed_tax_statuses() {
+		return array(
+			'shipping only' => array( 'shipping' ),
+			'none'          => array( 'none' ),
+		);
 	}
 
 	// -------------------------------------------------------------------------
@@ -2101,12 +2392,12 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		}
 		sort( $persisted );
 
-		// One row per jurisdiction component (city, county, state, special district).
-		$this->assertCount( 4, $persisted );
-		$this->assertEqualsWithDelta( 0.0, $persisted[0], 0.0001, 'Special district rate.' );
-		$this->assertEqualsWithDelta( 1.25, $persisted[1], 0.0001, 'County rate.' );
-		$this->assertEqualsWithDelta( 1.5, $persisted[2], 0.0001, 'City rate.' );
-		$this->assertEqualsWithDelta( 4.225, $persisted[3], 0.0001, 'State rate.' );
+		// One row per jurisdiction component (city, county, state). The special
+		// district's 0% is not stored.
+		$this->assertCount( 3, $persisted );
+		$this->assertEqualsWithDelta( 1.25, $persisted[0], 0.0001, 'County rate.' );
+		$this->assertEqualsWithDelta( 1.5, $persisted[1], 0.0001, 'City rate.' );
+		$this->assertEqualsWithDelta( 4.225, $persisted[2], 0.0001, 'State rate.' );
 
 		// The combined persisted rate must equal the real 6.975%, never the zeroed
 		// top-level rate. This is the core guard against the zeroing-out regression.
@@ -2439,6 +2730,8 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	 * @return void
 	 */
 	private function force_local_pickup_with_store_street( $street ) {
+		// Since WC 11.2.2, a chosen rate only counts if the session lists it as offered.
+		WC()->session->set( 'previous_shipping_methods', array( array( 'local_pickup:1' ) ) );
 		WC()->session->set( 'chosen_shipping_methods', array( 'local_pickup:1' ) );
 
 		$this->store_settings_filter = function ( $settings ) use ( $street ) {
@@ -2457,6 +2750,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	 */
 	private function reset_local_pickup_with_store_street() {
 		WC()->session->set( 'chosen_shipping_methods', array() );
+		WC()->session->set( 'previous_shipping_methods', null );
 
 		if ( $this->store_settings_filter ) {
 			remove_filter( 'taxjar_store_settings', $this->store_settings_filter );
@@ -4234,7 +4528,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$merchant_id = $this->insert_michigan_rate( $priority, '6.0000', 'Tax', $postcodes, $cities );
 		$merchant    = $this->tax_rate_snapshot( $merchant_id );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$first       = $this->looked_up_rate_ids( $this->lookup_michigan_taxes( $integration, $zip, $city ) );
 
 		$this->assertSame( $merchant, $this->tax_rate_snapshot( $merchant_id ), 'The merchant row changed.' );
@@ -4267,7 +4561,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 
 		$row_id = $this->insert_michigan_rate( 1, '6.0000', 'Tax', '49841', 'GWINN' );
 
-		$looked_up = $this->looked_up_rate_ids( $this->lookup_michigan_taxes( $this->michigan_integration(), '49841', 'Gwinn' ) );
+		$looked_up = $this->looked_up_rate_ids( $this->lookup_michigan_taxes( $this->michigan_integration_taxing_every_rate(), '49841', 'Gwinn' ) );
 
 		$this->assertSame( $row_id, $looked_up[0] );
 		$this->assertSame( 'MARQUETTE GWINN : City Tax', $this->tax_rate_snapshot( $row_id )['name'] );
@@ -4355,6 +4649,29 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		);
 
 		return $integration;
+	}
+
+	/**
+	 * An integration whose TaxJar answer for any Michigan request taxes every component:
+	 * City, County and Special 1% each, State 3%. 6% in all, as michigan_integration()
+	 * answers. A 0% component is not stored, so this is what writes a row at each of the
+	 * four priorities.
+	 *
+	 * @return WC_Connect_TaxJar_Integration
+	 */
+	private function michigan_integration_taxing_every_rate() {
+		return $this->michigan_integration(
+			true,
+			false,
+			null,
+			array(
+				'combined_tax_rate'    => 0.06,
+				'city_tax_rate'        => 0.01,
+				'county_tax_rate'      => 0.01,
+				'special_tax_rate'     => 0.01,
+				'state_sales_tax_rate' => 0.03,
+			)
+		);
 	}
 
 	/**
@@ -4539,9 +4856,11 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	 * @param WC_Connect_TaxJar_Integration $integration  Integration under test.
 	 * @param bool                          $reload_items Total the order as loaded from the database, as a
 	 *                                                    draft order whose items an earlier request created.
+	 * @param bool                          $new_order    Build a new order that has no id until it is totalled,
+	 *                                                    as the Store API's first checkout request does.
 	 * @return WC_Order
 	 */
-	private function store_api_checkout( $integration, $reload_items = false ) {
+	private function store_api_checkout( $integration, $reload_items = false, $new_order = false ) {
 		$saved_route = $GLOBALS['wp']->query_vars['rest_route'] ?? null;
 
 		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
@@ -4567,7 +4886,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 				'address_1' => '1 Test St',
 			);
 
-			$order = wc_create_order();
+			$order = $new_order ? new WC_Order() : wc_create_order();
 			$order->set_billing_address( $address );
 			$order->set_shipping_address( $address );
 			WC()->checkout->create_order_line_items( $order, WC()->cart );
@@ -4875,6 +5194,1103 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * TaxJar's answer for clothing in Albany, NY: over $110 the state and county both tax
+	 * it, and under $110 only the county does.
+	 *
+	 * @return callable For michigan_integration()'s $components_for.
+	 */
+	private static function partly_exempt_under_110() {
+		return static function ( $line_item ) {
+			$over = (float) $line_item['unit_price'] >= 110;
+
+			return array(
+				'combined_tax_rate'    => $over ? 0.08 : 0.04,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.04,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => $over ? 0.04 : 0.0,
+			);
+		};
+	}
+
+	/**
+	 * The percent and tax of an order's tax lines, by priority of the rate they use.
+	 *
+	 * @param WC_Abstract_Order $order Order.
+	 * @return array<int, array{0: float, 1: float}>
+	 */
+	private static function tax_lines_by_priority( $order ) {
+		$lines = array();
+		foreach ( $order->get_items( 'tax' ) as $line ) {
+			$rate = WC_Tax::_get_tax_rate( $line->get_rate_id() );
+
+			$lines[ (int) $rate['tax_rate_priority'] ] = array( (float) $line->get_rate_percent(), (float) $line->get_tax_total() );
+		}
+
+		return $lines;
+	}
+
+	/**
+	 * The tax a failed lookup charges on a new $100 cart: WooCommerce's, from the rate rows.
+	 *
+	 * @return float
+	 */
+	private function tax_when_a_later_lookup_fails() {
+		// A new request: calculate_totals() left the last instance hooked.
+		remove_all_actions( 'woocommerce_after_calculate_totals', 20 );
+		$product = $this->priced_product( 100 );
+		WC()->cart->empty_cart();
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+
+		$saved_route = $GLOBALS['wp']->query_vars['rest_route'] ?? null;
+
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+		try {
+			WC()->cart->calculate_totals();
+			$this->michigan_integration( false )->calculate_totals( WC()->cart );
+		} finally {
+			$GLOBALS['wp']->query_vars['rest_route'] = $saved_route;
+		}
+
+		$tax = (float) WC()->cart->get_cart_contents_tax();
+		WC()->cart->empty_cart();
+		$product->delete( true );
+
+		return $tax;
+	}
+
+	/**
+	 * A renewal under the exempt threshold doesn't lower the rates the first payment was
+	 * taxed at. The order's tax line and a later failed lookup both read the rows.
+	 */
+	public function test_exempt_renewal_leaves_the_rates_of_the_taxed_first_payment() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 100 );
+		$box_key       = WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration    = $this->michigan_integration( true, false, 60 );
+		$recurring_cart = null;
+		$recurring      = self::total_a_recurring_cart( $integration, $box_key, 50, $recurring_cart );
+		try {
+			$order = $this->store_api_checkout( $integration );
+		} finally {
+			remove_filter( 'woocommerce_calculated_total', $recurring, 10 );
+		}
+
+		$this->assertEqualsWithDelta( 0.0, (float) $recurring_cart->get_cart_contents_tax(), 0.001, 'TaxJar answered the $50 renewal as exempt' );
+		// Priority 4 is the state component: 6% of the $100 first payment.
+		$lines = self::tax_lines_by_priority( $order );
+		$this->assertEqualsWithDelta( 6.0, $lines[4][0], 0.001, 'State tax line percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[4][1], 0.001, 'State tax line amount' );
+		$this->assertEqualsWithDelta( 6.0, $this->tax_when_a_later_lookup_fails(), 0.001, '6% of a new $100 cart' );
+	}
+
+	/**
+	 * A first payment partly exempt under the threshold doesn't lower the rate the renewal
+	 * is taxed at, so the subscription's tax lines show what it charges. Rows that held
+	 * only the main cart's answer would show this renewal's state tax at 0%.
+	 */
+	public function test_partly_exempt_first_payment_leaves_the_rates_of_the_renewal() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 50 );
+		$box_key       = WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration    = $this->michigan_integration( true, false, null, null, self::partly_exempt_under_110() );
+		$recurring_cart = null;
+		$recurring      = self::total_a_recurring_cart( $integration, $box_key, 150, $recurring_cart );
+		try {
+			$order = $this->store_api_checkout( $integration );
+		} finally {
+			remove_filter( 'woocommerce_calculated_total', $recurring, 10 );
+		}
+
+		// County (priority 2) 4% of the $50 first payment; no state tax on it.
+		$this->assertEqualsWithDelta( 2.0, (float) $order->get_cart_tax(), 0.001, 'First payment tax' );
+		$lines = self::tax_lines_by_priority( $order );
+		$this->assertEqualsWithDelta( 4.0, $lines[2][0], 0.001, 'First payment county percent' );
+		$this->assertEqualsWithDelta( 2.0, $lines[2][1], 0.001, 'First payment county amount' );
+
+		// State and county each 4% of the $150 renewal.
+		$subscription = new WC_Order();
+		WC()->checkout->create_order_tax_lines( $subscription, $recurring_cart );
+		$lines = self::tax_lines_by_priority( $subscription );
+		$this->assertEqualsWithDelta( 4.0, $lines[4][0], 0.001, 'Renewal state percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[4][1], 0.001, 'Renewal state amount' );
+		$this->assertEqualsWithDelta( 4.0, $lines[2][0], 0.001, 'Renewal county percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[2][1], 0.001, 'Renewal county amount' );
+	}
+
+	/**
+	 * A renewal partly exempt under the threshold doesn't lower the state rate of the
+	 * first payment, which the order's tax line would then show at 0%.
+	 */
+	public function test_partly_exempt_renewal_leaves_the_rates_of_the_first_payment() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 150 );
+		$box_key       = WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration    = $this->michigan_integration( true, false, null, null, self::partly_exempt_under_110() );
+		$recurring_cart = null;
+		$recurring      = self::total_a_recurring_cart( $integration, $box_key, 50, $recurring_cart );
+		try {
+			$order = $this->store_api_checkout( $integration );
+		} finally {
+			remove_filter( 'woocommerce_calculated_total', $recurring, 10 );
+		}
+
+		// County 4% of the $50 renewal only.
+		$this->assertEqualsWithDelta( 2.0, (float) $recurring_cart->get_cart_contents_tax(), 0.001, 'Renewal tax' );
+		// State and county each 4% of the $150 first payment.
+		$lines = self::tax_lines_by_priority( $order );
+		$this->assertEqualsWithDelta( 4.0, $lines[4][0], 0.001, 'First payment state percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[4][1], 0.001, 'First payment state amount' );
+		$this->assertEqualsWithDelta( 4.0, $lines[2][0], 0.001, 'First payment county percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[2][1], 0.001, 'First payment county amount' );
+	}
+
+	/**
+	 * The order of two lines in the cart.
+	 *
+	 * @return array
+	 */
+	public function provide_order_of_two_prices() {
+		return array(
+			'$150 first' => array( array( 150, 50 ) ),
+			'$50 first'  => array( array( 50, 150 ) ),
+		);
+	}
+
+	/**
+	 * A line partly exempt under the threshold doesn't lower the state rate of the other
+	 * line in the cart, wherever it sits in the cart. No subscription is involved.
+	 *
+	 * @dataProvider provide_order_of_two_prices
+	 *
+	 * @param array $prices Line prices, in cart order.
+	 */
+	public function test_partly_exempt_line_leaves_the_rates_of_the_other_line( $prices ) {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$products = array();
+		foreach ( $prices as $price ) {
+			$products[] = $this->priced_product( $price );
+			WC()->cart->add_to_cart( end( $products )->get_id(), 1 );
+		}
+
+		$order = $this->store_api_checkout( $this->michigan_integration( true, false, null, null, self::partly_exempt_under_110() ) );
+
+		// State 4% of $150 only; county 4% of both lines.
+		$lines = self::tax_lines_by_priority( $order );
+		$this->assertEqualsWithDelta( 4.0, $lines[4][0], 0.001, 'State percent' );
+		$this->assertEqualsWithDelta( 6.0, $lines[4][1], 0.001, 'State amount' );
+		$this->assertEqualsWithDelta( 4.0, $lines[2][0], 0.001, 'County percent' );
+		$this->assertEqualsWithDelta( 8.0, $lines[2][1], 0.001, 'County amount' );
+
+		foreach ( $products as $product ) {
+			$product->delete( true );
+		}
+	}
+
+	/**
+	 * An order whose only line TaxJar answered as exempt stays untaxed, though the rate
+	 * rows hold another cart's rate for its address. The order must not fall back to them.
+	 */
+	public function test_exempt_first_payment_stays_untaxed_when_the_rows_hold_the_renewals_rate() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 50 );
+		$box_key       = WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration = $this->michigan_integration( true, false, 60 );
+		$recurring   = self::total_a_recurring_cart( $integration, $box_key, 100 );
+		try {
+			$order = $this->store_api_checkout( $integration );
+		} finally {
+			remove_filter( 'woocommerce_calculated_total', $recurring, 10 );
+		}
+
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( reset( $state_rows ) )['tax_rate'], 'The rows hold the $100 renewal\'s rate' );
+		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_cart_contents_tax(), 0.001, 'Cart tax' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'The order charges what the cart showed' );
+
+		// Nothing was taxed, so no tax line says a rate applied.
+		$this->assertSame( array(), self::tax_lines_by_priority( $order ), 'Tax lines' );
+	}
+
+	/**
+	 * Whether the Store API's order already has an id when it is taxed.
+	 *
+	 * @return array
+	 */
+	public function provide_checkout_order_ids() {
+		return array(
+			'draft order with an id' => array( false ),
+			'new order, no id yet'   => array( true ),
+		);
+	}
+
+	/**
+	 * A cart whose only line TaxJar answered as exempt, at an address with no rate rows,
+	 * makes an order with no tax lines: a 0% rate is not stored, so there is no row to
+	 * make one from. The order records that TaxJar charged it no tax, also when checkout
+	 * taxes it before it has an id.
+	 *
+	 * @dataProvider provide_checkout_order_ids
+	 *
+	 * @param bool $new_order Whether the order has no id until it is totalled.
+	 */
+	public function test_order_with_only_an_exempt_line_has_no_tax_lines( $new_order ) {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 50 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration = $this->michigan_integration( true, false, 60 );
+		add_action( 'woocommerce_order_after_calculate_totals', array( $integration, 'record_no_tax_charged' ), 20, 2 );
+		try {
+			$order = $this->store_api_checkout( $integration, false, $new_order );
+		} finally {
+			remove_action( 'woocommerce_order_after_calculate_totals', array( $integration, 'record_no_tax_charged' ), 20 );
+		}
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'TaxJar answered the $50 line as exempt' );
+		$this->assertSame( array(), self::tax_lines_by_priority( $order ), 'Tax lines' );
+		$this->assertSame( 0, $this->count_tax_rate_rows(), 'Rate rows' );
+		$this->assertSame( 'yes', wc_get_order( $order->get_id() )->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'No tax charged' );
+	}
+
+	/**
+	 * An exempt line beside a taxed line has no rates of its own: the order has them from
+	 * the taxed line.
+	 */
+	public function test_exempt_line_beside_a_taxed_line_has_no_rates() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$shirt         = $this->priced_product( 50 );
+		$this->product = $this->priced_product( 100 );
+		WC()->cart->add_to_cart( $shirt->get_id(), 1 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$order = $this->store_api_checkout( $this->michigan_integration( true, false, 60 ) );
+
+		$shirt_item = null;
+		foreach ( $order->get_items() as $item ) {
+			if ( $item->get_product_id() === $shirt->get_id() ) {
+				$shirt_item = $item;
+			}
+		}
+		$this->assertNotNull( $shirt_item, 'The exempt line is on the order' );
+		$this->assertSame( array(), $shirt_item->get_taxes()['total'] );
+
+		$shirt->delete( true );
+	}
+
+	/**
+	 * Check a cart out as an order of its own, in a request of its own: new cart, new
+	 * integration, no answers or rate memory left from an earlier order.
+	 *
+	 * @param float $price Price of the one product in the cart.
+	 * @return WC_Order
+	 */
+	private function check_out_in_a_new_request( $price ) {
+		remove_all_actions( 'woocommerce_after_calculate_totals', 20 );
+		WC()->cart->empty_cart();
+
+		$product = $this->priced_product( $price );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+
+		$order = $this->store_api_checkout( $this->michigan_integration( true, false, 60 ) );
+
+		WC()->cart->empty_cart();
+		$product->delete( true );
+
+		return $order;
+	}
+
+	/**
+	 * A later order TaxJar answers as exempt doesn't lower the rate an earlier order
+	 * stored for the address. When a lookup then fails, the next cart is charged that
+	 * rate, not $0. Each order is checked out in a request of its own.
+	 */
+	public function test_later_exempt_order_leaves_the_rate_of_an_earlier_taxed_order() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		// 1. A $100 order, taxed at the 6% state rate.
+		$this->assertEqualsWithDelta( 6.0, (float) $this->check_out_in_a_new_request( 100 )->get_cart_tax(), 0.001, 'First order' );
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( $state_rows[0] )['tax_rate'] );
+
+		// 2. A later $50 order, which TaxJar answers as exempt. It has no tax line: nothing
+		// was taxed under the row.
+		$exempt = $this->check_out_in_a_new_request( 50 );
+		$this->assertEqualsWithDelta( 0.0, (float) $exempt->get_cart_tax(), 0.001, 'Exempt order' );
+		$this->assertSame( array(), self::tax_lines_by_priority( $exempt ), 'Exempt order tax lines' );
+		$this->assertSame( $state_rows, $this->tax_rate_ids_at_priority( 4 ) );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( $state_rows[0] )['tax_rate'], 'The exempt order lowered the stored rate.' );
+
+		// 3. TaxJar does not answer for the next cart.
+		$this->assertEqualsWithDelta( 6.0, $this->tax_when_a_later_lookup_fails(), 0.001, '6% of a new $100 cart' );
+	}
+
+	/**
+	 * At an address with no rows, an exempt order stores none, so a failed lookup later
+	 * charges no tax: there never was a rate above 0% for the address.
+	 */
+	public function test_exempt_order_at_a_new_address_stores_no_rate() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->assertEqualsWithDelta( 0.0, (float) $this->check_out_in_a_new_request( 50 )->get_cart_tax(), 0.001, 'Exempt order' );
+		$this->assertSame( 0, $this->count_tax_rate_rows() );
+		$this->assertEqualsWithDelta( 0.0, $this->tax_when_a_later_lookup_fails(), 0.001, 'No rate was ever stored' );
+	}
+
+	/**
+	 * A line taxed at the state rate only stores the state rate. City, County and
+	 * Special District answered at 0% get no row and no rate id, and the line keeps
+	 * the State rate at its position in the answer. A repeat lookup finds the same row
+	 * at priority 4, though the table has none at 1 to 3, and adds nothing.
+	 */
+	public function test_lookup_stores_only_the_rates_above_zero() {
+		$this->reset_tax_rate_tables();
+
+		$integration = $this->michigan_integration();
+		$taxes       = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+
+		$this->assertSame( 1, $this->count_tax_rate_rows() );
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$this->assertSame( array( 3 => $state_rows[0] ), $this->looked_up_rate_ids( $taxes ) );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( $state_rows[0] )['tax_rate'] );
+
+		// What checkout charges the line: its answer's 6%, under the State row.
+		$line_key = $this->product->get_id() . '-abcdefabcdef-0';
+		$rates    = $this->invoke_protected_method( 'get_looked_up_rates', array( $taxes['rate_ids'][ $line_key ], $taxes['line_items'][ $line_key ] ) );
+		$this->assertSame( array( $state_rows[0] ), array_keys( $rates ) );
+		$this->assertEqualsWithDelta( 6.0, $rates[ $state_rows[0] ]['rate'], 0.0001 );
+
+		$again = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+		$this->assertSame( 1, $this->count_tax_rate_rows(), 'A repeat lookup added rows.' );
+		$this->assertSame( $this->looked_up_rate_ids( $taxes ), $this->looked_up_rate_ids( $again ) );
+	}
+
+	/**
+	 * A later answer that taxes the line at every rate but the last keeps the row of the
+	 * last rate, as stored by an earlier answer. It is the highest priority the address
+	 * has, and an answer that ends at a lower priority removes the rows above it.
+	 */
+	public function test_partly_exempt_answer_keeps_the_row_of_its_last_rate() {
+		$this->reset_tax_rate_tables();
+
+		$this->lookup_michigan_taxes( $this->michigan_integration_taxing_every_rate(), '49841', 'Gwinn' );
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows, 'State row after the first answer' );
+
+		// City, County and Special still 1% each; State answered at 0%.
+		$partly_exempt = array(
+			'combined_tax_rate'    => 0.03,
+			'city_tax_rate'        => 0.01,
+			'county_tax_rate'      => 0.01,
+			'special_tax_rate'     => 0.01,
+			'state_sales_tax_rate' => 0.0,
+		);
+		$taxes         = $this->lookup_michigan_taxes( $this->michigan_integration( true, false, null, $partly_exempt ), '49841', 'Gwinn' );
+
+		$this->assertSame( 4, $this->count_tax_rate_rows(), 'A row was removed.' );
+		$this->assertSame( $state_rows, $this->tax_rate_ids_at_priority( 4 ), 'The State row was replaced.' );
+		$this->assertSame( '3.0000', WC_Tax::_get_tax_rate( $state_rows[0] )['tax_rate'], 'The State rate was lowered.' );
+		$this->assertNotContains( $state_rows[0], $this->looked_up_rate_ids( $taxes ), 'The line is taxed under the State row.' );
+		$this->assertEqualsWithDelta( 6.0, $this->michigan_rates_from_table( '49841', 'Gwinn' )['percent'], 0.0001, 'What the table charges the town' );
+	}
+
+	/**
+	 * Storing an answered rate gives the id of the address's row at the priority, also
+	 * for a 0% rate that leaves the row as it is. The line is taxed only under the id
+	 * of a rate above 0%.
+	 */
+	public function test_storing_a_rate_gives_the_id_of_the_row_it_keeps_or_writes() {
+		$this->reset_tax_rate_tables();
+
+		$location = array(
+			'from_country' => 'US',
+			'from_state'   => 'MI',
+			'to_country'   => 'US',
+			'to_state'     => 'MI',
+			'to_zip'       => '49841',
+			'to_city'      => 'Gwinn',
+		);
+
+		// A row saved since the update: the first lookup after it records the rows saved
+		// before (see WP_Test_WC_Connect_TaxJar_Rate_Row_Names::test_rows_saved_before_the_update_get_the_old_rule_once()).
+		$this->invoke_protected_method( 'get_old_rule_rows', array() );
+		$row_id = (int) $this->integration->create_or_update_tax_rate( $location, 6.0, '', 0, 4, 'MI STATE TAX' );
+
+		$this->assertSame(
+			array(
+				'rate_id' => null,
+				'row_id'  => $row_id,
+			),
+			$this->invoke_protected_method( 'store_answered_rate', array( $location, 0.0, '', 0, 4, 'MI STATE TAX' ) ),
+			'A 0% rate where the address has a row'
+		);
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( $row_id )['tax_rate'], 'The kept row was changed.' );
+
+		$this->assertSame(
+			array(
+				'rate_id' => $row_id,
+				'row_id'  => $row_id,
+			),
+			$this->invoke_protected_method( 'store_answered_rate', array( $location, 5.0, '', 0, 4, 'MI STATE TAX' ) ),
+			'A rate above 0% where the address has a row'
+		);
+
+		$this->assertSame(
+			array(
+				'rate_id' => null,
+				'row_id'  => null,
+			),
+			$this->invoke_protected_method( 'store_answered_rate', array( $location, 0.0, '', 0, 3, 'MI SPECIAL TAX' ) ),
+			'A 0% rate where the address has no row'
+		);
+		$this->assertSame( 1, $this->count_tax_rate_rows(), 'A row was added.' );
+	}
+
+	/**
+	 * New York City clothing over $110: State 4%, County 0%, City 4.875%. They are stored
+	 * in the order City, County, State (see get_answered_rates()). County gets no row, so
+	 * the line's rate ids skip its position. The State rate is still paired with State's
+	 * 4%, not County's 0%, and the line pays both rates.
+	 */
+	public function test_rate_after_a_zero_rate_keeps_its_own_percentage() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$nyc         = array(
+			'combined_tax_rate'    => 0.08875,
+			'state_sales_tax_rate' => 0.04,
+			'county_tax_rate'      => 0.0,
+			'city_tax_rate'        => 0.04875,
+		);
+		$integration = $this->michigan_integration( true, false, null, $nyc );
+
+		$taxes = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+
+		$city_rows  = $this->tax_rate_ids_at_priority( 1 );
+		$state_rows = $this->tax_rate_ids_at_priority( 3 );
+		$this->assertCount( 1, $state_rows, 'State row' );
+		$this->assertSame( array(), $this->tax_rate_ids_at_priority( 2 ), 'A row was stored for County\'s 0%.' );
+		$this->assertCount( 1, $city_rows, 'City row' );
+		$this->assertSame(
+			array(
+				0 => $city_rows[0],
+				2 => $state_rows[0],
+			),
+			$this->looked_up_rate_ids( $taxes )
+		);
+
+		$line_key = $this->product->get_id() . '-abcdefabcdef-0';
+		$rates    = $this->invoke_protected_method( 'get_looked_up_rates', array( $taxes['rate_ids'][ $line_key ], $taxes['line_items'][ $line_key ] ) );
+		$this->assertSame( array( $city_rows[0], $state_rows[0] ), array_keys( $rates ), 'The State rate was left out.' );
+		$this->assertEqualsWithDelta( 4.0, $rates[ $state_rows[0] ]['rate'], 0.0001 );
+		$this->assertEqualsWithDelta( 4.875, $rates[ $city_rows[0] ]['rate'], 0.0001 );
+
+		// A $150 coat at checkout: State $6.00 and City $7.31.
+		$this->product->delete( true );
+		$this->product = $this->priced_product( 150 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+		$order = $this->store_api_checkout( $integration );
+
+		$this->assertEqualsWithDelta( 13.31, (float) $order->get_cart_tax(), 0.001, 'Order tax' );
+		$this->assertSame(
+			array(
+				1 => array( 4.875, 7.31 ),
+				3 => array( 4.0, 6.0 ),
+			),
+			self::tax_lines_by_priority( $order )
+		);
+	}
+
+	/**
+	 * A 0% rate where the address already has a 0% row, as trunk stored them, keeps that
+	 * row. A $0 shipping tax under it is left out like one under a row written in the
+	 * request, so the order gets no "City Tax" line with $0.
+	 */
+	public function test_zero_shipping_tax_under_a_kept_zero_rate_row_is_left_out() {
+		$this->reset_tax_rate_tables();
+
+		$location = array(
+			'from_country' => 'US',
+			'from_state'   => 'MI',
+			'to_country'   => 'US',
+			'to_state'     => 'MI',
+			'to_zip'       => '49841',
+			'to_city'      => 'Gwinn',
+		);
+		$old_row  = (int) $this->integration->create_or_update_tax_rate( $location, 0.0, '', 1, 1, 'MI CITY TAX' );
+
+		// City, County and Special at 0%, State 6%.
+		$integration = $this->michigan_integration( true, true );
+		$taxes       = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn', 10 );
+
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$this->assertSame( array( $old_row ), $this->tax_rate_ids_at_priority( 1 ), 'The old 0% row was not kept.' );
+		$this->assertNotContains( $old_row, $this->looked_up_rate_ids( $taxes ) );
+
+		$this->assertSame(
+			array( $state_rows[0] => 0.6 ),
+			$integration->drop_untaxed_shipping_taxes(
+				array(
+					$old_row       => 0.0,
+					$state_rows[0] => 0.6,
+				)
+			),
+			'Shipping taxes'
+		);
+	}
+
+	/**
+	 * A rate answered at 0% where a 0% row was added beside a merchant's state-wide rate
+	 * leaves that row as it is. It still keeps the merchant's rate from adding to
+	 * TaxJar's in the table, and is not one of the line's rates.
+	 */
+	public function test_zero_rate_leaves_the_rate_added_beside_a_state_wide_rate() {
+		$this->reset_tax_rate_tables();
+
+		// At priority 1, where TaxJar answers City at 0%.
+		$catch_all_id = $this->insert_michigan_catch_all_rate();
+		$catch_all    = $this->tax_rate_snapshot( $catch_all_id );
+
+		$integration = $this->michigan_integration();
+		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+
+		$nullified = $this->nullified_rate_ids();
+		$this->assertCount( 1, $nullified, 'Expected a 0% row beside the merchant row.' );
+		$this->assertSame( 1, $this->tax_rate_snapshot( $nullified[0] )['priority'] );
+		$snapshot = $this->tax_rate_snapshot( $nullified[0] );
+
+		$taxes = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+
+		$this->assertSame( $nullified, $this->nullified_rate_ids() );
+		$this->assertSame( $snapshot, $this->tax_rate_snapshot( $nullified[0] ), 'The 0% row changed.' );
+		$this->assertSame( $catch_all, $this->tax_rate_snapshot( $catch_all_id ), 'The merchant row changed.' );
+		$this->assertSame( 3, $this->count_tax_rate_rows(), 'Expected the merchant row, the State row and one 0% row.' );
+		$this->assertNotContains( $nullified[0], $this->looked_up_rate_ids( $taxes ) );
+
+		// The table gives the town TaxJar's 6%, not the merchant's 6% on top.
+		$gwinn = $this->michigan_rates_from_table( '49841', 'Gwinn' );
+		$this->assertEqualsWithDelta( 6.0, $gwinn['percent'], 0.0001 );
+		$this->assertNotContains( $catch_all_id, $gwinn['ids'] );
+	}
+
+	/**
+	 * Recalculate keeps an order whose only line TaxJar answered as exempt untaxed, at an
+	 * address with no rows of its own, though a merchant's state-wide rate applies there.
+	 */
+	public function test_admin_recalculate_keeps_an_exempt_line_untaxed_beside_a_state_wide_rate() {
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$catch_all_id = $this->insert_michigan_catch_all_rate();
+		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 4 ) );
+
+		$order = $this->create_michigan_order( '49841', 'Gwinn' );
+		$item  = current( $order->get_items() );
+		$item->set_subtotal( 50 );
+		$item->set_total( 50 );
+		$item->save();
+
+		$this->integration = $this->michigan_integration( true, false, 60 );
+		$order             = $this->admin_recalculate( $this->integration, $order, '49841', 'Gwinn' );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001, 'TaxJar answered the $50 line as exempt' );
+		$this->assertSame( array(), $this->order_tax_rate_ids( $order ) );
+		$this->assertSame( 1, $this->count_tax_rate_rows(), 'Only the merchant row' );
+	}
+
+	/**
+	 * A recurring cart whose only line TaxJar answered as exempt stays untaxed, at an
+	 * address with no rows of its own, though a merchant's state-wide rate applies there.
+	 * A recurring cart's exempt line is not marked as not taxable, so the cart's own
+	 * answer is what keeps WooCommerce from taxing it at the merchant's rate.
+	 */
+	public function test_exempt_recurring_cart_stays_untaxed_beside_a_state_wide_rate() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->reset_tax_rate_tables();
+
+		$catch_all_id = $this->insert_michigan_catch_all_rate();
+		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 4 ) );
+
+		$this->product = $this->priced_product( 50 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+		WC()->customer->set_billing_location( 'US', 'MI', '49841', 'Gwinn' );
+		WC()->customer->set_shipping_location( 'US', 'MI', '49841', 'Gwinn' );
+
+		// As Subscriptions builds it: a clone of the cart, with its key set.
+		$recurring_cart                     = clone WC()->cart;
+		$recurring_cart->recurring_cart_key = 'monthly';
+
+		$integration = $this->michigan_integration( true, false, 60 );
+		$saved_route = $GLOBALS['wp']->query_vars['rest_route'] ?? null;
+
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $integration, 'override_cart_item_tax_rates' ), 10, 3 );
+		try {
+			$recurring_cart->calculate_totals();
+			$integration->calculate_totals( $recurring_cart );
+		} finally {
+			remove_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $integration, 'override_cart_item_tax_rates' ), 10 );
+			remove_all_actions( 'woocommerce_after_calculate_totals', 20 );
+			$GLOBALS['wp']->query_vars['rest_route'] = $saved_route;
+		}
+
+		$this->assertSame( 'taxable', $this->product->get_tax_status(), 'The recurring cart marked its line as not taxable.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $recurring_cart->get_cart_contents_tax(), 0.001, 'Recurring cart tax' );
+		$this->assertSame( 1, $this->count_tax_rate_rows(), 'Only the merchant row' );
+	}
+
+	/**
+	 * Shipping answered at 0% stores no row either, and the answer says shipping is not
+	 * taxed rather than leaving it to the table.
+	 */
+	public function test_shipping_answered_at_zero_stores_no_rate() {
+		$this->reset_tax_rate_tables();
+
+		$no_tax = array(
+			'combined_tax_rate'    => 0.0,
+			'city_tax_rate'        => 0.0,
+			'county_tax_rate'      => 0.0,
+			'special_tax_rate'     => 0.0,
+			'state_sales_tax_rate' => 0.0,
+		);
+
+		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration( true, true, null, $no_tax ), '49841', 'Gwinn', 10 );
+
+		$this->assertSame( 0, $this->count_tax_rate_rows() );
+		$this->assertSame( array(), $taxes['rate_ids']['shipping'] );
+		$this->assertIsArray( $taxes['shipping_answer'] );
+		$this->assertSame( array(), $taxes['shipping_answer']['rates'] );
+	}
+
+	/**
+	 * A line taxed in a later lookup of the request gets a row, though shipping answered
+	 * 0% for that row in an earlier one, before any line had written it.
+	 */
+	public function test_line_taxed_after_shipping_answered_zero_gets_a_row() {
+		$this->reset_tax_rate_tables();
+
+		$no_tax   = array(
+			'combined_tax_rate'    => 0.0,
+			'city_tax_rate'        => 0.0,
+			'county_tax_rate'      => 0.0,
+			'special_tax_rate'     => 0.0,
+			'state_sales_tax_rate' => 0.0,
+		);
+		$line_tax = static function ( $line_item ) use ( $no_tax ) {
+			if ( (float) $line_item['unit_price'] < 60 ) {
+				return $no_tax;
+			}
+
+			return array_merge(
+				$no_tax,
+				array(
+					'combined_tax_rate'    => 0.06,
+					'state_sales_tax_rate' => 0.06,
+				)
+			);
+		};
+
+		$integration   = $this->michigan_integration( true, true, null, $no_tax, $line_tax );
+		$this->product = WC_Helper_Product::create_simple_product();
+		$lookup        = function ( $price, $shipping ) use ( $integration ) {
+			return $integration->calculate_tax(
+				array(
+					'to_country'      => 'US',
+					'to_state'        => 'MI',
+					'to_zip'          => '49841',
+					'to_city'         => 'Gwinn',
+					'to_street'       => '1 Test St',
+					'shipping_amount' => $shipping,
+					'line_items'      => array(
+						array(
+							'id'               => $this->product->get_id() . '-abcdefabcdef-0',
+							'quantity'         => 1,
+							'product_tax_code' => '',
+							'unit_price'       => $price,
+							'discount'         => 0,
+						),
+					),
+				)
+			);
+		};
+
+		// An exempt line, and shipping at 0%: nothing is stored.
+		$lookup( 50, 10 );
+		$this->assertSame( 0, $this->count_tax_rate_rows() );
+
+		// A recurring cart's line taxed at 6%, with no shipping.
+		$taxes = $lookup( 100, 0 );
+
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( $state_rows[0] )['tax_rate'] );
+		$this->assertSame( array( 3 => $state_rows[0] ), $this->looked_up_rate_ids( $taxes ) );
+	}
+
+	/**
+	 * The priorities of the rates an order item is taxed under.
+	 *
+	 * @param WC_Order_Item $item Order item.
+	 * @return int[]
+	 */
+	private static function item_tax_priorities( $item ) {
+		$priorities = array();
+		foreach ( array_keys( $item->get_taxes()['total'] ) as $rate_id ) {
+			$priorities[] = (int) WC_Tax::_get_tax_rate( $rate_id )['tax_rate_priority'];
+		}
+		sort( $priorities );
+
+		return $priorities;
+	}
+
+	/**
+	 * Albany, NY: a $150 and a $50 clothing line. The $50 line has county tax and no
+	 * state tax, and the order has a state tax line for the $150 line only. Nothing is
+	 * taxed under City or Special, so the order has no line for them.
+	 */
+	public function test_partly_exempt_line_gets_no_tax_under_the_rate_it_is_not_taxed_at() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$coat          = $this->priced_product( 150 );
+		$this->product = $this->priced_product( 50 );
+		WC()->cart->add_to_cart( $coat->get_id(), 1 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		try {
+			$order = $this->store_api_checkout( $this->michigan_integration( true, false, null, null, self::partly_exempt_under_110() ) );
+		} finally {
+			$coat->delete( true );
+		}
+
+		// County (priority 2) 4% of both lines; state (priority 4) 4% of $150 only.
+		$this->assertSame(
+			array(
+				2 => array( 4.0, 8.0 ),
+				4 => array( 4.0, 6.0 ),
+			),
+			self::tax_lines_by_priority( $order )
+		);
+
+		foreach ( $order->get_items() as $item ) {
+			if ( $item->get_product_id() === $this->product->get_id() ) {
+				$this->assertSame( array( 2 ), self::item_tax_priorities( $item ), 'The $50 line: county only' );
+				$this->assertEqualsWithDelta( 2.0, self::item_tax( $item ), 0.001, '$50 line tax' );
+			} else {
+				$this->assertSame( array( 2, 4 ), self::item_tax_priorities( $item ), 'The $150 line: county and state' );
+				$this->assertEqualsWithDelta( 12.0, self::item_tax( $item ), 0.001, '$150 line tax' );
+			}
+		}
+		$this->assertEqualsWithDelta( (float) WC()->cart->get_cart_contents_tax(), (float) $order->get_cart_tax(), 0.001, 'The order charges what the cart showed' );
+	}
+
+	/**
+	 * A renewal TaxJar answers as exempt gives the subscription no tax lines, while the
+	 * sign-up order keeps its state tax line.
+	 */
+	public function test_exempt_renewal_gives_the_subscription_no_tax_lines() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 100 );
+		$box_key       = WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$integration    = $this->michigan_integration( true, false, 60 );
+		$recurring_cart = null;
+		$recurring      = self::total_a_recurring_cart( $integration, $box_key, 50, $recurring_cart );
+		try {
+			$order = $this->store_api_checkout( $integration );
+		} finally {
+			remove_filter( 'woocommerce_calculated_total', $recurring, 10 );
+		}
+
+		$this->assertSame( array( 4 => array( 6.0, 6.0 ) ), self::tax_lines_by_priority( $order ), 'Sign-up order' );
+
+		$this->assertSame( array(), $recurring_cart->get_cart_contents_taxes(), 'Renewal cart taxes' );
+		$subscription = new WC_Order();
+		WC()->checkout->create_order_tax_lines( $subscription, $recurring_cart );
+		$this->assertSame( array(), $subscription->get_taxes(), 'Subscription tax lines' );
+	}
+
+	/**
+	 * The $0 sign-up order of a free trial has no tax lines. TaxJar answers a $0 line
+	 * at the full rate, with nothing taxable.
+	 */
+	public function test_zero_priced_line_gets_no_tax_lines() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$this->product = $this->priced_product( 0 );
+		WC()->cart->add_to_cart( $this->product->get_id(), 1 );
+
+		$answer = static function ( $line_item ) {
+			return array(
+				'combined_tax_rate'    => 0.06,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => 0.06,
+				'taxable_amount'       => (float) $line_item['unit_price'] * (float) $line_item['quantity'],
+			);
+		};
+
+		$order = $this->store_api_checkout( $this->michigan_integration( true, false, null, null, $answer ) );
+
+		$this->assertSame( array(), WC()->cart->get_cart_contents_taxes(), 'Cart taxes' );
+		$this->assertSame( array(), self::tax_lines_by_priority( $order ), 'Order tax lines' );
+	}
+
+	/**
+	 * Classic checkout and Subscriptions create the order from the cart without
+	 * totalling it. An order or subscription TaxJar answered for with no tax lines
+	 * records that no tax was charged; one with tax lines does not, and loses a record
+	 * copied from another order.
+	 */
+	public function test_checkout_records_no_tax_charged_only_without_tax_lines() {
+		$integration = $this->getMockBuilder( 'WC_Connect_TaxJar_Integration' )->disableOriginalConstructor()->onlyMethods( array( '_log' ) )->getMock();
+		$answers     = new ReflectionProperty( WC_Connect_TaxJar_Integration::class, 'response_line_items' );
+		$answers->setAccessible( true );
+
+		$untaxed = new WC_Order();
+		$integration->record_no_tax_charged_at_checkout( $untaxed );
+		$this->assertFalse( $untaxed->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'No answer, no record' );
+
+		$answers->setValue( $integration, array( '1-a-1' => (object) array( 'combined_tax_rate' => 0 ) ) );
+		$integration->record_no_tax_charged_at_checkout( $untaxed );
+		$this->assertSame( 'yes', $untaxed->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Answered, no tax lines' );
+
+		$taxed = new WC_Order();
+		$taxed->update_meta_data( '_wc_connect_taxjar_no_tax_charged', 'yes' );
+		$line = new WC_Order_Item_Tax();
+		$line->set_rate_id( 1 );
+		$line->set_tax_total( 1 );
+		$taxed->add_item( $line );
+		$integration->record_no_tax_charged_at_checkout( $taxed );
+		$this->assertFalse( $taxed->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'Tax lines' );
+	}
+
+	/**
+	 * Rows of two tax classes at one address keep their own rates: a lower rate in the
+	 * second class isn't raised to the first's.
+	 */
+	public function test_rate_rows_of_two_tax_classes_keep_their_own_rates() {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$coat = $this->priced_product( 100 );
+		$hat  = $this->priced_product( 50 );
+		$hat->set_tax_class( 'reduced-rate' );
+		$hat->save();
+		WC()->cart->add_to_cart( $coat->get_id(), 1 );
+		WC()->cart->add_to_cart( $hat->get_id(), 1 );
+
+		$answers = static function ( $line_item ) {
+			$rate = (float) $line_item['unit_price'] >= 100 ? 0.06 : 0.03;
+
+			return array(
+				'combined_tax_rate'    => $rate,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => $rate,
+			);
+		};
+		$order   = $this->store_api_checkout( $this->michigan_integration( true, false, null, null, $answers ) );
+
+		$percents = array();
+		foreach ( $order->get_items( 'tax' ) as $line ) {
+			if ( 0.0 !== (float) $line->get_tax_total() ) {
+				$percents[] = (float) $line->get_rate_percent();
+			}
+		}
+		sort( $percents );
+		$this->assertSame( array( 3.0, 6.0 ), $percents, 'Each class shows its own state rate' );
+
+		$coat->delete( true );
+		$hat->delete( true );
+	}
+
+	/**
+	 * Rows of two addresses keep their own rates: a lower rate at the second address isn't
+	 * raised to the first's, when one request looks up both.
+	 */
+	public function test_rate_rows_of_two_addresses_keep_their_own_rates() {
+		$this->reset_tax_rate_tables();
+
+		$answers     = static function () {
+			static $rate = 0.06;
+			$answer      = array(
+				'combined_tax_rate'    => $rate,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => $rate,
+			);
+			$rate        = 0.03;
+
+			return $answer;
+		};
+		$integration = $this->michigan_integration( true, false, null, null, $answers );
+
+		$first  = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
+		$second = $this->lookup_michigan_taxes( $integration, '49855', 'Marquette' );
+
+		$first_ids  = $this->looked_up_rate_ids( $first );
+		$second_ids = $this->looked_up_rate_ids( $second );
+		$this->assertSame( '6.0000', WC_Tax::_get_tax_rate( end( $first_ids ) )['tax_rate'], 'State rate at the first address' );
+		$this->assertSame( '3.0000', WC_Tax::_get_tax_rate( end( $second_ids ) )['tax_rate'], 'State rate at the second address' );
+	}
+
+	/**
+	 * The rate rows remember the highest line answer for one order's lookup only. A
+	 * process that recalculates several orders (a REST batch, WP-CLI, a scheduled job)
+	 * still writes a later order's lower answer for the same row.
+	 */
+	public function test_a_later_order_in_the_same_process_writes_its_own_rate() {
+		$this->require_taxes_controller();
+		$this->reset_tax_rate_tables();
+
+		$answers     = static function () {
+			static $rate = 0.06;
+			$answer      = array(
+				'combined_tax_rate'    => $rate,
+				'city_tax_rate'        => 0.0,
+				'county_tax_rate'      => 0.0,
+				'special_tax_rate'     => 0.0,
+				'state_sales_tax_rate' => $rate,
+			);
+			$rate        = 0.03;
+
+			return $answer;
+		};
+		$integration = $this->michigan_integration( true, false, null, null, $answers );
+
+		$first  = $this->admin_recalculate( $integration, $this->create_michigan_order( '49841', 'Gwinn' ), '49841', 'Gwinn' );
+		$second = $this->admin_recalculate( $integration, $this->create_michigan_order( '49841', 'Gwinn' ), '49841', 'Gwinn' );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $first->get_cart_tax(), 0.001, 'First order: 6% of $100' );
+		$this->assertEqualsWithDelta( 3.0, (float) $second->get_cart_tax(), 0.001, 'Second order: 3% of $100' );
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$this->assertSame( '3.0000', WC_Tax::_get_tax_rate( reset( $state_rows ) )['tax_rate'], 'The row holds the second order\'s own answer' );
+	}
+
+	/**
+	 * Shipping shares the Standard class's rows with the lines, and WooCommerce charges it
+	 * what the row holds. So the row ends on shipping's own answer, also when a line in the
+	 * same lookup answered higher.
+	 */
+	public function test_shipping_answer_is_what_the_row_holds_after_a_higher_line() {
+		$this->reset_tax_rate_tables();
+
+		$shipping_tax = array(
+			'combined_tax_rate'    => 0.02,
+			'city_tax_rate'        => 0.0,
+			'county_tax_rate'      => 0.0,
+			'special_tax_rate'     => 0.0,
+			'state_sales_tax_rate' => 0.02,
+		);
+		$line_tax     = static function () use ( $shipping_tax ) {
+			return array_merge(
+				$shipping_tax,
+				array(
+					'combined_tax_rate'    => 0.06,
+					'state_sales_tax_rate' => 0.06,
+				)
+			);
+		};
+
+		$integration = $this->michigan_integration( true, true, null, $shipping_tax, $line_tax );
+		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn', 10 );
+
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertSame( '2.0000', WC_Tax::_get_tax_rate( reset( $state_rows ) )['tax_rate'] );
+
+		// A second lookup in the request, as a recurring cart makes, ends the same way.
+		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn', 10 );
+
+		$this->assertSame( '2.0000', WC_Tax::_get_tax_rate( reset( $state_rows ) )['tax_rate'], 'After a second lookup' );
+	}
+
+	/**
+	 * A later lookup in the request with no shipping breakdown leaves the row on shipping's
+	 * answer. The row stays marked for shipping, so the line's higher rate would otherwise
+	 * be charged on shipping again by a later calculation with no lookup.
+	 *
+	 * Live TaxJar sends a shipping breakdown for $0 shipping when shipping is taxable. This
+	 * Michigan answer leaves it out for $0, which stands for any lookup without one.
+	 */
+	public function test_lookup_without_shipping_keeps_the_row_on_shippings_answer() {
+		$this->reset_tax_rate_tables();
+
+		$shipping_tax = array(
+			'combined_tax_rate'    => 0.02,
+			'city_tax_rate'        => 0.0,
+			'county_tax_rate'      => 0.0,
+			'special_tax_rate'     => 0.0,
+			'state_sales_tax_rate' => 0.02,
+		);
+		$line_tax     = static function () use ( $shipping_tax ) {
+			return array_merge(
+				$shipping_tax,
+				array(
+					'combined_tax_rate'    => 0.06,
+					'state_sales_tax_rate' => 0.06,
+				)
+			);
+		};
+
+		$integration = $this->michigan_integration( true, true, null, $shipping_tax, $line_tax );
+		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn', 10 );
+		// The synced sign-up order of WOOTAX-399: $0 shipping, after the recurring cart's lookup.
+		$taxes = $this->lookup_michigan_taxes( $integration, '49841', 'Gwinn', 0 );
+
+		$this->assertArrayNotHasKey( 'shipping', $taxes['rate_ids'], 'The second lookup has no shipping breakdown.' );
+		$state_rows = $this->tax_rate_ids_at_priority( 4 );
+		$this->assertCount( 1, $state_rows );
+		$state_row = WC_Tax::_get_tax_rate( reset( $state_rows ) );
+		$this->assertSame( '2.0000', $state_row['tax_rate'], 'State rate' );
+		$this->assertSame( '1', (string) $state_row['tax_rate_shipping'], 'The row still applies to shipping.' );
+	}
+
+	/**
 	 * A line priced differently in the recurring cart is taxed by each cart's own answer:
 	 * the recurring cart's and the order's.
 	 *
@@ -5159,7 +6575,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 
 		$saved = $this->record_new_tax_items();
 
-		$this->integration = $this->michigan_integration();
+		$this->integration = $this->michigan_integration_taxing_every_rate();
 		$order             = $this->admin_recalculate( $this->integration, $this->create_michigan_order( '49841', 'Gwinn' ), '49841', 'Gwinn' );
 
 		$this->assertArrayNotHasKey( 'wpdb::prepare', $this->caught_doing_it_wrong );
@@ -5205,7 +6621,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$order = $this->create_michigan_order( '49841', 'Gwinn' );
 		$saved = $this->record_new_tax_items();
 
-		$this->integration = $this->michigan_integration();
+		$this->integration = $this->michigan_integration_taxing_every_rate();
 
 		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Saved to restore after the simulated request.
 		$_POST      = array(
@@ -5333,7 +6749,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => $priority ) );
 		$catch_all = $this->tax_rate_snapshot( $catch_all_id );
 
-		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration(), '49841', 'Gwinn' );
+		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration_taxing_every_rate(), '49841', 'Gwinn' );
 
 		$this->assertSame( 6, $this->count_tax_rate_rows(), 'Expected the merchant row, four components and one 0% row.' );
 		$this->assertSame( $catch_all, $this->tax_rate_snapshot( $catch_all_id ), 'The merchant row changed.' );
@@ -5387,7 +6803,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => $priority ) );
 
-		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration(), '49841', 'Gwinn' );
+		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration_taxing_every_rate(), '49841', 'Gwinn' );
 
 		$this->assertSame( 5, $this->count_tax_rate_rows() );
 		$gwinn = $this->michigan_rates_from_table( '49841', 'Gwinn' );
@@ -5406,7 +6822,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 		$catch_all = $this->tax_rate_snapshot( $catch_all_id );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 		$gwinn = $this->michigan_rates_from_table( '49841', 'Gwinn' );
@@ -5504,7 +6920,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 
-		$this->integration = $this->michigan_integration();
+		$this->integration = $this->michigan_integration_taxing_every_rate();
 		$taxes             = $this->lookup_michigan_taxes( $this->integration, '49841', 'Gwinn' );
 
 		$shadow_ids = array_values( array_diff( $this->tax_rate_ids_at_priority( 5 ), array( $catch_all_id ) ) );
@@ -5681,16 +7097,16 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		return array(
 			array(
 				'combined_tax_rate'    => 0.07,
-				'city_tax_rate'        => 0.0,
-				'county_tax_rate'      => 0.0,
+				'city_tax_rate'        => 0.005,
+				'county_tax_rate'      => 0.005,
 				'special_tax_rate'     => 0.01,
-				'state_sales_tax_rate' => 0.06,
+				'state_sales_tax_rate' => 0.05,
 			),
 			array(
 				'combined_tax_rate'    => 0.06,
-				'city_tax_rate'        => 0.0,
-				'county_tax_rate'      => 0.0,
-				'state_sales_tax_rate' => 0.06,
+				'city_tax_rate'        => 0.005,
+				'county_tax_rate'      => 0.005,
+				'state_sales_tax_rate' => 0.05,
 			),
 		);
 	}
@@ -5711,7 +7127,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 
 		$this->lookup_michigan_taxes( $this->michigan_integration( true, false, null, $before ), '49841', 'Gwinn' );
 		$this->assertSame( 4, $this->count_tax_rate_rows() );
-		// 0% + 0% + 1% + 6%.
+		// 0.5% + 0.5% + 1% + 5%.
 		$this->assertEqualsWithDelta( 7.0, $this->michigan_rates_from_table( '49841', 'Gwinn' )['percent'], 0.0001 );
 
 		$taxes = $this->lookup_michigan_taxes( $this->michigan_integration( true, false, null, $after ), '49841', 'Gwinn' );
@@ -5719,7 +7135,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$this->assertSame( 3, $this->count_tax_rate_rows() );
 		$this->assertSame( array(), $this->tax_rate_ids_at_priority( 4 ) );
 
-		// 0% + 0% + 6%, from exactly the rows checkout applies.
+		// 0.5% + 0.5% + 5%, from exactly the rows checkout applies.
 		$gwinn = $this->michigan_rates_from_table( '49841', 'Gwinn' );
 		$this->assertSame( $this->looked_up_rate_ids( $taxes ), $gwinn['ids'] );
 		$this->assertEqualsWithDelta( 6.0, $gwinn['percent'], 0.0001 );
@@ -5740,10 +7156,10 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		list( $before, $after ) = $this->gwinn_answers_before_and_after_a_special_district_ends();
 		$rate_ids               = $this->looked_up_rate_ids( $this->lookup_michigan_taxes( $this->michigan_integration( true, false, null, $before ), '49841', 'Gwinn' ) );
 
-		// The $100 item taxed at City, County, Special (1%) and State (6%), as checkout records it.
+		// The $100 item taxed at City, County (0.5% each), Special (1%) and State (5%), as checkout records it.
 		$order = $this->create_michigan_order( '49841', 'Gwinn' );
 		$item  = current( $order->get_items() );
-		$taxes = array_combine( $rate_ids, array( '0', '0', '1', '6' ) );
+		$taxes = array_combine( $rate_ids, array( '0.5', '0.5', '1', '5' ) );
 		$item->set_taxes(
 			array(
 				'total'    => $taxes,
@@ -5756,7 +7172,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		// The second lookup reuses the rows at priorities 1 to 3 and removes State's at 4.
 		$removed_id = $rate_ids[3];
 		$recorded   = $this->tax_line_details( $order, $removed_id );
-		$this->assertEqualsWithDelta( 6.0, $recorded['rate_percent'], 0.0001 );
+		$this->assertEqualsWithDelta( 5.0, $recorded['rate_percent'], 0.0001 );
 
 		$this->lookup_michigan_taxes( $this->michigan_integration( true, false, null, $after ), '49841', 'Gwinn' );
 		$this->assertEmpty( WC_Tax::_get_tax_rate( $removed_id ), 'The second lookup removed the row at priority 4.' );
@@ -6043,7 +7459,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 		$this->assertCount( 1, $this->nullified_rate_ids() );
 
@@ -6083,7 +7499,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 			)
 		);
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 		$nullified = $this->nullified_rate_ids();
 		$this->assertCount( 1, $nullified );
@@ -6106,7 +7522,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 6 ) );
@@ -6136,7 +7552,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 
 		$gwinn_nullified = $this->nullified_rate_ids();
@@ -6217,7 +7633,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$row = WC_Tax::_get_tax_rate( $nullified[0] );
 		$this->assertSame( 'MARQUETTE GWINN : State Sales Tax', $row['tax_rate_name'], 'Expected the State component in the 0% row.' );
 		$this->assertSame( $expected_shipping, (string) $row['tax_rate_shipping'] );
-		// 0% + 0% + 1% + 6%, the merchant's row still outranked.
+		// 0.5% + 0.5% + 1% + 5%, the merchant's row still outranked.
 		$this->assertEqualsWithDelta( $expected_percent, $this->gwinn_shipping_tax_percent(), 0.0001 );
 	}
 
@@ -6248,7 +7664,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 
 		$row = WC_Tax::_get_tax_rate( $row_id );
 		$this->assertSame( 'MARQUETTE GWINN : State Sales Tax', $row['tax_rate_name'], 'Expected the State component in the row.' );
-		$this->assertSame( '6.0000', $row['tax_rate'] );
+		$this->assertSame( '5.0000', $row['tax_rate'] );
 		$this->assertSame( '0', (string) $row['tax_rate_shipping'], "The merchant's Shipping setting was overwritten." );
 	}
 
@@ -7288,10 +8704,10 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	 * Tax classes whose slug carries a TaxJar product tax code, and the code each
 	 * builder must extract.
 	 *
-	 * The convention is "append the numeric code as the final segment of the class
+	 * The convention is "append TaxJar's code as the final segment of the class
 	 * name". Expected codes come from that convention, not from either builder. The
-	 * three multi-word rows are the ones the order path used to drop, including two
-	 * that extend WooCommerce's own built-in class names.
+	 * rows with more than one word before the code are the ones the order path used
+	 * to drop, including two that extend WooCommerce's own built-in class names.
 	 *
 	 * @return array[] Tax class name, expected slug, expected product_tax_code.
 	 */
@@ -7306,10 +8722,64 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 			// The built-in Zero rate class is sent as exempt, whatever its tax status says.
 			'built-in Zero rate, no code'     => array( 'Zero rate', 'zero-rate', '99999' ),
 			'two-word custom class with code' => array( 'Digital Goods 31000', 'digital-goods-31000', '31000' ),
-			// Pinned, not endorsed: a trailing number in a plain class name is read as a
-			// code. Both paths already did this; changing it is a separate decision.
-			'class name ending in a number'   => array( 'Rate 2', 'rate-2', '2' ),
+			'eight-digit code'                => array( 'AIaaS 10105001', 'aiaas-10105001', '10105001' ),
+			// WordPress stores the slug in lower case; TaxJar only reads the code as listed.
+			'letter code'                     => array( 'SaaS 81162000A0000', 'saas-81162000a0000', '81162000A0000' ),
+			'letter code with a dash'         => array( 'Software - 43230000A1200', 'software-43230000a1200', '43230000A1200' ),
+			// The one code on TaxJar's list with 7 digits before the letter.
+			'seven-digit letter code'         => array( 'Swim Fins 4914606A0001', 'swim-fins-4914606a0001', '4914606A0001' ),
+			// A number that is not shaped like a TaxJar code is not sent.
+			'class name ending in a number'   => array( 'Rate 2', 'rate-2', '' ),
 		);
+	}
+
+	/**
+	 * Last slug segments that are, and are not, shaped like a TaxJar product tax code.
+	 *
+	 * Shapes come from TaxJar's category list: 5 digits, 8 digits, and 7 or 8
+	 * digits + a letter + 4 digits.
+	 *
+	 * @return array[] Tax class slug, expected product_tax_code.
+	 */
+	public function provide_tax_class_slug_shapes() {
+		return array(
+			'standard'                       => array( '', '' ),
+			'word'                           => array( 'reduced-rate', '' ),
+			'five digits'                    => array( 'digital-goods-31000', '31000' ),
+			'exempt'                         => array( 'exempt-99999', '99999' ),
+			'eight digits'                   => array( 'fitness-50021001', '50021001' ),
+			'slug is only the code'          => array( '81162000a0000', '81162000A0000' ),
+			'letter code'                    => array( 'saas-81162000a0000', '81162000A0000' ),
+			'letter code already upper case' => array( 'saas-81162000A0000', '81162000A0000' ),
+			'seven-digit letter code'        => array( 'swim-fins-4914606a0001', '4914606A0001' ),
+			'code not at the end'            => array( '31000-digital-goods', '' ),
+			'one digit'                      => array( 'rate-2', '' ),
+			'zero'                           => array( 'rate-0', '' ),
+			'four digits'                    => array( 'rate-2024', '' ),
+			'six digits'                     => array( 'rate-123456', '' ),
+			'seven digits'                   => array( 'rate-1234567', '' ),
+			'nine digits'                    => array( 'rate-123456789', '' ),
+			'word with digits'               => array( 'rate-2a', '' ),
+			'letter code, short suffix'      => array( 'saas-81162000a000', '' ),
+			'letter code, long suffix'       => array( 'saas-81162000a00000', '' ),
+			'letter code, six-digit prefix'  => array( 'saas-811620a0000', '' ),
+			'letter code, nine-digit prefix' => array( 'saas-811620000a0000', '' ),
+			'letter code, two letters'       => array( 'saas-81162000aa0000', '' ),
+			'exponent number'                => array( 'rate-1e5', '' ),
+			'trailing dash'                  => array( 'digital-goods-31000-', '' ),
+		);
+	}
+
+	/**
+	 * @testdox The product tax code is read from the end of the tax class slug only when it has the shape of a TaxJar code.
+	 *
+	 * @dataProvider provide_tax_class_slug_shapes
+	 *
+	 * @param string $slug          Tax class slug.
+	 * @param string $expected_code Code to send to TaxJar.
+	 */
+	public function test_product_tax_code_is_read_only_from_code_shaped_slug_endings( $slug, $expected_code ) {
+		$this->assertSame( $expected_code, $this->invoke_protected_method( 'get_product_tax_code_from_tax_class', array( $slug ) ) );
 	}
 
 	/**
@@ -7534,7 +9004,7 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$catch_all_id = $this->insert_michigan_catch_all_rate();
 		WC_Tax::_update_tax_rate( $catch_all_id, array( 'tax_rate_priority' => 5 ) );
 
-		$integration = $this->michigan_integration();
+		$integration = $this->michigan_integration_taxing_every_rate();
 		$this->lookup_michigan_taxes( $integration, '49841', 'Gwinn' );
 		$this->assertCount( 1, $this->nullified_rate_ids() );
 

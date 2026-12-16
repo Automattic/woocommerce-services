@@ -407,6 +407,25 @@ class WP_Test_WC_Connect_Loader_Rest_Error_Log extends WC_REST_Unit_Test_Case {
 	}
 
 	/**
+	 * The longest body line this filter builds reaches the log whole.
+	 *
+	 * The excerpt is cut at 1024 bytes and then encoded, so 1024 control characters grow to
+	 * 6146 bytes. The logger's own context limit must not cut that line again.
+	 */
+	public function test_longest_encoded_body_line_is_logged_whole() {
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'shop_manager' ) ) );
+		$this->use_logger( true );
+
+		$this->post_malformed_json( '/wc/v1/connect/self-help', str_repeat( "\x01", 2000 ) );
+
+		$this->assertCount( 2, $this->logged );
+		$this->assertSame(
+			'POST "/wc/v1/connect/self-help" (body, 2000 bytes: "' . str_repeat( '\u0001', 1024 ) . '"...)',
+			$this->logged[1]
+		);
+	}
+
+	/**
 	 * The cut at the limit never splits a multibyte character.
 	 */
 	public function test_body_is_not_cut_inside_a_multibyte_character() {

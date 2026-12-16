@@ -30,7 +30,8 @@ stands in for one:
 - it supplies a sentinel token through `wc_connect_jetpack_access_token`, so
   requests to the Connect server can be signed;
 - it answers `taxjar/v2/taxes` with a 6.25% state rate and a 2% city rate for every
-  line item, and `taxjar/v2/addresses/validate` with the address it was sent;
+  line item, `taxjar/v2/addresses/validate` with the address it was sent, and
+  `taxjar/v2/categories` with the plugin's shipped copy of TaxJar's product tax codes;
 - it fails every other Connect server request with a `WP_Error`, so nothing leaves
   the site.
 
@@ -39,6 +40,11 @@ sent. The stub arms only through its REST route (`POST /arm`), and refuses to ar
 a store with a real WordPress.com connection. If a store is connected after arming,
 the stub stops acting on it. The Playwright global teardown disarms it and undoes
 the terms acceptance it made; deactivating the stub does the same.
+
+The WordPress Playground preview linked from the "Test the build" comment on pull
+requests loads the stub too, from the pull request's commit, and arms it by calling
+`wc_services_e2e_tax_stub_arm()` directly (`.github/workflows/test_the_build.yml`).
+Renaming the stub's file or that function breaks the preview.
 
 While armed, the stub records every tax rate row inserted, and `/reset` and
 `/disarm` delete those rows. That tracking goes by row ID only: a rate you add by

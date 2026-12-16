@@ -1,17 +1,17 @@
 === WooCommerce Tax (formerly WooCommerce Shipping & Tax) ===
 Contributors: woocommerce, automattic, woothemes, allendav, kellychoffman, jkudish, jeffstieler, nabsul, robobot3000, danreylop, mikeyarce, shaunkuschel, orangesareorange, pauldechov, dappermountain, radogeorgiev, bor0, royho, cshultz88, bartoszbudzanowski, harriswong, ferdev, superdav42
-Tags: tax, vat, gst, woocommerce, payment
+Tags: tax, sales tax, us sales tax, woocommerce
 Requires PHP: 7.4
-Requires at least: 7.0
+Requires at least: 7.1
 Requires Plugins: woocommerce
-Tested up to: 7.1
-WC requires at least: 11.0
-WC tested up to: 11.2
-Stable tag: 3.7.4
+Tested up to: 7.2
+WC requires at least: 11.2
+WC tested up to: 11.4
+Stable tag: 3.7.8
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
-We’re here to help with tax rates: collect accurate sales tax, automatically.
+Automated sales tax for stores in the United States: collect accurate sales tax at checkout.
 
 == Description ==
 
@@ -21,7 +21,7 @@ Enable automated taxes
 That's it! Once you update your tax settings, your store will collect sales tax at checkout based on the store address in your WooCommerce Settings.
 
 Eliminate the need to even think about sales taxes for your store
-Automatically calculate how much sales tax should be collected for WooCommerce orders — by city, country, or state — at checkout.
+Automatically calculate how much sales tax to collect on WooCommerce orders — by state, county and city — at checkout. WooCommerce Tax is designed for stores based in the United States.
 
 == Installation ==
 
@@ -42,6 +42,10 @@ A WordPress.com connection is required to securely access our tax APIs, and to a
 = This works with WooCommerce, right? =
 
 Yep! We follow the L-2 policy, meaning if the latest version of WooCommerce is 8.7, we support back to WooCommerce version 8.5.
+
+= Does WooCommerce Tax work outside the United States? =
+
+WooCommerce Tax is designed for stores based in the United States. Stores in Canada, Australia, the United Kingdom and the EU can still turn on automated taxes. But the tax service behind it no longer officially supports these countries, so some rates can be wrong and may not be fixed. If your store is outside the US, check your rates, or use a tax solution made for your country.
 
 = Are there Terms of Service? =
 
@@ -70,7 +74,66 @@ This plugin relies on the following external services:
 
 == Changelog ==
 
-= 3.7.5 - 2026-xx-xx =
+= 3.7.9 - 2026-xx-xx =
+* Add   - wc_services_validate_customer_tax_address filter, to look up tax at the customer's address as typed.
+* Add   - Warn on the Tax settings screen when a tax class name's TaxJar product tax code isn't on TaxJar's list or isn't at the end of the name.
+* Add   - Warn on the Tax settings screen about saved tax rates for a whole state that an earlier tax lookup may have given one town's rate.
+* Add   - wc_services_save_tax_rates_by_tax_area filter, off by default, to save one set of tax rates per county and city instead of per postcode, with tools to merge the rates saved before.
+* Fix   - Look up the tax at the address TaxJar's address check knows, with its full ZIP+4; the order keeps the address as typed.
+* Fix   - Ask the tax service again for an order not yet paid or shipped after a failed lookup or an edit that changes its tax.
+* Fix   - Keep each rate's tax class, and every rate past the first 10,000, in the CSV backup of the tax rates.
+* Fix   - Remove $0 tax lines from older subscriptions before their next renewal, so renewal orders no longer copy them.
+* Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
+* Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
+* Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
+* Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
+* Fix   - Back up and clear the store's tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does.
+
+= 3.7.8 - 2026-12-10 =
+* Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.
+* Add   - A hint next to Recalculate on a paid order, saying its tax stays as charged.
+* Fix   - Tell the merchant, with an order note and an admin notice, when an order gets no tax because the tax service did not answer.
+* Fix   - Tax shipping as the tax service answered for the order, even where a tax rate's Shipping box is ticked; an unticked box still keeps that rate off shipping.
+* Fix   - Keep the tax of a paid or shipped order when the order is edited, and add a note on what changed.
+* Fix   - Stop the cart showing tax for an earlier address or shipping method when the checkout sends several changes at once.
+* Fix   - Send TaxJar product tax codes that contain a letter, such as 81162000A0000 for SaaS.
+* Fix   - Tax local pickup orders at the store address when Recalculate is pressed.
+* Fix   - Stop adding $0 tax lines for taxes that did not apply, such as "City Tax 0%".
+* Fix   - Take only the tax the order was charged off a discount added as a negative fee.
+* Fix   - Save each tax rate under its own tax's name, so a tax is not charged twice from the saved rates.
+* Fix   - Stop an exempt order from saving 0% tax rates for its address.
+* Fix   - Correct, once per address, saved tax rates that hold another tax's rate, which could charge a tax twice.
+* Fix   - Stop a fatal error on the shipping carriers REST endpoint on stores that still use shipping labels.
+* Fix   - Security update.
+* Fix   - Stop a fatal error on the cart and checkout pages with WooCommerce 11.4.
+* Fix   - Stop autoloading the saved service data (about 70 KB) on every request.
+* Fix   - Saving some shipping label settings, as the mobile apps do, no longer resets the others.
+* Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
+* Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
+* Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
+* Tweak - WordPress 7.2 Compatibility.
+* Tweak - WooCommerce 11.4 Compatibility.
+* Tweak - Say that WooCommerce Tax is designed for US stores, with a note for stores outside the US.
+* Dev   - Update JavaScript dependencies and build tooling to address security advisories.
+* Fix   - Try to connect to WordPress.com again each time Connect is clicked, instead of repeating an old error.
+* Tweak - Update the Jetpack Connection package to 9.19.0.
+* Fix   - Use the store's street for the tax estimate WooCommerce 11.4 shows before the shopper enters an address.
+
+= 3.7.7 - 2026-11-17 =
+* Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
+* Fix   - Stop a down or slow tax service from holding up each checkout step for a minute. Steps now wait 10 seconds, and placing the order still waits up to 60.
+* Fix   - Stop an order from taking minutes to open when the tax service is slow or down, on stores that still load shipping labels. Opening an order now asks for saved credit cards once with a 10 second limit, and not at all if the order has no shipping label box.
+* Fix   - Security update.
+
+= 3.7.6 - 2026-11-11 =
+* Fix   - Update an order's tax when an edit through the REST API or the WooCommerce app changes only a line's tax class or a fee's tax status, while the order can still be edited. The order kept its old tax. When the app sends a line's product again after the product moved to another tax class, the line now follows the product. Once an order can no longer be edited (any status other than pending payment, on hold or a new draft), the tax already charged stays: re-sending a product leaves the line's class as it was, and a tax class or tax status sent in the request is saved with an order note saying the change is not used for tax. A line switched to another product or variation is taxed for its new tax class, as a newly added line would be. A Recalculate request for such an order no longer changes its tax, including an order that was charged none.
+* Fix   - Stop charging item tax on a product with the "Shipping only" tax status on orders placed through the checkout block. Checkout showed no item tax but the order charged it, so the order total came out higher than the total the customer saw. Shipping tax is unchanged.
+* Fix   - Stop charging shipping on the sign-up order of a WooCommerce Subscriptions product synced to a renewal date, when tax could not be looked up for the order, such as for a customer in a state where the store does not collect tax, or when the tax lookup fails. The first renewal charges that shipping, so the customer paid it twice.
+* Fix   - Tax a WooCommerce Subscriptions renewal by its own price, not the sign-up order's. For products whose tax depends on the price, such as clothing in New York, a renewal's tax can go up or down: a $50 clothing plan with a $100 sign-up fee renews with less tax, and a $150 plan with a $50 sign-up fee and a free trial renews with more.
+* Fix   - Keep the highest tax rate when lines in one checkout get different rates for the same address, such as clothing under $110 in Albany, New York, which has no state tax. The order's tax line showed 0% next to the tax it carried, later edits through the REST API or the WooCommerce app did not update the order's tax, and a failed tax lookup at that address right after that checkout could charge too little.
+* Tweak - WooCommerce 11.3 Compatibility.
+
+= 3.7.5 - 2026-11-03 =
 * Fix   - Stop taxing an item at another item's rate on orders that include a WooCommerce Subscriptions product, so the order charges the tax the checkout showed.
 * Fix   - When the tax service is down or slow, ask it once per page request instead of again each time the cart total updates, so checkout and phone order screens wait less during an outage.
 * Fix   - Charge shipping tax on a tax rate a lookup saves in place of a town's 0% "Manual Rate Nullified (Automated Taxes)" rate, for example when a special district tax starts, in states that tax shipping. The rate kept the 0% rate's Shipping setting, which is always off, so orders shipped to that town under-collected shipping tax.
@@ -239,207 +302,5 @@ This plugin relies on the following external services:
 * Add   - Jurisdiction information to generated US tax rate names to improve tax analytics accuracy.
 * Tweak - Change default Retail Delivery Fee for Colorado to 28c.
 * Tweak - WordPress 6.9 and WooCommerce 10.4 Compatibility.
-
-= 3.2.3 - 2025-11-17 =
-* Fix   - Resolved issue where shipping features loaded despite the site being set to tax-only mode.
-
-= 3.2.2 - 2025-11-10 =
-* Add   - Allow round tax at subtotal level, instead of rounding per line.
-* Add   - Allow calculating taxes for VAT countries without providing ZIP.
-* Fix   - Taxes were incorrectly calculated using the store’s base address for Ohio.
-* Fix   - Display TaxJar error notices only after taxes are calculated.
-* Tweak - Log detection of potential incorrect California tax nexus in successful TaxJar API and cached responses.
-
-= 3.2.1 - 2025-11-03 =
-* Fix   - Exclude shipping-related admin components when shipping functionality is disabled.
-
-= 3.2.0 - 2025-10-14 =
-* Fix   - No tax calculated for multi-word state/counties.
-* Fix   - Incorrect tax rate saved in Woo Tax Table when Cart total is 0.
-* Fix   - Compatibility issue with plugins and themes that use woocommerce_find_rates filter.
-* Tweak - Update tax rate and tax nexus links.
-* Tweak - Unify tax rate saving to always save itemized tax rates.
-* Tweak - WooCommerce 10.3 Compatibility.
-
-= 3.1.1 - 2025-09-29 =
-* Fix   - Incorrect tax rate saved in Woo Tax Table when Cart total is 0.
-* Fix   - Compatibility issue with plugins and themes that use woocommerce_find_rates filter.
-
-= 3.1.0 - 2025-09-16 =
-* Add   - Increase cache time for address validation errors.
-* Tweak - WooCommerce 10.2 Compatibility.
-
-= 3.0.11 - 2025-09-08 =
-* Tweak - Bump jetpack autoloader version
-
-= 3.0.10 - 2025-09-02 =
-* Fix   - Corrected migration guide link in survey modal.
-
-= 3.0.9 - 2025-08-26 =
-* Add   - Migration survey to understand WooCommerce Shipping adoption blockers.
-
-= 3.0.8 - 2025-08-13 =
-* Fix   - Improves performance when WooCommerce Shipping is not active.
-* Fix   - Restore shipping label functionality for merchants with shipping features enabled.
-* Tweak - WooCommerce 10.1 Compatibility.
-
-= 3.0.7 - 2025-07-21 =
-* Fix   - Missing release files.
-
-= 3.0.6 - 2025-07-21 =
-* Add   - Support for Itemized tax rates.
-* Fix   - TaxJar error notices displaying incorrectly on block cart and checkout.
-
-= 3.0.5 - 2025-07-14 =
-* Tweak - WooCommerce 10.0 Compatibility.
-
-= 3.0.4 - 2025-06-30 =
-* Fix   - Corrected tax calculation for orders shipped within Arizona from stores based in Arizona.
-
-= 3.0.3 - 2025-06-12 =
-* Tweak - Update Org store screenshots.
-
-= 3.0.2 - 2025-06-02 =
-* Rename the plugin and updates the description in the Org store.
-
-= 3.0.1 - 2025-05-22 =
-* Fix   - Maintain label purchase functionality on iOS app for eligible installations.
-
-= 3.0.0 - 2025-05-08 =
-* Add   - Legacy site detection to maintain shipping functionality for existing installations.
-* Tweak - Improve tax tracking.
-
-= 2.8.9 - 2025-04-07 =
-* Tweak - WordPress 6.8 & WooCommerce 9.8 Compatibility.
-
-= 2.8.8 - 2025-03-03 =
-* Tweak - WooCommerce 9.7 Compatibility.
-
-= 2.8.7 - 2025-01-20 =
-* Add   - Option to apply US Colorado Retail Delivery Fee tax by using `wc_services_apply_us_co_retail_delivery_fee` filter.
-
-= 2.8.6 - 2025-01-06 =
-* Tweak - PHP 8.4 compatibility.
-
-= 2.8.5 - 2024-12-10 =
-* Fix   - Fixed an issue that prevented editing an order when automated tax is enabled.
-
-= 2.8.4 - 2024-12-09 =
-* Fix   - Support High-Performance Order Storage in shipping label reports.
-
-= 2.8.3 - 2024-10-29 =
-* Tweak - WordPress 6.7 Compatibility.
-
-= 2.8.2 - 2024-09-23 =
-* Fix   - Keep live rates enabled for eligible stores when WCS&T is active alongside WooCommerce Shipping.
-* Tweak - Hide shipping migration banner for all stores not eligible to buy shipping labels.
-* Tweak - Try WooCommerce Shipping modal copy.
-
-= 2.8.1 - 2024-09-09 =
-* Tweak - Hide migration banner for merchants still using legacy functionality.
-
-= 2.8.0 - 2024-09-03 =
-* Add - A new shipping migration experience from this plugin to the newly released WooCommerce Shipping plugin.
-
-= 2.7.0 - 2024-07-25 =
-* Add - Parallel compatibility with WooCommerce Shipping plugin.
-
-= 2.6.2 - 2024-07-16 =
-* Fix - Require HS Tariff number on customs form for EU destination countries.
-
-= 2.6.1 - 2024-07-02 =
-* Tweak - WooCommerce 9.0 and WordPress 6.6 compatibility.
-
-= 2.6.0 - 2024-06-04 =
-* Add - Logger for "Live Rates" feature on the front-end.
-
-= 2.5.7 - 2024-05-13 =
-* Add - wc_connect_shipment_item_quantity_threshold and wc_connect_max_shipments_if_quantity_exceeds_threshold filter hooks to be able to cap the number of shipment splits possible for an item with very large quantity.
-
-= 2.5.6 - 2024-05-06 =
-* Tweak - WooCommerce 8.8 compatibility.
-
-= 2.5.5 - 2024-04-29 =
-* Add - Prevent upcoming Woo Shipping and Woo Tax plugins from running in parallel with this plugin unless both are active, then they will take over for this plugin.
-
-= 2.5.4 - 2024-03-25 =
-* Tweak - WordPress 6.5 compatibility.
-
-= 2.5.3 - 2024-03-12 =
-* Fix - Colorado tax nexus workaround should only apply to Colorado from addresses.
-
-= 2.5.2 - 2024-03-04 =
-* Fix - Miscalculation tax from TaxJar and decided to use nexus address.
-
-= 2.5.1 - 2024-02-12 =
-* Fix - Cannot call constructor in classes/wc-api-dev/class-wc-rest-dev-data-continents-controller.php.
-
-= 2.5.0 - 2024-01-08 =
-* Add - Ability to keep connected to WordPress.com after Jetpack is uninstalled.
-* Fix - Deprecation notices for PHP 8.2.
-
-= 2.4.2 - 2023-11-30 =
-* Fix - When automated taxes are enabled, the order refund button will fail
-
-= 2.4.1 - 2023-11-28 =
-* Fix - Street address is not included when recalculating the tax in edit order page.
-
-= 2.4.0 - 2023-10-31 =
-* Add - Ability to connect to WordPress.com without the Jetpack plugin.
-* Fix - NUX banner display on Edit Order pages.
-
-= 2.3.7 - 2023-10-23 =
-* Add - Load Sift when printing a label.
-
-= 2.3.6 - 2023-10-10 =
-* Fix - Occasionally block user to checkout when using WooCommerce Blocks.
-* Fix - Fix notice error when shipping location(s) is disabled in WooCommerce settings.
-
-= 2.3.5 - 2023-09-20 =
-* Tweak - Move Jetpack Connection requirement to the top in FAQ.
-
-= 2.3.4 - 2023-09-05 =
-* Fix - Shipping label reports to display proper HTML.
-
-= 2.3.3 - 2023-08-22 =
-* Tweak - Update .org assets.
-
-= 2.3.2 - 2023-08-09 =
-* Add   - Added QIT tools for development.
-
-= 2.3.1 - 2023-07-17 =
-* Fix    - Fix notice error on the WooCommerce tax settings page.
-
-= 2.3.0 - 2023-07-11 =
-* Add   - Add USPS HAZMAT support.
-
-= 2.2.5 - 2023-05-23 =
-* Update - Security update.
-
-= 2.2.4 - 2023-03-14 =
-* Fix   - Incompatibility with Kadence WooCommerce Email Designer.
-
-= 2.2.3 - 2023-02-14 =
-* Fix   - Link correction on Automated taxes description text.
-
-= 2.2.2 - 2023-02-02 =
-* Fix   - Adjust checkout US zipcode validation to run only when exactly 5 or 10 digits are typed.
-
-= 2.2.1 - 2023-01-24 =
-* Fix   - Fix warning on checkout page apper if zipcode doesn't match selected state.
-
-= 2.2.0 - 2023-01-19 =
-* Add   - Add option to let user pick whether to save the last package & service or not.
-
-= 2.1.1 - 2023-01-02 =
-* Fix   - Save the selected package box and do not skip the package step.
-
-= 2.1.0 - 2022-11-30 =
-* Tweak - Catch malformed zipcode and display WC notice.
-
-= 2.0.0 - 2022-11-16 =
-* Add   - High-Performance Order Storage compatibility.
-* Add   - Add list of tax rate backup files for merchants to click and download.
-* Tweak - Transition version numbering from SemVer to WordPress versioning.
 
 [See changelog for all versions](https://raw.githubusercontent.com/Automattic/woocommerce-services/trunk/changelog.txt)

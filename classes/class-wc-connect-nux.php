@@ -330,6 +330,151 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		}
 
 		/**
+		 * Refuse a WooCommerce core options update that could lead to an accepted Terms of
+		 * Service when the current user may not accept the terms.
+		 *
+		 * The core wc-admin/options route lets any shop manager write wc_connect_options,
+		 * which holds the acceptance and the flag that makes the owner's next admin page
+		 * accept it, and woocommerce_setup_jetpack_opted_in, which pre_wc_init() turns into
+		 * an accepted ToS on the next request by a user who can manage WooCommerce and may
+		 * accept the terms. A user who may not accept them may not change wc_connect_options
+		 * there at all; writing back its stored value is allowed. Other names must be in
+		 * WooCommerce's default allow-list or its two legacy setup dismissals. Legacy grouped
+		 * options can migrate into the ToS, and Jetpack options can change the owner or enable
+		 * offline mode. Unknown names
+		 * are refused even for unchanged values or alternative spellings. Without an owner (not
+		 * connected, or a site-only connection) the opt-in stays writable, as WooCommerce
+		 * sets it in its tax task and when Jetpack registers the site, before the store has
+		 * an owner. The handler is matched rather than the route, so every way of reaching
+		 * it is covered, and the whole request is refused.
+		 *
+		 * Hooked to rest_dispatch_request, which runs after the route's permission check, so
+		 * a user without access to the route gets WooCommerce's own error.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.7
+		 *
+		 * @param mixed           $dispatch_result Result from an earlier filter, or null to dispatch.
+		 * @param WP_REST_Request $request         Request used to generate the response.
+		 * @param string          $route           Route matched for the request.
+		 * @param array           $handler         Route handler used for the request.
+		 * @return mixed The incoming result, null to let the request run, or a WP_Error to refuse it.
+		 */
+		public static function restrict_tos_change_through_core_options( $dispatch_result, $request, $route, $handler ) {
+			if ( null !== $dispatch_result || ! $request instanceof WP_REST_Request || ! self::is_core_options_update_handler( $handler ) ) {
+				return $dispatch_result;
+			}
+
+			// The core handler writes only the JSON params.
+			$params = $request->get_json_params();
+			if ( ! is_array( $params ) ) {
+				return null;
+			}
+
+			$changes_tos        = false;
+			$has_unknown_option = false;
+
+			// Without the list, only the two known setup dismissals below remain allowed.
+			$default_permissions = array( 'Automattic\WooCommerce\Admin\API\Options', 'get_default_option_permissions' );
+			$permitted_options   = is_callable( $default_permissions ) ? call_user_func( $default_permissions ) : array();
+			if ( ! is_array( $permitted_options ) ) {
+				$permitted_options = array();
+			}
+
+			// WooCommerce 11.1.0 writes these setup dismissals but omits them from its list.
+			$permitted_options['woocommerce_admin_dismissed_mobile_app_modal']        = true;
+			$permitted_options['woocommerce_admin_dismissed_in_app_marketplace_tour'] = true;
+
+			foreach ( $params as $name => $value ) {
+				// Use exact names from the unfiltered list. The legacy route can write the
+				// Jetpack options our authorization check trusts, including via collation aliases.
+				if ( ! array_key_exists( $name, $permitted_options ) ) {
+					$has_unknown_option = true;
+					continue;
+				}
+
+				switch ( $name ) {
+					case 'wc_connect_options':
+						// Any change counts: other keys, such as the one that arms the
+						// after-connection banner, lead to an accepted ToS too.
+						if ( self::differs_from_stored_option( $name, $value ) ) {
+							$changes_tos = true;
+						}
+						break;
+					case 'woocommerce_setup_jetpack_opted_in':
+						if ( ! empty( $value ) && WC_Connect_Jetpack::is_connected() ) {
+							$changes_tos = true;
+						}
+						break;
+				}
+			}
+
+			if ( ( ! $changes_tos && ! $has_unknown_option ) || self::current_user_can_accept_tos() ) {
+				return null;
+			}
+
+			return new WP_Error(
+				'wc_connect_tos_owner_only',
+				$has_unknown_option
+					? __( 'This option cannot be changed through this endpoint.', 'woocommerce-services' )
+					: __( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		/**
+		 * Whether a value written through the core options route differs from the stored option.
+		 *
+		 * The stored value goes through JSON like the request did, so objects in it (such as
+		 * cached payment methods) compare as arrays, and key order is ignored.
+		 *
+		 * @param string $option_name Option name.
+		 * @param mixed  $value       Value from the request.
+		 * @return bool
+		 */
+		private static function differs_from_stored_option( $option_name, $value ) {
+			$stored = json_decode( (string) wp_json_encode( get_option( $option_name ) ), true );
+
+			return self::sort_keys_recursively( $value ) !== self::sort_keys_recursively( $stored );
+		}
+
+		/**
+		 * Sort array keys at every level, so values that differ only in key order compare equal.
+		 *
+		 * @param mixed $value Value to normalize.
+		 * @return mixed
+		 */
+		private static function sort_keys_recursively( $value ) {
+			if ( ! is_array( $value ) ) {
+				return $value;
+			}
+
+			ksort( $value );
+
+			return array_map( array( __CLASS__, 'sort_keys_recursively' ), $value );
+		}
+
+		/**
+		 * Whether a REST handler is the WooCommerce core options update.
+		 *
+		 * @param array|mixed $handler Route handler used for the request.
+		 * @return bool
+		 */
+		private static function is_core_options_update_handler( $handler ) {
+			$options_class = 'Automattic\WooCommerce\Admin\API\Options';
+
+			// No autoload: on a request the handler cannot match, the class need not load.
+			return class_exists( $options_class, false )
+				&& is_array( $handler )
+				&& isset( $handler['callback'] )
+				&& is_array( $handler['callback'] )
+				&& isset( $handler['callback'][0], $handler['callback'][1] )
+				&& $handler['callback'][0] instanceof $options_class
+				&& 'update_options' === $handler['callback'][1];
+		}
+
+		/**
 		 * Whether the WooCommerce Tax connection banner may render on the given screen.
 		 *
 		 * The banner only offers WooCommerce Tax, so it is confined to where WooCommerce
@@ -379,23 +524,58 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			return $supports_shipping || $supports_taxes;
 		}
 
+		/**
+		 * The features the connect banners promise a store in the given country.
+		 *
+		 * US stores get "automated sales tax calculation for US stores"; other stores that can turn on
+		 * automated taxes get "automated tax calculation".
+		 *
+		 * @param string $country Store country code.
+		 * @return string|false The feature list, or false when the store gets none of the features.
+		 */
 		public function get_feature_list_for_country( $country ) {
 			$feature_list   = false;
 			$supports_taxes = $this->is_taxjar_supported_country( $country );
+			$is_us_store    = 'US' === $country;
 
 			$is_ppec_active    = is_plugin_active( 'woocommerce-gateway-paypal-express-checkout/woocommerce-gateway-paypal-express-checkout.php' );
 			$ppec_settings     = get_option( 'woocommerce_ppec_paypal_settings', array() );
 			$supports_payments = $is_ppec_active && ( ! isset( $ppec_settings['enabled'] ) || 'yes' === $ppec_settings['enabled'] );
 
 			if ( $supports_payments && $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation for US stores and smoother payment setup', 'woocommerce-services' )
+					: __( 'automated tax calculation and smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_payments ) {
 				$feature_list = __( 'smoother payment setup', 'woocommerce-services' );
 			} elseif ( $supports_taxes ) {
-				$feature_list = __( 'automated tax calculation', 'woocommerce-services' );
+				$feature_list = $is_us_store
+					? __( 'automated sales tax calculation for US stores', 'woocommerce-services' )
+					: __( 'automated tax calculation', 'woocommerce-services' );
 			}
 
 			return $feature_list;
+		}
+
+		/**
+		 * Fill a connect banner description with the features the store gets.
+		 *
+		 * For a store outside the US that can turn on automated taxes, the description is
+		 * followed by a sentence saying that WooCommerce Tax is designed for stores based in
+		 * the United States.
+		 *
+		 * @param string $description_base Description with a %s placeholder for the feature list.
+		 * @param string $country          Store country code.
+		 * @return string
+		 */
+		public function get_banner_description( $description_base, $country ) {
+			$description = sprintf( $description_base, $this->get_feature_list_for_country( $country ) );
+
+			if ( 'US' !== $country && $this->is_taxjar_supported_country( $country ) ) {
+				$description .= ' ' . __( 'WooCommerce Tax is designed for stores based in the United States.', 'woocommerce-services' );
+			}
+
+			return $description;
 		}
 
 		public function get_jetpack_redirect_url() {
@@ -490,10 +670,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 			$banner_content   = array(
 				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-				'description'       => sprintf( $description_base, $feature_list ),
+				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
 				'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 				'should_show_terms' => true,
@@ -534,8 +713,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			// exactly as it is for a store connecting from scratch.
 			WC_Connect_Options::delete_option( self::SHOULD_SHOW_AFTER_CXN_BANNER );
 
-			$country      = WC()->countries->get_base_country();
-			$feature_list = $this->get_feature_list_for_country( $country );
+			$country = WC()->countries->get_base_country();
 
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock %s.', 'woocommerce-services' );
@@ -543,7 +721,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
-					'description'       => sprintf( $description_base, $feature_list ),
+					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
 					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => true,
@@ -604,12 +782,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( 'You can now enjoy %s.', 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
@@ -659,12 +836,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
 			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
-			$feature_list     = $this->get_feature_list_for_country( $country );
 
 			$this->show_nux_banner(
 				array(
 					'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-					'description'       => esc_html( sprintf( $description_base, $feature_list ) ),
+					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Connect', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(

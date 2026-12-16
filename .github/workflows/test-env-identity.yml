@@ -1,0 +1,71 @@
+# Template for each plugin repo that uses the shared PHPUnit test env:
+# copy to .github/workflows/test-env-identity.yml unchanged.
+#
+# It fails when a script in tests/bin/ differs from tests/bin/test-env.sha256,
+# the manifest of the canonical version the plugin pins. To change a script,
+# change it in woocommerce/escargot-dev-environment (tools/phpunit-test-env/)
+# and copy the new version in with `manifest.sh vendor <plugin checkout>`.
+#
+# The job reads only files in this repo, so it needs no access to the private
+# escargot-dev-environment repo. fleet-check.sh there checks that each
+# plugin's manifest is a released one.
+#
+# A file in tests/bin/ that the manifest does not list is not checked. The job
+# prints a warning for each one, but it does not fail: a plugin can keep its
+# own files there (for example qit-e2e.sh). To stop the warning for such a
+# file, write its name in tests/bin/local-files.txt (one name on each line;
+# "#" starts a comment). That file only stops warnings. Every file that the
+# manifest lists is still checked, also when local-files.txt names it.
+
+name: Test-env scripts identity
+
+on:
+  pull_request:
+    paths:
+      - 'tests/bin/**'
+      - '.github/workflows/test-env-identity.yml'
+  push:
+    branches: [trunk]
+    paths:
+      - 'tests/bin/**'
+      - '.github/workflows/test-env-identity.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare tests/bin/ with its pinned canonical version
+        working-directory: tests/bin
+        run: |
+          echo "Pinned version: $(cat test-env.version)"
+          if ! sha256sum --strict -c test-env.sha256; then
+            echo "::error::A script in tests/bin/ differs from canonical version $(cat test-env.version). Change it in woocommerce/escargot-dev-environment (tools/phpunit-test-env/) and copy it in with manifest.sh vendor."
+            exit 1
+          fi
+          listed="$(awk '{ print $2 }' test-env.sha256)"
+          # The plugin's own files: one name on each line, "#" starts a comment.
+          local_files=""
+          if [ -f local-files.txt ]; then
+            local_files="$(tr -d '\r' < local-files.txt | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' || true)"
+          fi
+          for f in * .[!.]*; do
+            [ -e "$f" ] || continue
+            case "$f" in test-env.sha256 | local-files.txt) continue ;; esac
+            if printf '%s\n' "$listed" | grep -qxF -- "$f"; then
+              # sha256sum above checked it. local-files.txt cannot stop that.
+              if printf '%s\n' "$local_files" | grep -qxF -- "$f"; then
+                echo "::notice::tests/bin/local-files.txt names $f, but test-env.sha256 lists it, so it is checked as a test-env script. Remove it from local-files.txt."
+              fi
+              continue
+            fi
+            if ! printf '%s\n' "$local_files" | grep -qxF -- "$f"; then
+              echo "::warning::tests/bin/$f is not in test-env.sha256, so this check does not cover it. If it is a test-env script, copy the scripts in again with manifest.sh vendor. If it is this plugin's own file, add its name to tests/bin/local-files.txt."
+            fi
+          done

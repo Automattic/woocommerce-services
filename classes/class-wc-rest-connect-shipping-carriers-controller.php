@@ -11,8 +11,13 @@ if ( class_exists( 'WC_REST_Connect_Shipping_Carriers_Controller' ) ) {
 class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_Controller {
 	protected $rest_base = 'connect/shipping/carriers';
 
+	/**
+	 * Get the store's carrier accounts from the Connect server.
+	 *
+	 * @return WP_REST_Response|WP_Error The carriers list (empty when the server sent no list), or the error it returned.
+	 */
 	public function get() {
-		$response = $this->api_client->get_all_shipping_carriers();
+		$response = $this->api_client->get_carrier_accounts();
 		if ( is_wp_error( $response ) ) {
 			$error = new WP_Error(
 				$response->get_error_code(),
@@ -23,7 +28,12 @@ class WC_REST_Connect_Shipping_Carriers_Controller extends WC_REST_Connect_Base_
 			return $error;
 		}
 
-		return $response;
+		return new WP_REST_Response(
+			array(
+				'success'  => true,
+				'carriers' => isset( $response->carriers ) && is_array( $response->carriers ) ? $response->carriers : array(),
+			)
+		);
 	}
 
 	/**

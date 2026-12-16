@@ -136,6 +136,40 @@ describe('Health View', () => {
 		expect(taxesSection.text()).not.toContain('Go to General settings')
 	})
 
+	it('should display the note for a store outside the US as a warning', () => {
+		const message = 'Automated taxes are enabled. WooCommerce Tax is designed for stores based in the United States. Outside the US, some tax rates can be wrong, and the tax service may not fix them. Check your rates at checkout.'
+		const wrapper = mount(
+			<Wrapper healthStoreOverrides={{
+				automated_taxes: {
+					state: 'warning',
+					message,
+					settings_link_type: 'tax',
+				}
+			}}>
+				<HealthView/>
+			</Wrapper>
+		)
+
+		const taxesSection = wrapper.find('fieldset.form-fieldset').at(2)
+
+		expect(taxesSection.find('.plugin-status__indicator.is-warning')).toHaveLength(1)
+		expect(taxesSection.text()).toContain(message)
+		expect(taxesSection.text()).toContain('Go to the Tax settings')
+	})
+
+	it('should link to the WooCommerce Tax documentation on woocommerce.com', () => {
+		const wrapper = mount(
+			<Wrapper>
+				<HealthView/>
+			</Wrapper>
+		)
+
+		const docsLink = wrapper.find('fieldset.form-fieldset').at(2).find('a').filterWhere((link) => link.text().includes('Automated taxes documentation'))
+
+		expect(docsLink).toHaveLength(1)
+		expect(docsLink.prop('href')).toBe('https://woocommerce.com/document/woocommerce-shipping-and-tax/woocommerce-tax/')
+	})
+
 	it('should display an error when there are no service schema', () => {
 		const wrapper = mount(
 			<Wrapper healthStoreOverrides={{

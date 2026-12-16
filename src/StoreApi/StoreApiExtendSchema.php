@@ -59,11 +59,14 @@ class StoreApiExtendSchema {
 		try {
 			self::$instance = static::resolve_extend_schema();
 		} catch ( Throwable $e ) {
+			// Strings only: the log handlers JSON-encode the context, and an exception object encodes as {}.
 			wc_get_logger()->debug(
 				'Failed to get ExtendSchema instance.',
 				array(
-					'source'    => 'woocommerce-services',
-					'exception' => $e,
+					'source'         => 'woocommerce-services',
+					'error'          => $e->getMessage(),
+					'error_class'    => get_class( $e ),
+					'error_location' => $e->getFile() . ':' . $e->getLine(),
 				)
 			);
 		}

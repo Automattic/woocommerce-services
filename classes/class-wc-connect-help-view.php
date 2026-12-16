@@ -336,7 +336,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 					'state'              => 'error',
 					'settings_link_type' => '',
 					/* translators: %s: store country code */
-					'message'            => sprintf( __( 'Your store\'s country (%s) is not supported. Automated taxes functionality is disabled', 'woocommerce-services' ), $store_country ),
+					'message'            => sprintf( __( 'Automated taxes are not available for your store\'s country (%s). WooCommerce Tax is designed for stores based in the United States.', 'woocommerce-services' ), $store_country ),
 				);
 			}
 
@@ -364,6 +364,22 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 				);
 			}
 
+			// Read the country the Automated taxes setting reads (after the taxjar_store_settings
+			// filter), so the note shows on both screens or on neither.
+			$store_settings  = $this->taxjar_integration->get_store_settings();
+			$outside_us_note = $this->taxjar_integration->get_outside_us_note( $store_settings['country'] );
+			if ( '' !== $outside_us_note ) {
+				return array(
+					'state'              => 'warning',
+					'settings_link_type' => 'tax',
+					'message'            => sprintf(
+						/* translators: %s: note that WooCommerce Tax is designed for stores based in the United States */
+						__( 'Automated taxes are enabled. %s', 'woocommerce-services' ),
+						$outside_us_note
+					),
+				);
+			}
+
 			return array(
 				'state'              => 'success',
 				'settings_link_type' => 'tax',
@@ -385,8 +401,9 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 
 			$filename = isset( $_GET['file'] ) ? sanitize_file_name( wp_unslash( $_GET['file'] ) ) : '';
 
-			// Validate filename matches expected pattern: YYYY-MM-DD or legacy MM-DD-YYYY, with optional hash suffix.
-			if ( ! preg_match( '/^taxjar-wc_tax_rates-(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})-\d{1,10}(-[0-9a-f]{32})?\.csv$/', $filename ) ) {
+			// Validate filename matches expected pattern: YYYY-MM-DD or legacy MM-DD-YYYY, with the -2, -3, ...
+			// of a later backup in the same second and an optional hash suffix.
+			if ( ! preg_match( '/^taxjar-wc_tax_rates-(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})-\d{1,10}(-\d{1,4})?(-[0-9a-f]{32})?\.csv$/', $filename ) ) {
 				wp_die( esc_html__( 'Invalid file name.', 'woocommerce-services' ), '', array( 'response' => 400 ) );
 			}
 

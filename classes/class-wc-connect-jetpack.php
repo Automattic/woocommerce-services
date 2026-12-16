@@ -151,7 +151,7 @@ if ( ! class_exists( 'WC_Connect_Jetpack' ) ) {
 
 			// Register the site to wp.com.
 			if ( ! $connection_manager->is_connected() ) {
-				$result = $connection_manager->try_registration();
+				$result = $connection_manager->try_registration( true, true );
 				if ( is_wp_error( $result ) ) {
 					wp_die( esc_html( $result->get_error_message() ), 'wc_services_jetpack_register_site_failed', 500 );
 				}

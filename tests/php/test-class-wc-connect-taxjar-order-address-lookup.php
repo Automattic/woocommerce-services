@@ -70,6 +70,29 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	private $state_threshold = false;
 
 	/**
+	 * When true the fake TaxJar taxes nothing: every line at 0%, and shipping not taxed,
+	 * as for an order of clothing under the threshold in New York.
+	 *
+	 * @var bool
+	 */
+	private $taxes_nothing = false;
+
+	/**
+	 * When true the fake TaxJar exempts lines under $110 from every rate, as New York
+	 * does clothing.
+	 *
+	 * @var bool
+	 */
+	private $exempt_under_110 = false;
+
+	/**
+	 * When true the fake TaxJar does not tax shipping, as in a state that doesn't.
+	 *
+	 * @var bool
+	 */
+	private $shipping_not_taxed = false;
+
+	/**
 	 * Rate id the fixture order was taxed with.
 	 *
 	 * @var int
@@ -110,10 +133,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		update_option( 'woocommerce_store_postcode', '80202' );
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
 
-		$this->requests         = array();
-		$this->taxjar_down      = false;
-		$this->zip_not_in_state = false;
-		$this->state_threshold  = false;
+		$this->requests           = array();
+		$this->taxjar_down        = false;
+		$this->zip_not_in_state   = false;
+		$this->state_threshold    = false;
+		$this->taxes_nothing      = false;
+		$this->exempt_under_110   = false;
+		$this->shipping_not_taxed = false;
 
 		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
 		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_taxjar' ) );
@@ -194,16 +220,27 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
 			$line_rates = $rates;
-			if ( '99999' === (string) $line_item['product_tax_code'] ) {
+			if ( $this->taxes_nothing || '99999' === (string) $line_item['product_tax_code'] || ( $this->exempt_under_110 && (float) $line_item['unit_price'] < 110 ) ) {
 				$line_rates = array_map( '__return_zero', $rates );
 			} elseif ( $this->state_threshold && (float) $line_item['unit_price'] >= 20 ) {
 				$line_rates['state_tax_rate'] = 0;
 			}
+			// As TaxJar answers: nothing taxable when no rate applies, and a $0 line at the
+			// full rate with nothing taxable.
+			$amount       = (float) $line_item['unit_price'] * (float) $line_item['quantity'] - (float) ( $line_item['discount'] ?? 0 );
 			$line_items[] = array_merge(
 				array( 'id' => $line_item['id'] ),
 				$line_rates,
-				array( 'combined_tax_rate' => array_sum( $line_rates ) )
+				array(
+					'combined_tax_rate' => array_sum( $line_rates ),
+					'taxable_amount'    => array_sum( $line_rates ) > 0 ? $amount : 0.0,
+				)
 			);
+		}
+
+		$breakdown = array( 'line_items' => $line_items );
+		if ( ! $this->taxes_nothing && ! $this->shipping_not_taxed ) {
+			$breakdown['shipping'] = array_merge( $rates, array( 'combined_tax_rate' => $combined ) );
 		}
 
 		return array(
@@ -213,17 +250,14 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 					'tax' => array(
 						'rate'            => $combined,
 						'has_nexus'       => true,
-						'freight_taxable' => true,
+						'freight_taxable' => ! $this->taxes_nothing && ! $this->shipping_not_taxed,
 						'jurisdictions'   => array(
 							'country' => 'US',
 							'state'   => 'CO',
 							'county'  => 'DENVER',
 							'city'    => 'DENVER',
 						),
-						'breakdown'       => array(
-							'line_items' => $line_items,
-							'shipping'   => array_merge( $rates, array( 'combined_tax_rate' => $combined ) ),
-						),
+						'breakdown'       => $breakdown,
 					),
 				)
 			),
@@ -291,7 +325,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	/**
 	 * Build the placed fixture order described in the class docblock.
 	 *
-	 * @param array $overrides Optional: 'a_tax' (hand-typed tax on A), 'shipping_method'.
+	 * @param array $overrides Optional: 'a_tax' (hand-typed tax on A), 'shipping_method', 'status'
+	 *                         (default on-hold with no payment date, so its tax is not locked).
 	 * @return array{order: WC_Order, a: int, b: int}
 	 */
 	private function create_placed_order( array $overrides = array() ) {
@@ -355,7 +390,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$order->set_cart_tax( $cart_tax );
 		$order->set_shipping_tax( '0.6' );
 		$order->set_total( 30 + 10 + $cart_tax + 0.6 );
-		$order->set_status( 'processing' );
+		$order->set_status( $overrides['status'] ?? 'on-hold' );
 		$order->save();
 		$this->forget_created_in_request();
 
@@ -665,6 +700,432 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assert_order_tax( $order, 3.20, 0.80, 59.00 );
 	}
 
+	// -------------------------------------------------------------------------
+	// A discount fee on a looked-up order takes off only the tax charged (WOOTAX-442).
+	//
+	// The rule (WOOTAX-471): a taxable negative fee is shared across the items that add
+	// to the order by what they cost, taxed or not, and takes off at each rate:
+	//
+	// Fee tax at a rate = fee x (the items' tax at that rate) / (the items' cost)
+	//
+	// Before, the lookup taxed the fee's whole amount at its class's full rate.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * An item's taxes by rate id, as floats.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id Item id.
+	 * @return float[]
+	 */
+	private function taxes_by_rate( WC_Order $order, $item_id ) {
+		return array_map( 'floatval', $order->get_item( $item_id )->get_taxes()['total'] );
+	}
+
+	/**
+	 * The rate id under which an item was charged a given tax.
+	 *
+	 * @param float[] $taxes  Taxes by rate id.
+	 * @param float   $amount Tax charged.
+	 * @return int
+	 */
+	private function rate_id_charged( array $taxes, $amount ) {
+		foreach ( $taxes as $rate_id => $tax ) {
+			if ( abs( $tax - $amount ) < 0.0001 ) {
+				return (int) $rate_id;
+			}
+		}
+		$this->fail( 'No rate charged ' . $amount . ' in ' . wp_json_encode( $taxes ) );
+	}
+
+	/**
+	 * Assert a discount fee's taxes, by the rates its order's product was charged.
+	 *
+	 * @param WC_Order $order      Order.
+	 * @param int      $fee_id     Fee item id.
+	 * @param int      $product_id Item id of a product charged every rate.
+	 * @param array    $expected   [ tax the product was charged at a rate, fee tax expected at that rate ].
+	 */
+	private function assert_fee_taxes_by_charged_rate( WC_Order $order, $fee_id, $product_id, array $expected ) {
+		$product_taxes = $this->taxes_by_rate( $order, $product_id );
+		$fee_taxes     = $this->taxes_by_rate( $order, $fee_id );
+
+		$this->assertCount( count( $expected ), $fee_taxes, 'one fee tax per rate charged: ' . wp_json_encode( $fee_taxes ) );
+		foreach ( $expected as list( $charged, $fee_tax ) ) {
+			$rate_id = $this->rate_id_charged( $product_taxes, $charged );
+			$this->assertArrayHasKey( $rate_id, $fee_taxes, 'fee taxed at the rate the product was charged ' . $charged );
+			$this->assertEqualsWithDelta( $fee_tax, $fee_taxes[ $rate_id ], 0.000001, 'fee tax at the rate the product was charged ' . $charged );
+		}
+	}
+
+	/**
+	 * Create through the REST API, at Denver, the order of WOOTAX-442: a $20 taxable
+	 * product, a $10 product that is not taxable and a taxable -$10 fee.
+	 *
+	 * @param array  $shipping_lines Shipping lines. Default none.
+	 * @param array  $more           More body keys, such as coupon_lines. Default none.
+	 * @param string $fee_tax_status Optional: the fee's tax status. Default taxable
+	 *                               ('none' gives the order of WOOTAX-444).
+	 * @return array{order: WC_Order, taxable: int, untaxed: int, fee: int}
+	 */
+	private function rest_create_with_discount_fee( array $shipping_lines = array(), array $more = array(), $fee_tax_status = 'taxable' ) {
+		$untaxed = $this->create_product( '10' );
+		$untaxed->set_tax_status( 'none' );
+		$untaxed->save();
+
+		$order = $this->rest_create(
+			array(
+				'billing'        => self::address(),
+				'shipping'       => self::address(),
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( '20' )->get_id(),
+						'quantity'   => 1,
+					),
+					array(
+						'product_id' => $untaxed->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'fee_lines'      => array(
+					array(
+						'name'       => 'Discount',
+						'total'      => '-10.00',
+						'tax_status' => $fee_tax_status,
+						'tax_class'  => '',
+					),
+				),
+				'shipping_lines' => $shipping_lines,
+			) + $more
+		);
+
+		$lines = array_keys( $order->get_items() );
+		$fees  = array_keys( $order->get_fees() );
+
+		return array(
+			'order'   => $order,
+			'taxable' => $lines[0],
+			'untaxed' => $lines[1],
+			'fee'     => $fees[0],
+		);
+	}
+
+	/**
+	 * @testdox A REST-created order with a discount fee takes off only the tax its items are charged, as Recalculate does.
+	 */
+	public function test_rest_created_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee();
+		$order   = $created['order'];
+
+		// Denver, 2.9% + 3.1%. The $20 product: 0.58 + 0.62 = 1.20. The $10 product: none.
+		// The fee is shared over 20 + 10 = 30:
+		// 2.9%: -10 x 0.58 / 30 = -0.193333
+		// 3.1%: -10 x 0.62 / 30 = -0.206667   (together -0.40, 6% of the taxed $6.67 share)
+		// Cart tax 1.20 - 0.40 = 0.80; total 20 + 10 - 10 + 0.80 = 20.80.
+		// Trunk took the full 6% off the whole fee: -0.60, total 20.60.
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $created['taxable'] ), 0.001, 'taxable product' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $created['untaxed'] ), 0.001, 'product that is not taxable' );
+		$this->assert_fee_taxes_by_charged_rate(
+			$order,
+			$created['fee'],
+			$created['taxable'],
+			array(
+				array( 0.58, -0.193333 ),
+				array( 0.62, -0.206667 ),
+			)
+		);
+		$this->assert_order_tax( $order, 0.80, 0.0, 20.80 );
+		$this->assertCount( 1, $this->requests, 'one lookup; the split asks nothing more' );
+		$this->assertSame( array(), $this->tax_notes( $order ), 'a new order gets no tax note' );
+
+		// Recalculate on the order screen gives the same fee tax and total.
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate(
+			$recalculated,
+			$created['fee'],
+			$created['taxable'],
+			array(
+				array( 0.58, -0.193333 ),
+				array( 0.62, -0.206667 ),
+			)
+		);
+		$this->assert_order_tax( $recalculated, 0.80, 0.0, 20.80 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: a REST-created order with a discount fee that is not taxable takes off only the tax its items are charged, as Recalculate does: $20.80 on both.
+	 */
+	public function test_rest_created_not_taxable_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee( array(), array(), 'none' );
+		$order   = $created['order'];
+
+		// As for a taxable fee: Denver, 2.9% + 3.1%, the $20 product 0.58 + 0.62, the fee
+		// over 20 + 10 = 30: -0.193333 and -0.206667. Cart tax 0.80; total 20.80.
+		// Trunk gave the fee no tax: cart tax 1.20, total 21.20; Recalculate then 20.80.
+		$expected = array(
+			array( 0.58, -0.193333 ),
+			array( 0.62, -0.206667 ),
+		);
+		$this->assertSame( 'none', $order->get_item( $created['fee'] )->get_tax_status(), 'the fee stays not taxable' );
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 0.80, 0.0, 20.80 );
+		$this->assertCount( 1, $this->requests, 'one lookup; the split asks nothing more' );
+
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 0.80, 0.0, 20.80 );
+	}
+
+	/**
+	 * @testdox WOOTAX-444: an address change on an order with a discount fee that is not taxable takes off only the tax charged at the new address.
+	 */
+	public function test_address_change_with_not_taxable_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+			),
+			array(),
+			'none'
+		);
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update( $created['order']->get_id(), array( 'shipping' => self::address( '80301', 'Boulder' ) ) );
+
+		// As for a taxable fee: Boulder, 2.9% + 5.1%, the fee over 20 + 10 + 10 = 40:
+		// -0.2175 and -0.3825. Cart tax 1.60 - 0.60 = 1.00, shipping tax 0.80, total 31.80.
+		// Trunk gave the fee no tax: cart tax 1.60, total 32.40.
+		$this->assert_fee_taxes_by_charged_rate(
+			$order,
+			$created['fee'],
+			$created['taxable'],
+			array(
+				array( 0.58, -0.2175 ),
+				array( 1.02, -0.3825 ),
+			)
+		);
+		$this->assert_order_tax( $order, 1.00, 0.80, 31.80 );
+		$this->assertCount( 2, $this->requests, 'one lookup to create, one for the new address' );
+	}
+
+	/**
+	 * @testdox A REST edit that adds a product and leaves the discount fee as it was splits the fee again, as Recalculate does. The edit changes what the tax is based on, so it asks TaxJar (D-3 on WOOTAX-470).
+	 */
+	public function test_rest_edit_beside_unchanged_discount_fee_splits_it_again() {
+		$created = $this->rest_create_with_discount_fee();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		// The $100 product takes the $20 product's rates: 2.90 + 3.10. The fee is shared
+		// over 20 + 10 + 100 = 130, charged 2.9% 0.58 + 2.90 = 3.48 and 3.1% 0.62 + 3.10 = 3.72:
+		// 2.9%: -10 x 3.48 / 130 = -0.267692
+		// 3.1%: -10 x 3.72 / 130 = -0.286154
+		// Cart tax 0.58 + 2.90 - 0.27 + 0.62 + 3.10 - 0.29 = 6.64; total 120 + 6.64 = 126.64.
+		// Kept as it was, the fee would take off -0.40, for 6.80 and 126.80.
+		$expected = array(
+			array( 0.58, -0.267692 ),
+			array( 0.62, -0.286154 ),
+		);
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 6.64, 0.0, 126.64 );
+		$this->assertCount( 2, $this->requests, 'the creation and the edit, which adds a product, asked TaxJar' );
+
+		// A later Recalculate keeps that total.
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 6.64, 0.0, 126.64 );
+	}
+
+	/**
+	 * @testdox A REST-created order with a coupon and a discount fee splits the fee over the discounted items, as Recalculate does.
+	 */
+	public function test_rest_created_discount_fee_with_coupon_is_split_over_discounted_items() {
+		$coupon = WC_Helper_Coupon::create_coupon(
+			'tenoff',
+			array(
+				'discount_type' => 'fixed_cart',
+				'coupon_amount' => '10',
+			)
+		);
+
+		$created = $this->rest_create_with_discount_fee(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+			),
+			array( 'coupon_lines' => array( array( 'code' => 'tenoff' ) ) )
+		);
+		$order   = $created['order'];
+
+		// WooCommerce shares the fixed $10 coupon on an order evenly over the two lines: the
+		// $20 product is left at $15, the $10 one at $5; the shipping keeps its $10. Denver,
+		// 2.9% + 3.1%: the product's $15 is charged 0.435 + 0.465, the shipping 0.29 + 0.31.
+		// The fee is shared over 15 + 5 + 10 = 30:
+		// 2.9%: -10 x (0.435 + 0.29) / 30 = -0.241667
+		// 3.1%: -10 x (0.465 + 0.31) / 30 = -0.258333
+		// Cart tax 0.44 + 0.47 - 0.24 - 0.26 = 0.41, shipping tax 0.60,
+		// total 15 + 5 + 10 - 10 + 0.41 + 0.60 = 21.01.
+		// Split before the coupon (over 20 + 10 + 10 = 40), the fee would keep -0.2175 and
+		// -0.2325.
+		$expected = array(
+			array( 0.435, -0.241667 ),
+			array( 0.465, -0.258333 ),
+		);
+		$this->assert_fee_taxes_by_charged_rate( $order, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $order, 0.41, 0.60, 21.01 );
+
+		$this->forget_created_in_request();
+		$recalculated = $this->admin_recalculate( $order );
+
+		$this->assert_fee_taxes_by_charged_rate( $recalculated, $created['fee'], $created['taxable'], $expected );
+		$this->assert_order_tax( $recalculated, 0.41, 0.60, 21.01 );
+
+		$coupon->delete( true );
+	}
+
+	/**
+	 * @testdox A REST edit that leaves no taxed line beside a discount fee leaves the order at no tax, never below $0.
+	 */
+	public function test_rest_edit_that_leaves_no_taxed_line_beside_discount_fee_takes_no_tax_off() {
+		$created = $this->rest_create_with_discount_fee();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update(
+			$created['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $created['taxable'],
+						'quantity' => 0,
+					),
+				),
+			)
+		);
+
+		// Only the $10 product that is not taxable is left: the fee takes no tax off.
+		// Kept as it was, it would take off -0.40, for tax of -0.40.
+		$this->assertSame( array(), array_filter( $this->taxes_by_rate( $order, $created['fee'] ) ), 'the fee takes no tax off' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 0.0 );
+		$this->assertCount( 2, $this->requests, 'the creation and the edit, which removes the taxed line, asked TaxJar' );
+	}
+
+	/**
+	 * @testdox An address change on an order with a discount fee takes off only the tax charged at the new address.
+	 */
+	public function test_address_change_with_discount_fee_takes_off_only_charged_tax() {
+		$created = $this->rest_create_with_discount_fee(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+			)
+		);
+
+		// Denver, 2.9% + 3.1%: product 0.58 + 0.62, shipping 0.29 + 0.31; the fee over
+		// 20 + 10 + 10 = 40: -10 x 0.87 / 40 = -0.2175 and -10 x 0.93 / 40 = -0.2325.
+		// Cart tax 1.20 - 0.45 = 0.75, shipping tax 0.60, total 30 + 0.75 + 0.60 = 31.35.
+		$this->assert_order_tax( $created['order'], 0.75, 0.60, 31.35 );
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update( $created['order']->get_id(), array( 'shipping' => self::address( '80301', 'Boulder' ) ) );
+
+		// Boulder, 2.9% + 5.1%. Product: 0.58 + 1.02 = 1.60. Shipping: 0.29 + 0.51 = 0.80.
+		// Charged: 2.9% 0.58 + 0.29 = 0.87; 5.1% 1.02 + 0.51 = 1.53. Cost 20 + 10 + 10 = 40.
+		// 2.9%: -10 x 0.87 / 40 = -0.2175
+		// 5.1%: -10 x 1.53 / 40 = -0.3825   (together -0.60)
+		// Cart tax 1.60 - 0.60 = 1.00, shipping tax 0.80, total 30 + 1.00 + 0.80 = 31.80.
+		// Trunk took the full 8% off the whole fee: -0.80, total 31.60.
+		$this->assert_fee_taxes_by_charged_rate(
+			$order,
+			$created['fee'],
+			$created['taxable'],
+			array(
+				array( 0.58, -0.2175 ),
+				array( 1.02, -0.3825 ),
+			)
+		);
+		$this->assert_order_tax( $order, 1.00, 0.80, 31.80 );
+		$this->assertCount( 2, $this->requests, 'one lookup to create, one for the new address' );
+	}
+
+	/**
+	 * @testdox A discount fee added in an edit that asks TaxJar takes off only the tax charged.
+	 */
+	public function test_discount_fee_added_with_address_change_takes_off_only_charged_tax() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'shipping'  => self::address( '80301', 'Boulder' ),
+				'fee_lines' => array(
+					array(
+						'name'       => 'Discount',
+						'total'      => '-10.00',
+						'tax_status' => 'taxable',
+						'tax_class'  => '',
+					),
+					array(
+						'name'       => 'Deposit',
+						'total'      => '10.00',
+						'tax_status' => 'none',
+					),
+				),
+			)
+		);
+
+		$fees = array();
+		foreach ( $order->get_fees() as $fee_id => $fee ) {
+			$fees[ $fee->get_name() ] = $fee_id;
+		}
+
+		// Boulder, 2.9% + 5.1%. A $10: 0.29 + 0.51. B $20: 0.58 + 1.02. Shipping $10: 0.29 + 0.51.
+		// The $10 deposit is not taxed but takes its share. Cost 10 + 20 + 10 + 10 = 50.
+		// Charged: 2.9% 0.29 + 0.58 + 0.29 = 1.16; 5.1% 0.51 + 1.02 + 0.51 = 2.04.
+		// 2.9%: -10 x 1.16 / 50 = -0.232
+		// 5.1%: -10 x 2.04 / 50 = -0.408   (together -0.64)
+		// Cart tax 0.80 + 1.60 - 0.64 = 1.76, shipping tax 0.80,
+		// total 10 + 20 + 10 - 10 + 10 + 1.76 + 0.80 = 42.56.
+		// Trunk took the full 8% off the whole fee: -0.80, total 42.40.
+		$this->assert_fee_taxes_by_charged_rate(
+			$order,
+			$fees['Discount'],
+			$fixture['b'],
+			array(
+				array( 0.58, -0.232 ),
+				array( 1.02, -0.408 ),
+			)
+		);
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fees['Deposit'] ), 0.001, 'deposit' );
+		$this->assert_order_tax( $order, 1.76, 0.80, 42.56 );
+		$this->assertCount( 1, $this->requests );
+	}
+
 	/**
 	 * @testdox A programmatic address change saved before the recalculation still asks TaxJar.
 	 */
@@ -803,6 +1264,34 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An address and tax class change on an order that can't be edited ask TaxJar, and the note doesn't say the tax was kept.
+	 */
+	public function test_address_and_class_change_on_locked_order_asks_taxjar_without_kept_note() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'shipping'   => self::address( '80301', 'Boulder' ),
+				'line_items' => array(
+					array(
+						'id'        => $fixture['a'],
+						'tax_class' => 'reduced-rate',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'one TaxJar request' );
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['a'] )->get_tax_class() );
+
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'with today\'s rates', $notes[0] );
+		$this->assertStringNotContainsString( 'can no longer be edited', $notes[0] );
+	}
+
+	/**
 	 * @testdox An address change on an order with refunded tax keeps its rates, so the refund still matches them.
 	 */
 	public function test_address_change_with_refunded_tax_keeps_rates() {
@@ -898,9 +1387,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A quantity change alone re-uses the recorded rate and makes no request.
+	 * @testdox A quantity change on an order that is not locked asks TaxJar.
 	 */
-	public function test_amount_change_alone_makes_no_request() {
+	public function test_quantity_change_asks_taxjar() {
 		$fixture = $this->create_placed_order();
 
 		$order = $this->rest_update(
@@ -917,7 +1406,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 1.20, B 1.20, shipping 0.60.
 		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
 	}
 
@@ -1085,6 +1575,750 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assertSame( array(), $this->tax_notes( $order ), 'a new order gets no tax note' );
 	}
 
+	// -------------------------------------------------------------------------
+	// Admin Recalculate taxes a local pickup order at the store, as WooCommerce does.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Press Recalculate on the order screen: post the customer's address, as core's script does.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $items Items form fields, as the order screen posts them.
+	 * @return WC_Order The order reloaded from the database.
+	 */
+	private function admin_recalculate( WC_Order $order, array $items = array() ) {
+		$address = self::address();
+		$post    = array(
+			'order_id' => $order->get_id(),
+			'country'  => $address['country'],
+			'state'    => $address['state'],
+			'postcode' => $address['postcode'],
+			'city'     => $address['city'],
+			'street'   => $address['address_1'],
+			'items'    => http_build_query( $items ),
+		);
+
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test fixture; saved and restored.
+		$_POST      = wp_slash( $post );
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			wc_get_container()->get( \Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+		} finally {
+			$_POST = $saved_post;
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Add a taxable -$10 fee to the order, saved, as a merchant adds a discount.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return int Fee item id.
+	 */
+	private function add_discount_fee( WC_Order $order ) {
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_name( 'Discount' );
+		$fee->set_amount( '-10' );
+		$fee->set_total( '-10' );
+		$fee->set_tax_status( 'taxable' );
+		$fee->set_tax_class( '' );
+		$order->add_item( $fee );
+		$order->save();
+		$this->forget_created_in_request();
+
+		return $fee->get_id();
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order asks TaxJar at the store, not at the customer's posted address.
+	 */
+	public function test_recalculate_local_pickup_order_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assertSame( 'Boulder', $this->requests[0]['to_city'] );
+		// 8%: A 0.80, B 1.60, shipping 0.80; 30 + 10 + 2.40 + 0.80.
+		$this->assertEqualsWithDelta( 0.80, $this->item_tax( $order, $fixture['a'] ), 0.001 );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001 );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order taxes its products and a discount fee at the same store rate.
+	 */
+	public function test_recalculate_local_pickup_order_taxes_products_and_fee_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$fee_id  = $this->add_discount_fee( $fixture['order'] );
+
+		$order = $this->admin_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		// WooCommerce taxes the fee at the store: -10 at 8%. The products are taxed there too.
+		$this->assertEqualsWithDelta( -0.80, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 0.80, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		// A 0.80 + B 1.60 - fee 0.80; shipping 0.80; 30 + 10 - 10 + 1.60 + 0.80.
+		$this->assert_order_tax( $order, 1.60, 0.80, 32.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on a delivery order still asks TaxJar at the address the form posted.
+	 */
+	public function test_recalculate_delivery_order_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assertSame( '1 Main St', $this->requests[0]['to_street'] );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate after changing the shipping method to local pickup in the form asks at the store.
+	 */
+	public function test_recalculate_with_method_changed_to_local_pickup_in_form_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'local_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', current( $order->get_shipping_methods() )->get_method_id(), 'core saved the posted method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate with a slashed local pickup method posted asks at the store, as core unslashes the method again and saves local pickup.
+	 */
+	public function test_recalculate_with_slashed_local_pickup_posted_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		// A hand-built request: the items string carries local%5C_pickup, which parse_str() reads as local\_pickup.
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'local\_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', current( $order->get_shipping_methods() )->get_method_id(), 'core saved the unslashed method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate after changing a local pickup line to delivery in the form asks at the posted address.
+	 */
+	public function test_recalculate_with_method_changed_to_delivery_in_form_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'flat_rate' ),
+				'shipping_method_title' => array( $shipping_id => 'Flat rate' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate with local pickup posted for a shipping line whose id the form did not post asks at the posted address, as core keeps the saved method.
+	 */
+	public function test_recalculate_with_pickup_posted_without_its_line_id_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+		$saved       = $fixture['order']->get_item( $shipping_id )->get_method_id();
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method'       => array( $shipping_id => 'local_pickup' ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertNotSame( 'local_pickup', $saved );
+		$this->assertSame( $saved, $order->get_item( $shipping_id )->get_method_id(), 'core kept the saved method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order with delivery posted for a shipping line whose id the form did not post asks at the store, as core keeps the saved method.
+	 */
+	public function test_recalculate_with_delivery_posted_without_its_line_id_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method'       => array( $shipping_id => 'flat_rate' ),
+				'shipping_method_title' => array( $shipping_id => 'Flat rate' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', $order->get_item( $shipping_id )->get_method_id(), 'core kept the saved method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order whose shipping line id is posted without a method asks at the posted address, as core saves the line with no method.
+	 */
+	public function test_recalculate_with_line_id_posted_without_its_method_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( '', $order->get_item( $shipping_id )->get_method_id(), 'core saved the line with no method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on a local pickup order whose method is posted as an array asks at the posted address, as core saves the line with no method.
+	 */
+	public function test_recalculate_with_method_posted_as_array_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => array( 'local_pickup' ) ),
+				'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+			)
+		);
+
+		$this->assertSame( '', $order->get_item( $shipping_id )->get_method_id(), 'core saved the line with no method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate with local pickup posted under a line id with trailing text asks at the store, as core saves it on the line with that numeric id.
+	 */
+	public function test_recalculate_with_pickup_posted_under_suffixed_line_id_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+		$posted_id   = $shipping_id . 'abc';
+
+		$order = $this->admin_recalculate(
+			$fixture['order'],
+			array(
+				'shipping_method_id'    => array( $posted_id ),
+				'shipping_method'       => array( $posted_id => 'local_pickup' ),
+				'shipping_method_title' => array( $posted_id => 'Pickup' ),
+				'shipping_cost'         => array( $posted_id => '10' ),
+			)
+		);
+
+		$this->assertSame( 'local_pickup', $order->get_item( $shipping_id )->get_method_id(), 'core saved the method on the numeric id' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox With base tax for local pickup turned off, Recalculate on a local pickup order asks at the posted address.
+	 */
+	public function test_recalculate_local_pickup_without_base_tax_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		add_filter( 'woocommerce_apply_base_tax_for_local_pickup', '__return_false' );
+
+		try {
+			$order = $this->admin_recalculate( $fixture['order'] );
+		} finally {
+			remove_filter( 'woocommerce_apply_base_tax_for_local_pickup', '__return_false' );
+		}
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox A method added to woocommerce_local_pickup_methods is taxed at the store on Recalculate.
+	 */
+	public function test_recalculate_filtered_local_pickup_method_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order( array( 'shipping_method' => 'curbside_pickup' ) );
+		$methods = static function ( $methods ) {
+			$methods[] = 'curbside_pickup';
+			return $methods;
+		};
+		add_filter( 'woocommerce_local_pickup_methods', $methods );
+
+		try {
+			$order = $this->admin_recalculate( $fixture['order'] );
+		} finally {
+			remove_filter( 'woocommerce_local_pickup_methods', $methods );
+		}
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox With taxes based on the store address, Recalculate asks at the store, not at the posted billing address.
+	 */
+	public function test_recalculate_with_tax_based_on_store_asks_at_store() {
+		$this->move_store_to_boulder();
+		update_option( 'woocommerce_tax_based_on', 'base' );
+		$fixture = $this->create_placed_order();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate on a REST-created local pickup order gives the tax the REST API gave it.
+	 */
+	public function test_recalculate_local_pickup_order_matches_rest() {
+		$this->move_store_to_boulder();
+		$rest = $this->rest_create(
+			array(
+				'billing'        => self::address(),
+				'shipping'       => self::address(),
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'local_pickup',
+						'method_title' => 'Pickup',
+						'total'        => '10.00',
+					),
+				),
+			)
+		);
+		$this->forget_created_in_request();
+		$by_item = array();
+		foreach ( $rest->get_items( array( 'line_item', 'shipping' ) ) as $item_id => $item ) {
+			$by_item[ $item_id ] = (float) $item->get_total_tax();
+		}
+
+		$order = $this->admin_recalculate( $rest );
+
+		foreach ( $by_item as $item_id => $tax ) {
+			$this->assertEqualsWithDelta( $tax, (float) $order->get_item( $item_id )->get_total_tax(), 0.001, 'item ' . $item_id );
+		}
+		$this->assertEqualsWithDelta( (float) $rest->get_cart_tax(), (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( (float) $rest->get_shipping_tax(), (float) $order->get_shipping_tax(), 0.001, 'shipping tax' );
+		$this->assertEqualsWithDelta( (float) $rest->get_total(), (float) $order->get_total(), 0.001, 'order total' );
+		// The REST answer itself, so the comparison is not two wrong answers agreeing.
+		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
+	}
+
+	/**
+	 * @testdox Recalculate on a paid local pickup order keeps the tax it was charged.
+	 */
+	public function test_recalculate_paid_local_pickup_order_keeps_charged_tax() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order(
+			array(
+				'shipping_method' => 'local_pickup',
+				'status'          => 'processing',
+			)
+		);
+		$fixture['order']->set_date_paid( time() );
+		$fixture['order']->save();
+
+		$order = $this->admin_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		$this->assertCount( 0, $this->requests );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+	}
+
+	/**
+	 * @testdox Recalculate on an order with a delivery line and a local pickup line asks at the store, as core taxes it there.
+	 */
+	public function test_recalculate_order_with_pickup_and_delivery_lines_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order();
+		$pickup  = new WC_Order_Item_Shipping();
+		$pickup->set_method_title( 'Pickup' );
+		$pickup->set_method_id( 'local_pickup' );
+		$pickup->set_total( '10' );
+		$fixture['order']->add_item( $pickup );
+		$fixture['order']->set_shipping_total( '20' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$order = $this->admin_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: A 0.80, B 1.60.
+		$this->assertEqualsWithDelta( 2.40, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+	}
+
+	/**
+	 * @testdox Saving the items of a local pickup order without Recalculate sends nothing to TaxJar, as nothing is taxed after it.
+	 */
+	public function test_saving_items_of_local_pickup_order_sends_no_request() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+
+		// The order screen's Save button posts the items form and no address.
+		$post       = array(
+			'order_id' => $fixture['order']->get_id(),
+			'items'    => '',
+		);
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test fixture; saved and restored.
+		$_POST      = wp_slash( $post );
+		try {
+			wc_save_order_items( $fixture['order']->get_id(), array() );
+		} finally {
+			$_POST = $saved_post;
+		}
+
+		$this->assertCount( 0, $this->requests );
+	}
+
+	/**
+	 * Delete an order line on the order screen with unsaved form edits, as WC_AJAX::remove_order_item() does.
+	 *
+	 * Posts the customer's address, as core's script does, saves the posted items,
+	 * deletes the line, then taxes the order at the posted address.
+	 *
+	 * @param int   $order_id Order id.
+	 * @param int   $item_id  Id of the line to delete.
+	 * @param array $items    Items form fields, as the order screen posts them.
+	 * @return WC_Order The order reloaded from the database.
+	 */
+	private function admin_delete_item( $order_id, $item_id, array $items ) {
+		$address = self::address();
+		$post    = array(
+			'action'         => 'woocommerce_remove_order_item',
+			'order_id'       => $order_id,
+			'order_item_ids' => (string) $item_id,
+			'country'        => $address['country'],
+			'state'          => $address['state'],
+			'postcode'       => $address['postcode'],
+			'city'           => $address['city'],
+			'street'         => $address['address_1'],
+			'items'          => http_build_query( $items ),
+		);
+
+		// WC_AJAX::remove_order_item(): save the posted items, delete the line, then tax at the posted address.
+		$remove = static function () use ( $order_id, $item_id, $items, $post ) {
+			wc_save_order_items( $order_id, $items );
+			wc_delete_order_item( $item_id );
+			$order = wc_get_order( $order_id );
+			$order->calculate_taxes(
+				array(
+					'country'  => $post['country'],
+					'state'    => $post['state'],
+					'postcode' => $post['postcode'],
+					'city'     => strtoupper( $post['city'] ),
+				)
+			);
+			$order->calculate_totals( false );
+		};
+		// Core's own handler checks a nonce and ends the request; it is stood in for by $remove.
+		$core_handler = array( 'WC_AJAX', 'remove_order_item' );
+		$core_removed = remove_action( 'wp_ajax_woocommerce_remove_order_item', $core_handler );
+		add_action( 'wp_ajax_woocommerce_remove_order_item', $remove, 1 );
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test fixture; saved and restored.
+		$_POST      = wp_slash( $post );
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			do_action( 'wp_ajax_woocommerce_remove_order_item' ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's AJAX action, fired as admin-ajax.php fires it.
+		} finally {
+			$_POST = $saved_post;
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_action( 'wp_ajax_woocommerce_remove_order_item', $remove, 1 );
+			if ( $core_removed ) {
+				add_action( 'wp_ajax_woocommerce_remove_order_item', $core_handler );
+			}
+		}
+
+		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * Items form fields for the order's one shipping line, unchanged, as the order screen posts them.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array
+	 */
+	private static function shipping_form_fields( WC_Order $order ) {
+		$shipping = current( $order->get_shipping_methods() );
+
+		return array(
+			'shipping_method_id'    => array( $shipping->get_id() ),
+			'shipping_method'       => array( $shipping->get_id() => $shipping->get_method_id() ),
+			'shipping_method_title' => array( $shipping->get_id() => $shipping->get_method_title() ),
+			'shipping_cost'         => array( $shipping->get_id() => $shipping->get_total() ),
+		);
+	}
+
+	/**
+	 * @testdox Deleting the local pickup line with unsaved form edits asks at the posted address, where core taxes the order after the delete.
+	 */
+	public function test_deleting_pickup_line_with_unsaved_edits_asks_at_posted_address() {
+		$this->move_store_to_boulder();
+		$fixture     = $this->create_placed_order( array( 'shipping_method' => 'local_pickup' ) );
+		$order_id    = $fixture['order']->get_id();
+		$shipping_id = array_keys( $fixture['order']->get_shipping_methods() )[0];
+		$items       = array(
+			'shipping_method_id'    => array( $shipping_id ),
+			'shipping_method'       => array( $shipping_id => 'local_pickup' ),
+			'shipping_method_title' => array( $shipping_id => 'Pickup' ),
+			'shipping_cost'         => array( $shipping_id => '10' ),
+		);
+
+		$order = $this->admin_delete_item( $order_id, $shipping_id, $items );
+
+		$this->assertCount( 0, $order->get_shipping_methods(), 'core deleted the line' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80202', $this->requests[0]['to_zip'], 'asked at the customer' );
+		// 6%: A 0.60, B 1.20; no shipping left.
+		$this->assert_order_tax( $order, 1.80, 0.0, 31.80 );
+	}
+
+	/**
+	 * Make the fixture's shipping line a Block checkout pickup at a location in Littleton, CO 80120.
+	 *
+	 * WooCommerce saves the chosen location's address on the line, and taxes the order there.
+	 *
+	 * @param WC_Order $order Fixture order.
+	 */
+	private function pick_up_in_littleton( WC_Order $order ) {
+		$shipping = current( $order->get_shipping_methods() );
+		$shipping->set_method_id( 'pickup_location' );
+		$shipping->set_method_title( 'Pickup' );
+		$shipping->update_meta_data(
+			'_pickup_location_address',
+			array(
+				'address_1' => '5 Pickup Rd',
+				'city'      => 'Littleton',
+				'state'     => 'CO',
+				'postcode'  => '80120',
+				'country'   => 'US',
+			)
+		);
+		$shipping->save();
+	}
+
+	/**
+	 * @testdox Recalculate on a Block checkout pickup order asks at the pickup location, where WooCommerce taxes its fee.
+	 */
+	public function test_recalculate_block_pickup_order_asks_at_pickup_location() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$fee_id = $this->add_discount_fee( wc_get_order( $fixture['order']->get_id() ) );
+
+		$order = $this->admin_recalculate( wc_get_order( $fixture['order']->get_id() ) );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80120', $this->requests[0]['to_zip'], 'asked at the pickup location' );
+		$this->assertSame( 'Littleton', $this->requests[0]['to_city'] );
+		// 2.9%: A 0.29, B 0.58, fee -0.29, shipping 0.29; 30 + 10 - 10 + 0.58 + 0.29.
+		$this->assertEqualsWithDelta( -0.29, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 0.29, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertEqualsWithDelta( 0.58, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assert_order_tax( $order, 0.58, 0.29, 30.87 );
+	}
+
+	/**
+	 * @testdox Recalculate on a Block checkout pickup order gives the tax the REST API gives the same order.
+	 */
+	public function test_recalculate_block_pickup_order_matches_rest() {
+		$this->move_store_to_boulder();
+		$rest = $this->rest_create(
+			array(
+				'billing'        => self::address(),
+				'shipping'       => self::address(),
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'pickup_location',
+						'method_title' => 'Pickup',
+						'total'        => '10.00',
+						'meta_data'    => array(
+							array(
+								'key'   => '_pickup_location_address',
+								'value' => array(
+									'address_1' => '5 Pickup Rd',
+									'city'      => 'Littleton',
+									'state'     => 'CO',
+									'postcode'  => '80120',
+									'country'   => 'US',
+								),
+							),
+						),
+					),
+				),
+			)
+		);
+		$this->forget_created_in_request();
+		$by_item = array();
+		foreach ( $rest->get_items( array( 'line_item', 'shipping' ) ) as $item_id => $item ) {
+			$by_item[ $item_id ] = (float) $item->get_total_tax();
+		}
+
+		$order = $this->admin_recalculate( $rest );
+
+		foreach ( $by_item as $item_id => $tax ) {
+			$this->assertEqualsWithDelta( $tax, (float) $order->get_item( $item_id )->get_total_tax(), 0.001, 'item ' . $item_id );
+		}
+		$this->assertEqualsWithDelta( (float) $rest->get_total(), (float) $order->get_total(), 0.001, 'order total' );
+		// The REST answer itself: 2.9% at the pickup location.
+		$this->assert_order_tax( $order, 0.87, 0.29, 41.16 );
+	}
+
+	/**
+	 * @testdox With taxes based on the store, deleting a Block checkout pickup line asks at the store, where core taxes the order after the delete.
+	 */
+	public function test_deleting_block_pickup_line_with_tax_based_on_store_asks_at_store() {
+		$this->move_store_to_boulder();
+		update_option( 'woocommerce_tax_based_on', 'base' );
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$order       = wc_get_order( $fixture['order']->get_id() );
+		$shipping_id = array_keys( $order->get_shipping_methods() )[0];
+
+		$order = $this->admin_delete_item( $order->get_id(), $shipping_id, self::shipping_form_fields( $order ) );
+
+		$this->assertCount( 0, $order->get_shipping_methods(), 'core deleted the line' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: A 0.80, B 1.60; no shipping left.
+		$this->assert_order_tax( $order, 2.40, 0.0, 32.40 );
+	}
+
+	/**
+	 * @testdox With taxes based on the store, Recalculate after changing a Block checkout pickup line to delivery in the form asks at the store, not at the old pickup location.
+	 */
+	public function test_recalculate_with_block_pickup_changed_to_delivery_in_form_asks_at_store() {
+		$this->move_store_to_boulder();
+		update_option( 'woocommerce_tax_based_on', 'base' );
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$fee_id      = $this->add_discount_fee( wc_get_order( $fixture['order']->get_id() ) );
+		$order       = wc_get_order( $fixture['order']->get_id() );
+		$shipping_id = array_keys( $order->get_shipping_methods() )[0];
+		$items       = self::shipping_form_fields( $order );
+
+		$items['shipping_method'][ $shipping_id ] = 'flat_rate';
+
+		$order = $this->admin_recalculate( $order, $items );
+
+		$this->assertSame( 'flat_rate', $order->get_item( $shipping_id )->get_method_id(), 'core saved the posted method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: A 0.80, B 1.60, fee -0.80, shipping 0.80; 30 + 10 - 10 + 1.60 + 0.80.
+		$this->assertEqualsWithDelta( -0.80, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 0.80, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assert_order_tax( $order, 1.60, 0.80, 32.40 );
+	}
+
+	/**
+	 * @testdox Deleting a product line after changing a Block checkout pickup line to delivery in the form, with a local pickup line left, asks at the store, where core taxes the fee.
+	 */
+	public function test_deleting_product_with_block_pickup_changed_to_delivery_in_form_asks_at_store() {
+		$this->move_store_to_boulder();
+		$fixture = $this->create_placed_order();
+		$this->pick_up_in_littleton( $fixture['order'] );
+		$order  = wc_get_order( $fixture['order']->get_id() );
+		$pickup = new WC_Order_Item_Shipping();
+		$pickup->set_method_title( 'Local pickup' );
+		$pickup->set_method_id( 'local_pickup' );
+		$pickup->set_total( '0' );
+		$order->add_item( $pickup );
+		$order->save();
+		$fee_id    = $this->add_discount_fee( wc_get_order( $order->get_id() ) );
+		$order     = wc_get_order( $order->get_id() );
+		$block_id  = array_keys( $order->get_shipping_methods() )[0];
+		$pickup_id = $pickup->get_id();
+		$items     = array(
+			'shipping_method_id'    => array( $block_id, $pickup_id ),
+			'shipping_method'       => array(
+				$block_id  => 'flat_rate',
+				$pickup_id => 'local_pickup',
+			),
+			'shipping_method_title' => array(
+				$block_id  => 'Pickup',
+				$pickup_id => 'Local pickup',
+			),
+			'shipping_cost'         => array(
+				$block_id  => '10',
+				$pickup_id => '0',
+			),
+		);
+
+		$order = $this->admin_delete_item( $order->get_id(), $fixture['a'], $items );
+
+		$this->assertFalse( $order->get_item( $fixture['a'] ), 'core deleted the line' );
+		$this->assertSame( 'flat_rate', $order->get_item( $block_id )->get_method_id(), 'core saved the posted method' );
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( '80301', $this->requests[0]['to_zip'], 'asked at the store' );
+		// 8%: B 1.60, fee -0.80, shipping 0.80; 20 - 10 + 10 + 0.80 + 0.80.
+		$this->assertEqualsWithDelta( -0.80, $this->item_tax( $order, $fee_id ), 0.001, 'fee' );
+		$this->assertEqualsWithDelta( 1.60, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assert_order_tax( $order, 0.80, 0.80, 21.60 );
+	}
+
 	/**
 	 * @testdox A woocommerce_order_get_tax_location filter decides where the order is taxed, as in core.
 	 */
@@ -1232,9 +2466,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The item hook runs again only for items whose tax was set here, not for unchanged ones.
+	 * @testdox After a lookup, the item hook runs once more for each item re-taxed from the answer.
 	 */
-	public function test_item_tax_hook_runs_again_only_for_retaxed_items() {
+	public function test_item_hook_runs_again_for_items_retaxed_from_a_lookup() {
 		$fixture        = $this->rest_create_with_exempt_b();
 		$this->requests = array();
 		$this->forget_created_in_request();
@@ -1263,18 +2497,21 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			remove_action( 'woocommerce_order_item_after_calculate_taxes', $spy, 30 );
 		}
 
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$counts = array_count_values( $runs );
-		$this->assertSame( 1, $counts[ $fixture['a'] ], 'A did not change: only WooCommerce ran the hook' );
+		$this->assertSame( 2, $counts[ $fixture['a'] ], 'A was re-taxed from the answer: the hook ran again on that tax' );
 		$this->assertSame( 2, $counts[ $fixture['b'] ], 'B was re-taxed: the hook ran again on that tax' );
 	}
 
 	/**
-	 * @testdox A changed item re-taxed at the order's recorded rate goes through the other plugin's hook too.
+	 * @testdox A changed item re-taxed at the order's recorded rate, when TaxJar doesn't answer, goes through the other plugin's hook too.
 	 */
 	public function test_reapplied_rate_goes_through_other_plugin() {
 		$fixture                 = $this->create_placed_order();
 		$this->exempt_product_id = $fixture['order']->get_item( $fixture['b'] )->get_product_id();
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'exempt_product_b' ), 20 );
+		// TaxJar doesn't answer, so the order's recorded rate is re-applied.
+		$this->taxjar_down = true;
 
 		$order = $this->rest_update(
 			$fixture['order']->get_id(),
@@ -1290,7 +2527,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 			)
 		);
 
-		$this->assertCount( 0, $this->requests );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
 		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['b'] ), 0.001, 'the plugin zeroed the re-applied tax' );
 		// A keeps 0.60 at the recorded 6%; shipping 0.60.
 		$this->assert_order_tax( $order, 0.60, 0.60, 61.20 );
@@ -1606,7 +2843,233 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
 		$this->assertStringContainsString( 'could not be calculated', $notes[0] );
-		$this->assertStringContainsString( 'the tax service did not answer', $notes[0] );
+		$this->assertStringContainsString( 'the sales tax service did not answer', $notes[0] );
+	}
+
+	/**
+	 * An order that can't be edited and was charged no tax: A ($10), B ($20) and $10
+	 * shipping in Denver, $40 in all, processing. The rate table has a 6% Colorado row,
+	 * as TaxJar writes from other orders, so WooCommerce's own calculation would add tax.
+	 *
+	 * @return array{order: WC_Order, a: int, b: int}
+	 */
+	private function create_untaxed_placed_order() {
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$order = wc_create_order();
+		$order->set_address( self::address(), 'billing' );
+		$order->set_address( self::address(), 'shipping' );
+		$a_id = $order->add_product( $this->create_product( '10' ), 1 );
+		$b_id = $order->add_product( $this->create_product( '20' ), 1 );
+
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_title( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '10' );
+		$order->add_item( $shipping );
+
+		$order->set_shipping_total( '10' );
+		$order->set_total( 40 );
+		$order->set_status( 'processing' );
+		$order->save();
+		$this->forget_created_in_request();
+
+		$this->assert_order_tax( wc_get_order( $order->get_id() ), 0.0, 0.0, 40.00 );
+
+		return array(
+			'order' => $order,
+			'a'     => $a_id,
+			'b'     => $b_id,
+		);
+	}
+
+	/**
+	 * @testdox On an untaxed paid order, a tax class and address change keeps no tax without a lookup, with one address note.
+	 */
+	public function test_address_and_class_change_keeps_no_tax_on_untaxed_locked_order() {
+		$fixture           = $this->create_untaxed_placed_order();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'shipping'   => self::address( '80301', 'Boulder' ),
+				'line_items' => array(
+					array(
+						'id'        => $fixture['a'],
+						'tax_class' => 'reduced-rate',
+					),
+				),
+			)
+		);
+
+		// A paid order is not looked up. Without the guard, the CO row gives B $1.20 and shipping $0.60.
+		$this->assertCount( 0, $this->requests );
+		$this->assertSame( 'reduced-rate', $order->get_item( $fixture['a'] )->get_tax_class() );
+		$this->assert_order_tax( $order, 0.0, 0.0, 40.00 );
+		$this->assertCount( 0, $order->get_taxes() );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( "This order's shipping address changed after its tax was charged.", $notes[0] );
+		$this->assertStringContainsString( 'tax class changed from Standard to Reduced rate.', $notes[0] );
+		$this->assertStringContainsString( 'The tax for the new address was not calculated.', $notes[0] );
+	}
+
+	/**
+	 * @testdox On an untaxed paid order, a line added is left untaxed like the rest, without a lookup.
+	 */
+	public function test_added_line_stays_untaxed_on_untaxed_locked_order() {
+		$fixture           = $this->create_untaxed_placed_order();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '5' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		// A paid order is not looked up. Without the guard, the CO row gives 6% of $35 and of $10 shipping.
+		$this->assertCount( 0, $this->requests );
+		$this->assert_order_tax( $order, 0.0, 0.0, 45.00 );
+		foreach ( $order->get_items() as $item_id => $item ) {
+			$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $item_id ), 0.001, $item->get_name() );
+		}
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'This order changed after its tax was charged.', $notes[0] );
+		$this->assertStringContainsString( 'added.', $notes[0] );
+	}
+
+	/**
+	 * @testdox An order created as paid in this request, whose lookup fails, gets WooCommerce's own result, as before.
+	 */
+	public function test_failed_lookup_on_new_paid_order_keeps_woocommerce_result() {
+		$this->create_untaxed_placed_order();
+		$this->taxjar_down = true;
+
+		$order = wc_create_order( array( 'status' => 'processing' ) );
+		$order->set_address( self::address( '80301', 'Boulder' ), 'billing' );
+		$order->set_address( self::address( '80301', 'Boulder' ), 'shipping' );
+		$order->add_product( $this->create_product( '10' ), 1 );
+		$order->add_product( $this->create_product( '20' ), 1 );
+		$order->calculate_totals();
+
+		// The CO row: 6% of $30. It charged nothing before, so there is no "no tax" to keep.
+		$this->assertCount( 1, $this->requests );
+		$this->assert_order_tax( wc_get_order( $order->get_id() ), 1.80, 0.0, 31.80 );
+	}
+
+	/**
+	 * The tax hooks fire from WC_Abstract_Order, so a refund can reach them. A refund has
+	 * no is_editable(), address or get_address(), so the hooks must leave it alone.
+	 * WooCommerce's own calculate_taxes() can't run on a refund (it reads the refund's
+	 * address), so the hook is fired directly, with and without AJAX.
+	 *
+	 * @testdox The tax hooks leave a refund alone instead of failing on it.
+	 */
+	public function test_tax_hooks_leave_refund_alone() {
+		$fixture = $this->create_placed_order();
+		$refund  = wc_create_refund(
+			array(
+				'order_id' => $fixture['order']->get_id(),
+				'amount'   => 5,
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund );
+
+		do_action( 'woocommerce_order_before_calculate_taxes', array(), $refund );
+
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			do_action( 'woocommerce_order_before_calculate_taxes', array(), $refund );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		// The restore half, which WooCommerce fires from calculate_totals().
+		do_action( 'woocommerce_order_after_calculate_totals', true, $refund );
+
+		$this->assertEqualsWithDelta( -5.0, (float) wc_get_order( $refund->get_id() )->get_total(), 0.001 );
+		$this->assertSame( array(), $this->tax_notes( $fixture['order'] ) );
+	}
+
+	/**
+	 * @testdox A tax calculation that isn't preserved drops the snapshot an admin save took for a paid order.
+	 */
+	public function test_rejected_calculation_drops_pre_save_snapshot() {
+		$fixture  = $this->create_placed_order( array( 'status' => 'processing' ) );
+		$order_id = $fixture['order']->get_id();
+		$property = new ReflectionProperty( $this->integration, 'pre_save_tax_snapshots' );
+		$property->setAccessible( true );
+
+		$this->integration->calculate_backend_totals( $order_id );
+		$this->assertArrayHasKey( $order_id, $property->getValue( $this->integration ), 'the admin save took a snapshot' );
+
+		// A VAT-exempt order isn't preserved.
+		add_filter( 'woocommerce_order_is_vat_exempt', '__return_true' );
+		wc_get_order( $order_id )->calculate_taxes();
+
+		$this->assertArrayNotHasKey( $order_id, $property->getValue( $this->integration ) );
+	}
+
+	/**
+	 * @testdox A Store API checkout draft is not locked: WooCommerce's own tax stands when nothing is looked up.
+	 */
+	public function test_store_api_checkout_draft_keeps_woocommerce_tax() {
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		// The draft as the Store API created it in an earlier request: an address, no tax lines yet.
+		$order = wc_create_order( array( 'status' => 'checkout-draft' ) );
+		$order->set_address( self::address(), 'billing' );
+		$order->set_address( self::address(), 'shipping' );
+		$order->add_product( $this->create_product( '100' ), 1 );
+		$order->set_total( 100 );
+		$order->save();
+		$this->forget_created_in_request();
+		$this->assertFalse( $order->is_editable(), 'WooCommerce does not count a checkout draft as editable' );
+
+		// The Store API syncs the draft from the cart; with no TaxJar answer, WooCommerce's rates apply.
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+		try {
+			$order = wc_get_order( $order->get_id() );
+			$order->calculate_totals( true );
+		} finally {
+			unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		}
+
+		// Treating the draft as locked would keep it at the no tax it started with: $100, not $106.
+		$this->assert_order_tax( wc_get_order( $order->get_id() ), 6.00, 0.0, 106.00 );
+		$this->assertCount( 0, $this->requests );
 	}
 
 	/**
@@ -2026,5 +3489,1922 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assertStringContainsString( 'could not be calculated', $notes[0] );
 		$this->assertStringContainsString( 'state or ZIP code that is not valid', $notes[0] );
 		$this->assertStringNotContainsString( 'tax service', $notes[0] );
+	}
+
+	// -------------------------------------------------------------------------
+	// Items TaxJar does not tax get no tax line
+	// -------------------------------------------------------------------------
+
+	/**
+	 * A REST order TaxJar taxed none of, with A ($10), B ($20) and $10 shipping.
+	 *
+	 * @return array{order: WC_Order, a: int, b: int}
+	 */
+	private function rest_create_untaxed() {
+		$this->taxes_nothing = true;
+		$order               = $this->rest_create();
+		$this->taxes_nothing = false;
+
+		$ids = array_keys( $order->get_items() );
+		$this->forget_created_in_request();
+
+		return array(
+			'order' => $order,
+			'a'     => $ids[0],
+			'b'     => $ids[1],
+		);
+	}
+
+	/**
+	 * @testdox A new REST order TaxJar taxed none of has no tax lines, and records that no tax was charged.
+	 */
+	public function test_rest_created_order_taxjar_taxed_none_of_has_no_tax_lines() {
+		$order = $this->rest_create_untaxed()['order'];
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 40.00 );
+		$this->assertSame( array(), $order->get_taxes(), 'Tax lines' );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'No tax charged' );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox An amount change on an order TaxJar taxed none of, not locked yet, asks TaxJar again, and the order stays at no tax while TaxJar still taxes none of it.
+	 */
+	public function test_edit_of_an_order_taxjar_taxed_none_of_asks_taxjar_again() {
+		$fixture        = $this->rest_create_untaxed();
+		$this->requests = array();
+
+		// A merchant's Colorado row, so WooCommerce's own calculation would add tax.
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 3,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$this->taxes_nothing = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['b'],
+						'subtotal' => '300.00',
+						'total'    => '300.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// TaxJar still taxes none of it.
+		$this->assert_order_tax( $order, 0.0, 0.0, 320.00 );
+		$this->assertSame( array(), $order->get_taxes(), 'Tax lines' );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Without the record, the same edit asks TaxJar, as for a new order.
+	 */
+	public function test_edit_of_an_untaxed_order_without_the_record_is_looked_up() {
+		$fixture = $this->rest_create_untaxed();
+		$fixture['order']->delete_meta_data( '_wc_connect_taxjar_no_tax_charged' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['b'],
+						'subtotal' => '300.00',
+						'total'    => '300.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8%: A 0.80, B 24.00, shipping 0.80.
+		$this->assert_order_tax( $order, 24.80, 0.80, 345.60 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+	}
+
+	/**
+	 * @testdox An address change on an order TaxJar taxed none of asks TaxJar again, and the record goes once the order has tax.
+	 */
+	public function test_address_change_of_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture        = $this->rest_create_untaxed();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array( 'shipping' => self::address( '80202', 'Denver' ) )
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked for the new address' );
+		// Denver 6%: A 0.60, B 1.20, shipping 0.60.
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+	}
+
+	/**
+	 * @testdox A REST order whose second line TaxJar does not tax at the state rate gives that line no state tax.
+	 */
+	public function test_rest_line_taxjar_does_not_tax_at_a_rate_gets_no_tax_under_it() {
+		$this->state_threshold = true;
+		$order                 = $this->rest_create();
+
+		$ids   = array_keys( $order->get_items() );
+		$rates = array();
+		foreach ( $order->get_taxes() as $tax ) {
+			$rates[ $tax->get_rate_id() ] = $tax->get_label();
+		}
+		$state = array_search( 'State Tax', $rates, true );
+		$this->assertNotFalse( $state, 'The order has a state tax line: ' . wp_json_encode( $rates ) );
+
+		$a_taxes = $order->get_item( $ids[0] )->get_taxes()['total'];
+		$b_taxes = $order->get_item( $ids[1] )->get_taxes()['total'];
+		$this->assertArrayHasKey( $state, $a_taxes, 'A ($10) pays state tax' );
+		$this->assertArrayNotHasKey( $state, $b_taxes, 'B ($20) has no state tax' );
+		$this->assertCount( 1, $b_taxes, 'B pays city tax only' );
+	}
+
+	/**
+	 * @testdox A fee on a REST order TaxJar taxed none of gets no tax, and no note says it was left untaxed.
+	 */
+	public function test_fee_on_a_rest_order_taxjar_taxed_none_of_gets_no_tax() {
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+
+		$this->taxes_nothing = true;
+		$order               = $this->rest_create(
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Gift wrap',
+						'total'      => '5.00',
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$this->assert_order_tax( $order, 0.0, 0.0, 45.00 );
+		$this->assertSame( array(), $order->get_taxes(), 'Tax lines' );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox A fee on a REST order whose first line is discounted to $0 is taxed at the rates TaxJar answered for that line, as before.
+	 */
+	public function test_fee_beside_a_first_line_discounted_to_zero_keeps_its_tax() {
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '20' )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '20.00',
+						'total'      => '0.00',
+					),
+					array(
+						'product_id' => $this->create_product( '10' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'fee_lines'  => array(
+					array(
+						'name'       => 'Gift wrap',
+						'total'      => '5.00',
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$fee = array_values( $order->get_fees() )[0];
+		$this->assertSame( array(), $order->get_item( $ids[0] )->get_taxes()['total'], 'The line discounted to $0' );
+		$this->assertEqualsWithDelta( 0.40, array_sum( array_map( 'floatval', $fee->get_taxes()['total'] ) ), 0.001, 'The fee, at 8%' );
+		// Boulder 8% on the $10 line and the $5 fee, rounded per rate (state 0.435, city
+		// 0.765); shipping 0.80.
+		$this->assert_order_tax( $order, 1.21, 0.80, 27.01 );
+	}
+
+	/**
+	 * @testdox A REST line discounted to $0 gets no tax: TaxJar answers it at the full rate with nothing taxable.
+	 */
+	public function test_rest_line_discounted_to_zero_gets_no_tax() {
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '10' )->get_id(),
+						'quantity'   => 1,
+					),
+					array(
+						'product_id' => $this->create_product( '20' )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '20.00',
+						'total'      => '0.00',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->assertCount( 2, $order->get_item( $ids[0] )->get_taxes()['total'], 'The $10 line pays state and city tax' );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The line discounted to $0' );
+		// Boulder 8%: $10 0.80, shipping 0.80.
+		$this->assert_order_tax( $order, 0.80, 0.80, 21.60 );
+	}
+
+	/**
+	 * @testdox A REST order whose only line is $0, with no shipping, has no tax lines: TaxJar has nothing to be asked about, and the line's tax is $0 at any rate.
+	 */
+	public function test_rest_order_of_only_a_zero_line_gets_no_tax_lines() {
+		// An earlier Boulder order wrote the rate rows WooCommerce would tax the line from.
+		$this->rest_create();
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '0.00',
+						'total'      => '0.00',
+					),
+				),
+				'shipping_lines' => array(),
+			)
+		);
+
+		$line_id = array_keys( $order->get_items() )[0];
+		$this->assertCount( 0, $this->requests, 'Nothing to ask TaxJar about' );
+		$this->assertSame( array(), $order->get_item( $line_id )->get_taxes()['total'], 'The $0 line' );
+		$this->assertSame( array(), $order->get_taxes(), 'Tax lines' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 0.0 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar did not answer for it' );
+		$this->forget_created_in_request();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $line_id,
+						'subtotal' => '100.00',
+						'total'    => '100.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'Priced later, it is asked about' );
+		// Boulder 8% on $100.
+		$this->assert_order_tax( $order, 8.00, 0.0, 108.00 );
+	}
+
+	/**
+	 * A REST order of two items TaxJar does not tax (Zero rate, sent as exempt), $10 and
+	 * $20, with no shipping: TaxJar taxed none of it.
+	 *
+	 * @return array{order: WC_Order, a: int, b: int}
+	 */
+	private function rest_create_exempt_without_shipping() {
+		$a = $this->create_product( '10' );
+		$b = $this->create_product( '20' );
+		foreach ( array( $a, $b ) as $product ) {
+			$product->set_tax_class( 'zero-rate' );
+			$product->save();
+		}
+
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $a->get_id(),
+						'quantity'   => 1,
+					),
+					array(
+						'product_id' => $b->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'shipping_lines' => array(),
+			)
+		);
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it' );
+
+		$ids = array_keys( $order->get_items() );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		return array(
+			'order' => $order,
+			'a'     => $ids[0],
+			'b'     => $ids[1],
+		);
+	}
+
+	/**
+	 * @testdox A taxable item added to an order TaxJar taxed none of asks TaxJar, as on an order with no tax yet.
+	 */
+	public function test_taxable_item_added_to_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on the $100 item; the Zero rate items stay untaxed.
+		$this->assert_order_tax( $order, 8.00, 0.0, 138.00 );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+	}
+
+	/**
+	 * @testdox An item moved to a taxed class on an order TaxJar taxed none of asks TaxJar.
+	 */
+	public function test_item_reclassed_on_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'        => $fixture['b'],
+						'tax_class' => '',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on B ($20); A stays in Zero rate.
+		$this->assert_order_tax( $order, 1.60, 0.0, 31.60 );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+	}
+
+	/**
+	 * @testdox A line TaxJar answered at $0, set back to $100, asks TaxJar: its $0 answer said nothing about its tax.
+	 */
+	public function test_line_answered_at_zero_and_set_back_is_looked_up() {
+		// As at a checkout with a 100% coupon: TaxJar answers the line at $0.
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '100.00',
+						'total'      => '0.00',
+					),
+				),
+				'shipping_lines' => array(),
+			)
+		);
+
+		$line_id = array_keys( $order->get_items() )[0];
+		$this->assert_order_tax( $order, 0.0, 0.0, 0.0 );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it' );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $line_id,
+						'subtotal' => '100.00',
+						'total'    => '100.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on $100.
+		$this->assert_order_tax( $order, 8.00, 0.0, 108.00 );
+	}
+
+	/**
+	 * @testdox When TaxJar does not answer for a line answered at $0 beside a taxed line and set back to $100, the line is taxed at the rates of the taxed line, and the note says so.
+	 */
+	public function test_failed_lookup_for_a_line_beside_a_taxed_line_and_set_back_takes_its_class_rates() {
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+					// As at a checkout with a 100% coupon on this line: TaxJar answers it at $0.
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '100.00',
+						'total'      => '0.00',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The $0 line has no tax' );
+		// Boulder 8%: $100 8.00, $10 shipping 0.80.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$this->forget_created_in_request();
+		$this->requests    = array();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $ids[1],
+						'subtotal' => '100.00',
+						'total'    => '100.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// 8% of each $100 line, and of $10 shipping.
+		$this->assert_order_tax( $order, 16.00, 0.80, 226.80 );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $ids[1] ), 0.001, 'The line set back' );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'the tax service did not answer', $notes[0] );
+		$this->assertStringContainsString( 'Tax updated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox A line discounted to $0 beside a line of $other in its tax class, set back to $amount, asks TaxJar: the other line's rates are not its rates.
+	 *
+	 * TaxJar exempts lines of $20 or more from the state rate here, as New York exempts
+	 * clothing under $110 from its state rate. Each line's rates depend on its own
+	 * amount, so the other line's rates say nothing about the line set back.
+	 *
+	 * @testWith ["100", "10", 5.10, 0.80, 2]
+	 *           ["10", "100", 0.80, 5.10, 1]
+	 *
+	 * @param string $other      Price of the other line.
+	 * @param string $amount     Amount the $0 line is set back to.
+	 * @param float  $other_tax  Tax on the other line: 8% under $20, the 5.1% city rate from $20.
+	 * @param float  $line_tax   Tax on the line set back, by the same rule.
+	 * @param int    $line_rates Number of rates the line set back is taxed at.
+	 */
+	public function test_line_discounted_to_zero_beside_a_line_with_other_rates_and_set_back_is_looked_up( $other, $amount, $other_tax, $line_tax, $line_rates ) {
+		$this->state_threshold = true;
+
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( $other )->get_id(),
+						'quantity'   => 1,
+					),
+					// As at a checkout with a 100% coupon on this line: TaxJar answers it at $0.
+					array(
+						'product_id' => $this->create_product( $amount )->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => $amount,
+						'total'      => '0.00',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The $0 line has no tax' );
+		$this->assertEqualsWithDelta( $other_tax, $this->item_tax( $order, $ids[0] ), 0.001, 'The other line' );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $ids[1],
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assertEqualsWithDelta( $line_tax, $this->item_tax( $order, $ids[1] ), 0.001, 'The line set back' );
+		$this->assertCount( $line_rates, array_filter( $order->get_item( $ids[1] )->get_taxes()['total'] ), 'The rates of the line set back' );
+		$this->assertEqualsWithDelta( $other_tax, $this->item_tax( $order, $ids[0] ), 0.001, 'The other line' );
+		// Boulder: the two lines as above, and $10 shipping at 8%.
+		$this->assert_order_tax( $order, 5.90, 0.80, 126.70 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox A line created at $0 over REST beside a taxed line ($shape), priced at $100 later, asks TaxJar and is taxed at its answer, with a note.
+	 *
+	 * A line with no price is not sent to TaxJar, so it has no rates of its own.
+	 *
+	 * @testWith ["a priced product sent with no amount"]
+	 *           ["a free product"]
+	 *
+	 * @param string $shape How the line is $0.
+	 */
+	public function test_line_created_at_zero_beside_a_taxed_line_and_priced_later_is_looked_up( $shape ) {
+		$zero_line = 'a free product' === $shape
+			? array(
+				'product_id' => $this->create_product( '0' )->get_id(),
+				'quantity'   => 1,
+			)
+			: array(
+				'product_id' => $this->create_product( '100' )->get_id(),
+				'quantity'   => 1,
+				'subtotal'   => '0.00',
+				'total'      => '0.00',
+			);
+
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+					$zero_line,
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The $0 line has no tax' );
+		// Boulder 8%: $100 8.00, $10 shipping 0.80.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $ids[1],
+						'subtotal' => '100.00',
+						'total'    => '100.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on each $100 line, and on $10 shipping.
+		$this->assert_order_tax( $order, 16.00, 0.80, 226.80 );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $ids[1] ), 0.001, 'The line priced later' );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+	}
+
+	/**
+	 * @testdox A line discounted to $0, alone in its tax class, that is still $0 after an edit gets no tax and no note.
+	 */
+	public function test_line_still_at_zero_after_an_edit_gets_no_note() {
+		$reduced = $this->create_product( '100' );
+		$reduced->set_tax_class( 'reduced-rate' );
+		$reduced->save();
+
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+					array(
+						'product_id' => $reduced->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '100.00',
+						'total'      => '0.00',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $ids[1],
+						'subtotal' => '200.00',
+						'total'    => '0.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'The edit changed the line: TaxJar is asked' );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The line still at $0' );
+		// Boulder 8% on the $100 line and $10 shipping, as before the edit.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * Create over REST an order with a $100 Standard line and a $100 Reduced rate line
+	 * TaxJar answers at $0, as at a checkout with a 100% coupon on it. The Reduced rate
+	 * line is the only one in its tax class, so its class has no rates on the order.
+	 *
+	 * @return array{order: WC_Order, standard: int, reduced: int}
+	 */
+	private function rest_create_with_a_reduced_line_at_zero() {
+		$reduced = $this->create_product( '100' );
+		$reduced->set_name( 'Reduced Product' );
+		$reduced->set_tax_class( 'reduced-rate' );
+		$reduced->save();
+
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+					array(
+						'product_id' => $reduced->get_id(),
+						'quantity'   => 1,
+						'subtotal'   => '100.00',
+						'total'      => '0.00',
+					),
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_items() );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The $0 line has no tax' );
+		// Boulder 8%: $100 8.00, $10 shipping 0.80.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		return array(
+			'order'    => $order,
+			'standard' => $ids[0],
+			'reduced'  => $ids[1],
+		);
+	}
+
+	/**
+	 * Set an order's line to $100 over REST.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line.
+	 * @return WC_Order
+	 */
+	private function rest_set_line_to_100( WC_Order $order, $item_id ) {
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'subtotal' => '100.00',
+						'total'    => '100.00',
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * @testdox A line discounted to $0, alone in its tax class, set back to $100 on an unpaid order, asks TaxJar and is taxed at its class's rates.
+	 *
+	 * Its class has no rates on the order to take: the other line is in another class.
+	 */
+	public function test_line_discounted_to_zero_alone_in_its_class_and_set_back_is_looked_up() {
+		$fixture = $this->rest_create_with_a_reduced_line_at_zero();
+
+		$order = $this->rest_set_line_to_100( $fixture['order'], $fixture['reduced'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on each $100 line, and on $10 shipping.
+		$this->assert_order_tax( $order, 16.00, 0.80, 226.80 );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $fixture['reduced'] ), 0.001, 'The line set back' );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $fixture['standard'] ), 0.001, 'The Standard line' );
+
+		$rate_ids = array_keys( array_filter( $order->get_item( $fixture['reduced'] )->get_taxes()['total'] ) );
+		$this->assertCount( 2, $rate_ids, 'State and city' );
+		foreach ( $rate_ids as $rate_id ) {
+			$this->assertSame( 'reduced-rate', WC_Tax::_get_tax_rate( $rate_id )['tax_rate_class'], 'A rate of its own class' );
+		}
+
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox When TaxJar does not answer for a line discounted to $0, alone in its tax class and set back, the order keeps its tax, and the note says so.
+	 */
+	public function test_failed_lookup_for_a_line_alone_in_its_class_and_set_back_keeps_the_tax() {
+		$fixture           = $this->rest_create_with_a_reduced_line_at_zero();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_set_line_to_100( $fixture['order'], $fixture['reduced'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['reduced'] )->get_taxes()['total'], 'The line set back' );
+		// The Standard line and shipping keep their tax.
+		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'the tax service did not answer', $notes[0] );
+		$this->assertStringContainsString( 'No tax was added for Reduced Product', $notes[0] );
+		$this->assertStringNotContainsString( 'new address', $notes[0] );
+	}
+
+	/**
+	 * @testdox A line discounted to $0, alone in its tax class, set back to $100 on a paid order, does not ask TaxJar: the order keeps the tax it was charged.
+	 */
+	public function test_line_alone_in_its_class_set_back_on_a_paid_order_is_not_looked_up() {
+		$fixture = $this->rest_create_with_a_reduced_line_at_zero();
+		$fixture['order']->set_status( 'processing' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_set_line_to_100( $fixture['order'], $fixture['reduced'] );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['reduced'] )->get_taxes()['total'], 'The line set back' );
+		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
+		$this->assertCount( 1, $this->locked_order_notes( $order ), 'The locked order note' );
+	}
+
+	/**
+	 * @testdox A line discounted to $0, alone in its tax class, set back on an order with refunded tax does not ask TaxJar: the refunds are recorded against the order's rates.
+	 */
+	public function test_line_alone_in_its_class_set_back_on_an_order_with_refunded_tax_is_not_looked_up() {
+		$fixture  = $this->rest_create_with_a_reduced_line_at_zero();
+		$rate_ids = array_keys( array_filter( $fixture['order']->get_item( $fixture['standard'] )->get_taxes()['total'] ) );
+		wc_create_refund(
+			array(
+				'order_id'   => $fixture['order']->get_id(),
+				'amount'     => 1.00,
+				'line_items' => array(
+					$fixture['standard'] => array(
+						'qty'          => 0,
+						'refund_total' => 0,
+						'refund_tax'   => array( $rate_ids[0] => 1.00 ),
+					),
+				),
+			)
+		);
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_set_line_to_100( wc_get_order( $fixture['order']->get_id() ), $fixture['reduced'] );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['reduced'] )->get_taxes()['total'], 'The line set back' );
+		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
+		$notes = $this->tax_notes( $order );
+		$this->assertStringContainsString( 'No tax was added for Reduced Product', $notes[0] );
+		$this->assertStringNotContainsString( 'new address', $notes[0] );
+	}
+
+	/**
+	 * @testdox A line TaxJar answered as exempt, alone in its tax class, whose amount changes asks TaxJar, and stays exempt while TaxJar says so.
+	 */
+	public function test_exempt_line_alone_in_its_class_with_a_new_amount_is_looked_up() {
+		$created = WC_Tax::create_tax_class( 'Exempt 99999' );
+		$this->assertIsArray( $created );
+
+		try {
+			$exempt = $this->create_product( '20' );
+			$exempt->set_tax_class( $created['slug'] );
+			$exempt->save();
+
+			$order = $this->rest_create(
+				array(
+					'line_items' => array(
+						array(
+							'product_id' => $this->create_product( '100' )->get_id(),
+							'quantity'   => 1,
+						),
+						array(
+							'product_id' => $exempt->get_id(),
+							'quantity'   => 1,
+						),
+					),
+				)
+			);
+
+			$ids = array_keys( $order->get_items() );
+			$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'TaxJar answered the line at 0%' );
+			$this->forget_created_in_request();
+			$this->requests = array();
+
+			$order = $this->rest_update(
+				$order->get_id(),
+				array(
+					'line_items' => array(
+						array(
+							'id'       => $ids[1],
+							'quantity' => 2,
+							'subtotal' => '40.00',
+							'total'    => '40.00',
+						),
+					),
+				)
+			);
+
+			$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+			$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The exempt line' );
+			// Boulder 8% on the $100 line and $10 shipping, as before the edit.
+			$this->assert_order_tax( $order, 8.00, 0.80, 158.80 );
+		} finally {
+			WC_Tax::delete_tax_class_by( 'slug', $created['slug'] );
+		}
+	}
+
+	/**
+	 * @testdox A $0 fee set to $5 over REST asks TaxJar (answered from the cache), and is taxed at the rates of the order's lines in its tax class.
+	 *
+	 * A $0 fee was charged no tax at any rate, so it has no rates of its own.
+	 */
+	public function test_fee_at_zero_set_to_an_amount_is_looked_up() {
+		$order = $this->rest_create(
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'fee_lines'  => array(
+					array(
+						'name'       => 'Handling',
+						'total'      => '0.00',
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$fee_id = (int) current( array_keys( $order->get_fees() ) );
+		$this->assertSame( array(), $order->get_item( $fee_id )->get_taxes()['total'], 'The $0 fee has no tax' );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'id'    => $fee_id,
+						'total' => '5.00',
+					),
+				),
+			)
+		);
+
+		// A fee is not sent to TaxJar, so the request is the one the order was created
+		// with, answered from the cache.
+		$this->assertCount( 0, $this->requests, 'TaxJar is asked, from the cache' );
+		$this->assertEqualsWithDelta( 0.40, array_sum( array_map( 'floatval', $order->get_item( $fee_id )->get_taxes()['total'] ) ), 0.001, 'The fee, at 8%' );
+		// Boulder 8% on the $100 line and the $5 fee, rounded per rate (state 3.045,
+		// city 5.355); shipping 0.80.
+		$this->assert_order_tax( $order, 8.41, 0.80, 124.21 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * Create over REST an order with a $100 line and the given shipping lines.
+	 *
+	 * @param array $shipping_lines Shipping lines, as REST takes them.
+	 * @return WC_Order
+	 */
+	private function rest_create_with_shipping( array $shipping_lines ) {
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'shipping_lines' => $shipping_lines,
+			)
+		);
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		return $order;
+	}
+
+	/**
+	 * Create over REST an order with a $100 line and $0 shipping.
+	 *
+	 * @return array{order: WC_Order, shipping: int}
+	 */
+	private function rest_create_with_zero_shipping() {
+		$order = $this->rest_create_with_shipping(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '0.00',
+				),
+			)
+		);
+
+		$shipping_id = (int) current( array_keys( $order->get_shipping_methods() ) );
+		$this->assertSame( array(), $order->get_item( $shipping_id )->get_taxes()['total'], 'The $0 shipping has no tax' );
+		// Boulder 8% on the $100 line.
+		$this->assert_order_tax( $order, 8.00, 0.00, 108.00 );
+
+		return array(
+			'order'    => $order,
+			'shipping' => $shipping_id,
+		);
+	}
+
+	/**
+	 * Set an order's shipping line to an amount over REST.
+	 *
+	 * @param WC_Order $order       Order.
+	 * @param int      $shipping_id The shipping line.
+	 * @param string   $total       The new amount.
+	 * @return WC_Order
+	 */
+	private function rest_set_shipping( WC_Order $order, $shipping_id, $total ) {
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'shipping_lines' => array(
+					array(
+						'id'    => $shipping_id,
+						'total' => $total,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * @testdox $0 shipping set to $10 on an unpaid order with no other shipping asks TaxJar, and the shipping is taxed.
+	 *
+	 * $0 shipping was charged no tax at any rate, so it has no rates of its own, and the
+	 * order has no other shipping to take them from.
+	 */
+	public function test_zero_shipping_set_to_an_amount_is_looked_up() {
+		$fixture = $this->rest_create_with_zero_shipping();
+
+		$order = $this->rest_set_shipping( $fixture['order'], $fixture['shipping'], '10.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on the $100 line and on $10 shipping.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$this->assertEqualsWithDelta( 0.80, $this->item_tax( $order, $fixture['shipping'] ), 0.001, 'The shipping' );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox $0 shipping set to an amount beside taxed shipping asks TaxJar, and is taxed at the shipping rates.
+	 */
+	public function test_zero_shipping_set_to_an_amount_beside_taxed_shipping_is_looked_up() {
+		$order = $this->rest_create_with_shipping(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Second flat rate',
+					'total'        => '0.00',
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_shipping_methods() );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The $0 shipping has no tax' );
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$rate_ids = array_keys( $order->get_item( $ids[0] )->get_taxes()['total'] );
+
+		$order = $this->rest_set_shipping( $order, $ids[1], '10.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assertSame( $rate_ids, array_keys( $order->get_item( $ids[1] )->get_taxes()['total'] ), 'The other shipping\'s rates' );
+		// Boulder 8% on the $100 line and on each $10 shipping line.
+		$this->assert_order_tax( $order, 8.00, 1.60, 129.60 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox $0 shipping set to an amount on an order whose address does not tax shipping asks TaxJar, and stays untaxed.
+	 *
+	 * As in a state that does not tax shipping.
+	 */
+	public function test_zero_shipping_set_to_an_amount_beside_untaxed_shipping_stays_untaxed() {
+		$order = $this->rest_create_with_shipping(
+			array(
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Flat rate',
+					'total'        => '10.00',
+				),
+				array(
+					'method_id'    => 'flat_rate',
+					'method_title' => 'Second flat rate',
+					'total'        => '0.00',
+				),
+			)
+		);
+
+		$ids = array_keys( $order->get_shipping_methods() );
+		// The address does not tax shipping.
+		$shipping = $order->get_item( $ids[0] );
+		$shipping->set_taxes( false );
+		$shipping->save();
+		$order = wc_get_order( $order->get_id() );
+		$order->update_taxes();
+		$order->set_total( '118.00' );
+		$order->save();
+		$this->assert_order_tax( $order, 8.00, 0.00, 118.00 );
+		$this->forget_created_in_request();
+		$this->requests           = array();
+		$this->shipping_not_taxed = true;
+
+		$order = $this->rest_set_shipping( $order, $ids[1], '10.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assertSame( array(), $order->get_item( $ids[1] )->get_taxes()['total'], 'The shipping set to $10' );
+		$this->assert_order_tax( $order, 8.00, 0.00, 128.00 );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox When TaxJar does not answer for $0 shipping set to $10, the order keeps its tax, and the note says so.
+	 */
+	public function test_failed_lookup_for_zero_shipping_set_to_an_amount_keeps_the_tax() {
+		$fixture           = $this->rest_create_with_zero_shipping();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_set_shipping( $fixture['order'], $fixture['shipping'], '10.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['shipping'] )->get_taxes()['total'], 'The shipping' );
+		$this->assert_order_tax( $order, 8.00, 0.00, 118.00 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'the tax service did not answer', $notes[0] );
+		$this->assertStringContainsString( 'No tax was added for Flat rate', $notes[0] );
+		$this->assertStringNotContainsString( 'new address', $notes[0] );
+	}
+
+	/**
+	 * @testdox $0 shipping set to $10 on a paid order does not ask TaxJar: the order keeps the tax it was charged.
+	 */
+	public function test_zero_shipping_set_to_an_amount_on_a_paid_order_is_not_looked_up() {
+		$fixture = $this->rest_create_with_zero_shipping();
+		$fixture['order']->set_status( 'processing' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_set_shipping( $fixture['order'], $fixture['shipping'], '10.00' );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['shipping'] )->get_taxes()['total'], 'The shipping' );
+		$this->assert_order_tax( $order, 8.00, 0.00, 118.00 );
+		$this->assertCount( 1, $this->locked_order_notes( $order ), 'The locked order note' );
+	}
+
+	/**
+	 * @testdox Shipping added to a taxed order without shipping, not locked yet, asks TaxJar, and is taxed.
+	 *
+	 * Only shipping that was $0 on the order is asked about.
+	 */
+	public function test_shipping_added_to_a_taxed_order_without_shipping_is_looked_up() {
+		$order = $this->rest_create_with_shipping( array() );
+		$this->assert_order_tax( $order, 8.00, 0.00, 108.00 );
+
+		$order = $this->rest_update(
+			$order->get_id(),
+			array(
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Flat rate',
+						'total'        => '10.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on the $100 line and on the new $10 shipping.
+		$this->assert_order_tax( $order, 8.00, 0.80, 118.80 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Tax recalculated from', $notes[0] );
+		$this->assertStringNotContainsString( 'No tax was added', $notes[0] );
+	}
+
+	/**
+	 * @testdox An edit of an order whose shipping is still $0 asks TaxJar for the line, and the shipping stays untaxed.
+	 */
+	public function test_edit_of_an_order_with_zero_shipping_keeps_it_untaxed() {
+		$fixture = $this->rest_create_with_zero_shipping();
+		$line_id = (int) current( array_keys( $fixture['order']->get_items() ) );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $line_id,
+						'quantity' => 2,
+						'subtotal' => '200.00',
+						'total'    => '200.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'The line changed: TaxJar is asked' );
+		$this->assertSame( array(), $order->get_item( $fixture['shipping'] )->get_taxes()['total'], 'The shipping' );
+		$this->assert_order_tax( $order, 16.00, 0.00, 216.00 );
+	}
+
+	/**
+	 * @testdox Shipping added to an order TaxJar taxed none of asks TaxJar: its answer said nothing about shipping.
+	 */
+	public function test_shipping_added_to_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Flat rate',
+						'total'        => '10.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// The fake TaxJar taxes Boulder shipping at 8%; the Zero rate items stay untaxed.
+		$this->assert_order_tax( $order, 0.0, 0.80, 40.80 );
+	}
+
+	/**
+	 * @testdox Removing an item, or adding an item that isn't taxable, asks TaxJar again, and an order TaxJar taxed none of stays at no tax.
+	 */
+	public function test_untaxable_edit_of_an_order_taxjar_taxed_none_of_keeps_no_tax() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+		$product = $this->create_product( '100' );
+		$product->set_tax_status( 'none' );
+		$product->save();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 0,
+					),
+					array(
+						'product_id' => $product->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'Items changed: TaxJar is asked again' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 120.00 );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox A failed lookup for an item added to an order TaxJar taxed none of keeps the order at no tax, and says so.
+	 */
+	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_keeps_no_tax() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+		// A merchant's Colorado row, so WooCommerce's own calculation would add tax.
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 3,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringStartsWith( 'Tax could not be calculated', $notes[0], 'The saved rate applied, so not the untaxed order note' );
+		$this->assertSame( array(), ( new \Automattic\WCServices\Tax\UntaxedOrdersNotice() )->get_stored()['order_ids'], 'The admin notice lists nothing' );
+	}
+
+	/**
+	 * @testdox An item added to an order TaxJar taxed none of, with no answer and no saved rates: no tax, the untaxed order note and a place in the notice.
+	 *
+	 * The order stays at no tax, as above. With no saved rate for the address it would
+	 * have no tax anyway, so it gets the note and the admin notice place of an order that
+	 * got no tax because the tax service did not answer, not the general failed lookup note.
+	 */
+	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_without_saved_rates_is_told() {
+		global $wpdb;
+		$fixture = $this->rest_create_exempt_without_shipping();
+		// No saved rates: drop the rows TaxJar's answers wrote.
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		$this->assertSame(
+			array( 'Sales tax could not be calculated for this order, because the sales tax service did not answer and the store has no saved tax rates for the order\'s address.' ),
+			$this->tax_notes( $order )
+		);
+		$this->assertSame( array( $order->get_id() ), ( new \Automattic\WCServices\Tax\UntaxedOrdersNotice() )->get_stored()['order_ids'] );
+	}
+
+	/**
+	 * An order TaxJar taxed none of, with a merchant's Colorado row, to which a $100
+	 * taxable item was added while the tax service did not answer: it stays at no tax.
+	 * The tax service answers again afterwards.
+	 *
+	 * @return array{order: WC_Order, a: int, b: int, added: int}
+	 */
+	private function add_an_item_while_the_tax_service_does_not_answer() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+		// A merchant's Colorado row, so WooCommerce's own calculation would add tax.
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '6.0000',
+				'tax_rate_name'     => 'CO Tax',
+				'tax_rate_priority' => 3,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$this->forget_created_in_request();
+		// The next edit is a later request: it does not remember this request's failure.
+		$property = new ReflectionProperty( $this->integration, 'failed_lookups_in_request' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
+		$fixture['order'] = $order;
+		$fixture['added'] = max( array_keys( $order->get_items() ) );
+
+		return $fixture;
+	}
+
+	/**
+	 * Set the quantity of an order's line over REST, with its amount.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $item_id  The line.
+	 * @param int      $quantity Its new quantity.
+	 * @param float    $price    Its unit price.
+	 * @return WC_Order
+	 */
+	private function rest_set_quantity( WC_Order $order, $item_id, $quantity, $price ) {
+		$amount = wc_format_decimal( $quantity * $price, 2 );
+
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'quantity' => $quantity,
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * @testdox On an order that is not locked, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the $0 tax.
+	 */
+	public function test_edit_after_a_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_asks_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the 2 x $100 item; the Zero rate items stay untaxed.
+		$this->assert_order_tax( $order, 16.00, 0.0, 246.00 );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered' );
+
+		$this->requests = array();
+		$order          = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
+
+		$this->assertCount( 1, $this->requests, 'The next edit that changes the line asks again, as on any order that is not locked' );
+		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
+	}
+
+	/**
+	 * @testdox While the tax service still does not answer, each edit that changes the tax of an order that is not locked asks once, and the order stays at no tax until it answers.
+	 */
+	public function test_edit_while_the_tax_service_still_does_not_answer_asks_once_per_edit() {
+		$fixture           = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assertStringStartsWith( 'Tax could not be calculated', $this->tax_notes( $order )[0] );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$order             = $this->rest_set_quantity( $order, $fixture['added'], 3, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the 3 x $100 item.
+		$this->assert_order_tax( $order, 24.00, 0.0, 354.00 );
+	}
+
+	/**
+	 * @testdox After a lookup the tax service did not answer, any recalculation of the order asks again while it is not locked, also one that changes nothing the tax is based on.
+	 */
+	public function test_any_recalculation_after_a_failed_lookup_asks_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$body    = array(
+			'billing'    => array( 'first_name' => 'Ann' ),
+			'line_items' => array(
+				array(
+					'id'       => $fixture['added'],
+					'quantity' => 1,
+				),
+			),
+		);
+
+		$order = $this->rest_update( $fixture['order']->get_id(), $body );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on the $100 item.
+		$this->assert_order_tax( $order, 8.00, 0.0, 138.00 );
+
+		$this->requests = array();
+		$order          = $this->rest_update( $order->get_id(), $body );
+
+		$this->assertCount( 0, $this->requests, 'Once answered, the same edit asks nothing' );
+		$this->assert_order_tax( $order, 8.00, 0.0, 138.00 );
+	}
+
+	/**
+	 * @testdox Recalculate asks TaxJar after a lookup the tax service did not answer, and the order gets the tax.
+	 */
+	public function test_recalculate_after_a_failed_lookup_asks_taxjar() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Recalculate posts Denver: 6% on the $100 item.
+		$this->assert_order_tax( $order, 6.00, 0.0, 136.00 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar answered' );
+	}
+
+	/**
+	 * @testdox A paid (locked) order keeps the no tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
+	 */
+	public function test_paid_order_after_a_failed_lookup_is_not_looked_up_again() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$fixture['order']->set_status( 'processing' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
+
+		$this->assertCount( 0, $this->requests, 'An edit does not ask TaxJar' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assertCount( 1, $this->locked_order_notes( $order ), 'The locked order note' );
+
+		$order = $this->admin_recalculate( $order );
+
+		$this->assertCount( 0, $this->requests, 'Recalculate does not ask TaxJar' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+	}
+
+	/**
+	 * @testdox A lookup marked on one order does not count on a copy of its meta, as a renewal order gets.
+	 */
+	public function test_copied_unanswered_lookup_mark_does_not_count() {
+		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
+		$mark    = $fixture['order']->get_meta( '_wc_connect_taxjar_lookup_unanswered' );
+		$this->assertNotSame( '', $mark, 'The failed lookup is marked' );
+
+		$copy = $this->rest_create_exempt_without_shipping();
+		$copy['order']->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', $mark );
+		$copy['order']->save();
+		// The edit is a later request: it does not remember this request's answer for the copy.
+		$this->forget_created_in_request();
+		$property = new ReflectionProperty( $this->integration, 'orders_answered_in_request' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
+
+		// An edit that changes nothing the tax is based on.
+		$order = $this->rest_update( $copy['order']->get_id(), array( 'billing' => array( 'first_name' => 'Ann' ) ) );
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
+		$this->assertSame( $mark, $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The copied mark is not acted on: no lookup was made for it' );
+	}
+
+	/**
+	 * @testdox After TaxJar did not answer for a line alone in its tax class and set back, the next edit that changes the tax asks again and taxes the line.
+	 */
+	public function test_edit_after_a_failed_lookup_for_a_line_alone_in_its_class_asks_again() {
+		$fixture           = $this->rest_create_with_a_reduced_line_at_zero();
+		$this->taxjar_down = true;
+		$order             = $this->rest_set_line_to_100( $fixture['order'], $fixture['reduced'] );
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
+
+		$this->taxjar_down = false;
+		$this->requests    = array();
+		$order             = $this->rest_set_quantity( $order, $fixture['standard'], 2, 100 );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
+		// Boulder 8% on 2 x $100 Standard and the $100 Reduced line, and on $10 shipping.
+		$this->assert_order_tax( $order, 24.00, 0.80, 334.80 );
+		$this->assertEqualsWithDelta( 8.00, $this->item_tax( $order, $fixture['reduced'] ), 0.001, 'The line set back' );
+	}
+
+	/**
+	 * @testdox Recalculate asks TaxJar about an order it taxed none of, not locked yet, and the order stays at no tax when TaxJar still taxes none of it.
+	 */
+	public function test_recalculate_of_an_order_taxjar_taxed_none_of_asks_taxjar() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+
+		$order = $this->admin_recalculate( $fixture['order'] );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 30.00 );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Still no tax charged' );
+	}
+
+	// -------------------------------------------------------------------------
+	// On an order that is not locked, an edit that changes what its tax is based on asks TaxJar.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Set one line of an order to an amount over REST.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line.
+	 * @param string   $amount  Its new amount.
+	 * @return WC_Order
+	 */
+	private function rest_set_line_amount( WC_Order $order, $item_id, $amount ) {
+		return $this->rest_update(
+			$order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_id,
+						'subtotal' => $amount,
+						'total'    => $amount,
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Create over REST an order of one product at a price, with no shipping, while the
+	 * fake TaxJar exempts lines under $110, as New York does clothing.
+	 *
+	 * @param string $price The product's price.
+	 * @return array{order: WC_Order, line: int}
+	 */
+	private function rest_create_clothing_order( $price ) {
+		$this->exempt_under_110 = true;
+
+		$order = $this->rest_create(
+			array(
+				'line_items'     => array(
+					array(
+						'product_id' => $this->create_product( $price )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+				'shipping_lines' => array(),
+			)
+		);
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked for the new order' );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		return array(
+			'order' => $order,
+			'line'  => (int) current( array_keys( $order->get_items() ) ),
+		);
+	}
+
+	/**
+	 * @testdox A line TaxJar exempted under a threshold, raised past it on an order that is not locked, asks TaxJar and is taxed (New York clothing $50 to $300).
+	 */
+	public function test_line_raised_past_a_threshold_on_an_order_taxjar_taxed_none_of_is_looked_up() {
+		$fixture = $this->rest_create_clothing_order( '50' );
+		$this->assert_order_tax( $fixture['order'], 0.0, 0.0, 50.00 );
+		$this->assertSame( 'yes', $fixture['order']->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it' );
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['line'], '300.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Boulder 8% on $300.
+		$this->assert_order_tax( $order, 24.00, 0.0, 324.00 );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_no_tax_charged' ), 'The order has tax' );
+	}
+
+	/**
+	 * @testdox A taxed line lowered under a threshold on an order that is not locked asks TaxJar and loses its tax.
+	 */
+	public function test_line_lowered_under_a_threshold_is_looked_up() {
+		$fixture = $this->rest_create_clothing_order( '150' );
+		// Boulder 8% on $150.
+		$this->assert_order_tax( $fixture['order'], 12.00, 0.0, 162.00 );
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['line'], '50.00' );
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 50.00 );
+	}
+
+	/**
+	 * @testdox A line amount changed on an order that is not locked asks TaxJar once; the same request again is answered from the cache.
+	 */
+	public function test_amount_change_asks_taxjar_and_a_repeated_request_is_cached() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_set_line_amount( $fixture['order'], $fixture['a'], '20.00' );
+		$this->assertCount( 1, $this->requests, 'A to $20 asks TaxJar' );
+		// Denver 6%: A 1.20, B 1.20, shipping 0.60.
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
+
+		$order = $this->rest_set_line_amount( $order, $fixture['a'], '30.00' );
+		$this->assertCount( 2, $this->requests, 'A to $30 asks TaxJar' );
+		$this->assert_order_tax( $order, 3.00, 0.60, 63.60 );
+
+		$order = $this->rest_set_line_amount( $order, $fixture['a'], '20.00' );
+		$this->assertCount( 2, $this->requests, 'A back to $20 is the first request again, answered from the cache' );
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
+	}
+
+	/**
+	 * @testdox An item in a tax class that has rates on the order, added to an order that is not locked, asks TaxJar.
+	 */
+	public function test_item_added_in_a_class_with_rates_is_looked_up() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $this->create_product( '100' )->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 0.60, B 1.20, the $100 item 6.00, shipping 0.60.
+		$this->assert_order_tax( $order, 7.80, 0.60, 148.40 );
+	}
+
+	/**
+	 * @testdox An item in a tax class with no rates on the order, added to an order that is not locked, asks TaxJar and is taxed (WOOTAX-454).
+	 */
+	public function test_item_added_in_a_class_without_rates_is_looked_up() {
+		$fixture = $this->create_placed_order();
+		$product = $this->create_product( '100' );
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $product->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6% on the $100 Reduced rate item too.
+		$this->assert_order_tax( $order, 7.80, 0.60, 148.40 );
+		foreach ( $this->tax_notes( $order ) as $note ) {
+			$this->assertStringNotContainsString( 'No tax was added', $note );
+		}
+	}
+
+	/**
+	 * @testdox A fee added to an order that is not locked asks TaxJar, and the fee is taxed at the products' rates.
+	 */
+	public function test_fee_added_is_looked_up() {
+		$fixture = $this->create_placed_order();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Handling',
+						'total'      => '10.00',
+						'tax_status' => 'taxable',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
+		// Denver 6%: A 0.60, B 1.20, the $10 fee 0.60, shipping 0.60.
+		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
+	}
+
+	/**
+	 * @testdox A taxable item added to a paid order TaxJar taxed none of keeps it at no tax, with the locked order's note naming the item.
+	 */
+	public function test_taxable_item_added_to_a_paid_order_taxjar_taxed_none_of_keeps_no_tax_and_is_noted() {
+		$fixture = $this->rest_create_exempt_without_shipping();
+		$fixture['order']->set_status( 'processing' );
+		$fixture['order']->save();
+		$this->forget_created_in_request();
+
+		$product = $this->create_product( '100' );
+		$product->set_name( 'Lamp' );
+		$product->save();
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'product_id' => $product->get_id(),
+						'quantity'   => 1,
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( 'Lamp added', $notes[0] );
+		$this->assertStringContainsString( 'The tax stays at', $notes[0] );
+	}
+
+	/**
+	 * @testdox The fee handlers that leave out $0 taxes under TaxJar's rates are hooked where WooCommerce taxes fees.
+	 */
+	public function test_fee_tax_handlers_are_hooked() {
+		$this->assertSame( 10, has_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', array( $this->integration, 'drop_untaxed_fee_taxes' ) ), 'Cart fees' );
+		$this->assertSame( 10, has_action( 'woocommerce_order_item_after_calculate_taxes', array( $this->integration, 'drop_untaxed_order_fee_taxes' ) ), 'Order fee that adds to the order' );
+		$this->assertSame( 10, has_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this->integration, 'drop_untaxed_order_fee_taxes' ) ), 'Order fee that takes off' );
+	}
+
+	// -------------------------------------------------------------------------
+	// A paid order keeps the tax it was charged when its address changes.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * The notes written for edits of a locked order, as a merchant reads them.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function locked_order_notes( WC_Order $order ) {
+		return array_values(
+			array_map(
+				static function ( $note ) {
+					return html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES, 'UTF-8' );
+				},
+				preg_grep( '/after its tax was charged/', $this->tax_notes( $order ) )
+			)
+		);
+	}
+
+	/**
+	 * @testdox On a paid order, a shipping address change keeps the tax charged without a lookup, with the address note.
+	 */
+	public function test_paid_order_shipping_address_change_keeps_charged_tax_with_note() {
+		$fixture = $this->create_placed_order( array( 'status' => 'processing' ) );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array( 'shipping' => self::address( '80301', 'Boulder', '2 Pearl St' ) )
+		);
+
+		$this->assertCount( 0, $this->requests, 'a paid order is not looked up' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+		$lines = explode( "\n", $notes[0] );
+		$this->assertSame( "This order's shipping address changed after its tax was charged.", $lines[0] );
+		$this->assertMatchesRegularExpression( '/^Changed: .+\.$/', $lines[1] );
+		$this->assertSame(
+			array(
+				'Change: Shipping address changed from 1 Main St, Denver, CO, 80202, US to 2 Pearl St, Boulder, CO, 80301, US.',
+				'Order total: $42.40 (no change).',
+				// A $10, B $20 and shipping $10, all at 6%.
+				'Tax charged: $2.40 (6% on $40.00). The tax stays at $2.40.',
+				'The tax for the new address was not calculated. It can be different, even in the same state.',
+				'No payment or refund was made for this change.',
+				'Next step: if the new address has a different tax rate, refund this order and create a new order with the new address. If you sent the customer an invoice for this order, also issue a corrective document that refers to that invoice.',
+			),
+			array_slice( $lines, 2 )
+		);
+	}
+
+	/**
+	 * @testdox On a paid order taxed on its shipping address, a billing address change gets no note.
+	 */
+	public function test_paid_order_other_address_change_gets_no_note() {
+		$fixture = $this->create_placed_order( array( 'status' => 'processing' ) );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array( 'billing' => self::address( '80301', 'Boulder' ) )
+		);
+
+		$this->assertCount( 0, $this->requests );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox On a paid order, an address and quantity change in one edit get one address note that lists both.
+	 */
+	public function test_paid_order_address_and_quantity_change_get_one_address_note() {
+		$fixture = $this->create_placed_order( array( 'status' => 'processing' ) );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'shipping'   => self::address( '80301', 'Boulder' ),
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 2,
+						'subtotal' => '20.00',
+						'total'    => '20.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests );
+		// The $2.40 charged stays; 40 + 10 + 1.80 + 0.60.
+		$this->assert_order_tax( $order, 1.80, 0.60, 52.40 );
+
+		$notes = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringContainsString( "This order's shipping address changed after its tax was charged.", $notes[0] );
+		$this->assertStringContainsString( 'Change: Shipping address changed from 1 Main St, Denver, CO, 80202, US to 1 Main St, Boulder, CO, 80301, US. Dummy Product quantity changed from 1 to 2.', $notes[0] );
+		$this->assertStringContainsString( 'Items: from $30.00 to $40.00. Order total: from $42.40 to $52.40.', $notes[0] );
+		$this->assertStringNotContainsString( 'as it is now', $notes[0], 'the order\'s rates belong to the old address' );
+		$this->assertStringContainsString( 'refund this order and create a new order with the new address', $notes[0] );
 	}
 }
