@@ -913,19 +913,29 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 					<?php if ( isset( $content['button_text'] ) && ! empty( $content['should_show_terms'] ) ) : ?>
 						<p class="wcs-nux__notice-content-tos">
 							<?php
-							printf(
-								wp_kses(
-									/* translators: %1$s: button text, e.g. "Connect" or "Finish connecting", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
-									__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
-									array(
-										'a' => array(
-											'href' => array(),
-										),
-									)
-								),
+							$terms = sprintf(
+								/* translators: %1$s: button text, e.g. "Connect" or "Finish connecting", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
+								__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
 								esc_html( $content['button_text'] ),
 								'https://wordpress.com/tos/',
 								'https://automattic.com/privacy/'
+							);
+
+							// Apply the new-tab attributes after translation so existing language packs keep working.
+							$links = new WP_HTML_Tag_Processor( $terms );
+							while ( $links->next_tag( 'a' ) ) {
+								$links->set_attribute( 'target', '_blank' );
+								$links->set_attribute( 'rel', 'noopener noreferrer' );
+							}
+							echo wp_kses(
+								$links->get_updated_html(),
+								array(
+									'a' => array(
+										'href'   => true,
+										'target' => true,
+										'rel'    => true,
+									),
+								)
 							);
 							?>
 						</p>

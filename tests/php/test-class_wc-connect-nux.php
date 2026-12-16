@@ -866,14 +866,22 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 			$this->assertNotEmpty( $description_id );
 			$this->assertTrue( $tags->next_tag( array( 'class_name' => 'wcs-nux__notice-content-button' ) ) );
 			$this->assertSame( $description_id, $tags->get_attribute( 'aria-describedby' ) );
+			$this->assertNull( $tags->get_attribute( 'target' ) );
 			$this->assertMatchesRegularExpression( '/button-primary"[^>]*>\s*' . preg_quote( $button_text, '/' ) . '\s*</', $output );
 		}
 
 		if ( $shows_terms ) {
 			$this->assertStringContainsString(
-				'By clicking "' . $button_text . '", you agree to our <a href="https://wordpress.com/tos/">Terms of Service</a> and have read our <a href="https://automattic.com/privacy/">Privacy Policy</a>.',
-				$output
+				'By clicking "' . $button_text . '", you agree to our Terms of Service and have read our Privacy Policy.',
+				wp_strip_all_tags( $output )
 			);
+			$links = new WP_HTML_Tag_Processor( $output );
+			foreach ( array( 'https://wordpress.com/tos/', 'https://automattic.com/privacy/' ) as $url ) {
+				$this->assertTrue( $links->next_tag( 'a' ) );
+				$this->assertSame( $url, $links->get_attribute( 'href' ) );
+				$this->assertSame( '_blank', $links->get_attribute( 'target' ) );
+				$this->assertSame( 'noopener noreferrer', $links->get_attribute( 'rel' ) );
+			}
 		} else {
 			$this->assertStringNotContainsString( 'By clicking', $output );
 		}
