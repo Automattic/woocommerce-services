@@ -9314,7 +9314,9 @@ class WC_Connect_TaxJar_Integration {
 	 * The cart was taxed from the rate table instead. With no saved rate for the address,
 	 * the order is placed with no tax, and the merchant is told: a note on the order and
 	 * the admin notice. Orders made by WC_Checkout::create_order(), as classic checkout
-	 * and phone order plugins make them, and by the Store API's checkout.
+	 * and phone order plugins make them, and by the Store API's checkout. Not an existing
+	 * order paid through the Store API: it was not made from the cart (see
+	 * is_store_api_order_payment()).
 	 *
 	 * Hooked to woocommerce_checkout_order_created and
 	 * woocommerce_store_api_checkout_order_processed by init().
@@ -9322,7 +9324,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function note_untaxed_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $this->order_got_no_tax( $order ) ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || $this->is_store_api_order_payment() || ! $this->order_got_no_tax( $order ) ) {
 			return;
 		}
 
@@ -9334,13 +9336,18 @@ class WC_Connect_TaxJar_Integration {
 	 * recalculation asks the tax service again while it is not locked. See
 	 * LOOKUP_UNANSWERED_META_KEY.
 	 *
+	 * Not an existing order paid through the Store API: it was not made from the cart,
+	 * which WooCommerce can total while it loads the session of that request. Marking it
+	 * as asked in this request would stop look_up_order_before_store_api_payment() from
+	 * asking TaxJar for its tax before the payment.
+	 *
 	 * Hooked to woocommerce_checkout_order_created and
 	 * woocommerce_store_api_checkout_order_processed by init().
 	 *
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function mark_unanswered_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() || $this->is_store_api_order_payment() ) {
 			return;
 		}
 
@@ -9641,14 +9648,27 @@ class WC_Connect_TaxJar_Integration {
 	 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When the lookup changed the order's total.
 	 */
 	private function look_up_order_before_store_api_payment( $order ) {
-		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
-		if ( ! is_string( $route ) || 1 !== preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route ) ) {
+		if ( ! $this->is_store_api_order_payment() ) {
 			return;
 		}
 
 		if ( $this->ask_again_before_payment( $order ) && class_exists( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException::class ) ) {
 			throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'wc_services_order_tax_updated', esc_html( $this->get_order_tax_updated_notice() ), 409 );
 		}
+	}
+
+	/**
+	 * Whether this request pays for an existing order through the Store API
+	 * (POST /wc/store/v1/checkout/<id>). WooCommerce fires
+	 * woocommerce_store_api_checkout_order_processed there too, for that order, as it does
+	 * on the checkout route for the order a cart places.
+	 *
+	 * @return bool
+	 */
+	private function is_store_api_order_payment() {
+		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
+
+		return is_string( $route ) && 1 === preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route );
 	}
 
 	/**
