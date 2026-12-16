@@ -1944,6 +1944,184 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The REST edit did not tax the added line.' );
 	}
 
+	// A REST edit counts the order screen's edits as Recalculate does: only what is
+	// still different from what the order was taxed on (review of services#3133).
+
+	/**
+	 * A REST order TaxJar answered with no tax, then marked by a Recalculate in the
+	 * outage, so the next REST edit asks again. Recalculate leaves it unchanged: no note
+	 * says the store has no saved rates.
+	 *
+	 * @return WC_Order
+	 */
+	private function rest_order_answered_with_no_tax_marked_in_an_outage() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->press_recalculate( $this->answered_with_no_tax_in_an_outage( $this->rest_create() ) );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+
+		return $order;
+	}
+
+	/**
+	 * Press a line's delete icon on the order screen, in its own request: what
+	 * WC_AJAX::remove_order_item() does once it has checked the request. It deletes the
+	 * line, then taxes the order for the address in the form.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line to delete.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_delete( WC_Order $order, $item_id ) {
+		global $wp_filter;
+
+		$this->start_new_request();
+		$post  = array(
+			'order_id'       => $order->get_id(),
+			'order_item_ids' => (string) $item_id,
+			'country'        => 'US',
+			'state'          => 'CO',
+			'postcode'       => '80202',
+			'city'           => 'Denver',
+		);
+		$_POST = $post; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The request the delete icon posts.
+
+		$saved_hook = $wp_filter['wp_ajax_woocommerce_remove_order_item'] ?? null;
+		remove_all_actions( 'wp_ajax_woocommerce_remove_order_item' );
+		add_action(
+			'wp_ajax_woocommerce_remove_order_item',
+			static function () use ( $post ) {
+				wc_delete_order_item( absint( $post['order_item_ids'] ) );
+				$order = wc_get_order( $post['order_id'] );
+				$order->calculate_taxes(
+					array(
+						'country'  => $post['country'],
+						'state'    => $post['state'],
+						'postcode' => $post['postcode'],
+						'city'     => wc_strtoupper( $post['city'] ),
+					)
+				);
+				$order->calculate_totals( false );
+			}
+		);
+		add_filter( 'wp_doing_ajax', '__return_true' );
+
+		try {
+			do_action( 'wp_ajax_woocommerce_remove_order_item' );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_all_actions( 'wp_ajax_woocommerce_remove_order_item' );
+			if ( null !== $saved_hook ) {
+				$wp_filter['wp_ajax_woocommerce_remove_order_item'] = $saved_hook; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restores the hook this helper swapped.
+			}
+			$_POST = array();
+		}
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Assert a REST edit with no answer kept TaxJar's $0 and said only that the lookup failed.
+	 *
+	 * @param WC_Order $order   The order after the edit.
+	 * @param int      $lookups Lookups before the edit.
+	 */
+	private function assert_rest_edit_keeps_answered_no_tax( WC_Order $order, $lookups ) {
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line was saved at another amount and saved back, keeps $0 with no untaxed note, as Recalculate does: the line is what it was taxed on.
+	 */
+	public function test_rest_edit_without_an_answer_after_a_line_amount_saved_back_is_not_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$total   = (string) $item->get_total();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => $total ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The first Save is remembered.' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line saved at another amount, is noted untaxed: the changed line got no tax because of the outage.
+	 */
+	public function test_rest_edit_without_an_answer_after_a_line_amount_saved_is_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line was added with Add item(s) and deleted, keeps $0 with no untaxed note, as Recalculate does: the added line is gone.
+	 */
+	public function test_rest_edit_without_an_answer_after_add_items_and_delete_is_not_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item_id = $this->press_add_items( $order, $this->create_50_product() );
+		$order   = $this->press_delete( wc_get_order( $order->get_id() ), $item_id );
+		$this->assertFalse( $order->get_item( $item_id ), 'The added line is deleted.' );
+		$this->assertCount( 1, $order->get_items() );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'The delete is not noted untaxed. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after its address was saved with Update and changed back, keeps $0 with no untaxed note, as Recalculate does: the order is at the address it was taxed at.
+	 */
+	public function test_rest_edit_without_an_answer_after_an_address_saved_back_is_not_noted_untaxed() {
+		$order = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$order = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Update remembers the address it was taxed at.' );
+		$order = $this->press_update(
+			$order,
+			$this->order_screen_form( $order ),
+			array(
+				'billing_postcode'  => '80202',
+				'shipping_postcode' => '80202',
+			)
+		);
+		$this->assertSame( '80202', $order->get_shipping_postcode() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after its address was saved with Update, is noted untaxed: the $0 is not TaxJar's answer for that address.
+	 */
+	public function test_rest_edit_without_an_answer_after_an_address_saved_is_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
 	/**
 	 * @testdox Recalculate with no answer after the address of an order TaxJar answered with no tax was saved with Update: the $0 is not TaxJar's answer for that address, so it is noted untaxed.
 	 */

@@ -6007,8 +6007,9 @@ class WC_Connect_TaxJar_Integration {
 		$snapshot['no_tax_charged'] = empty( $snapshot['tax_lines'] ) && $this->order_records_no_tax_charged( $order );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
-		// What the order screen's Add item(s), Save and Update changed in earlier requests,
-		// which base_changes can't see here. See keeps_answered_no_tax().
+		// What the order screen's Add item(s), Save and Update changed in earlier requests
+		// and was not taken back since, which base_changes can't see here. See
+		// keeps_answered_no_tax().
 		$snapshot['unseen_edits'] = $this->has_order_tax_base_edits( $order );
 
 		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
@@ -7656,9 +7657,17 @@ class WC_Connect_TaxJar_Integration {
 			}
 		}
 
-		$before = $this->get_order_item_saved_base( $item );
+		return self::diff_order_item_tax_base( $this->get_order_item_saved_base( $item ), self::get_order_item_current_base( $item ) );
+	}
 
-		$after = self::get_order_item_tax_base(
+	/**
+	 * What an order item's tax is calculated from now, its unsaved changes included.
+	 *
+	 * @param WC_Order_Item $item A line item, fee or shipping item.
+	 * @return array What get_order_item_tax_base() gives.
+	 */
+	private static function get_order_item_current_base( $item ) {
+		return self::get_order_item_tax_base(
 			array_merge(
 				$item->get_data(),
 				$item->get_changes(),
@@ -7668,6 +7677,17 @@ class WC_Connect_TaxJar_Integration {
 				)
 			)
 		);
+	}
+
+	/**
+	 * Which tax inputs differ between what an order item was taxed on and what it holds
+	 * now. Amounts are compared as numbers.
+	 *
+	 * @param array $before What get_order_item_tax_base() gave for the item it was taxed as.
+	 * @param array $after  What get_order_item_tax_base() gives for the item now.
+	 * @return array The props that moved (see ORDER_ITEM_TAX_BASE_PROPS), with the value each was taxed with.
+	 */
+	private static function diff_order_item_tax_base( array $before, array $after ) {
 		$moved = array();
 
 		foreach ( array( 'total', 'subtotal' ) as $key ) {
@@ -9207,7 +9227,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * A REST or app edit can't see what the order screen's Add item(s), Save and Update
 	 * changed in earlier requests (Recalculate adds it to base_changes): an order with
-	 * such changes (the snapshot's unseen_edits) is not unchanged.
+	 * such changes still in place (the snapshot's unseen_edits, see
+	 * has_order_tax_base_edits()) is not unchanged.
 	 *
 	 * @param WC_Order $order    The order.
 	 * @param array    $snapshot Its snapshot, with base_changes and address_before.
@@ -9222,16 +9243,45 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Whether the order screen's Add item(s), Save or Update changed an order since its
-	 * tax was last calculated. See TAX_BASE_EDITS_META_KEY.
+	 * Whether the order screen's Add item(s), Save or Update left an order different from
+	 * what its tax was last calculated on. See TAX_BASE_EDITS_META_KEY.
 	 *
-	 * @param WC_Order $order The order.
+	 * Counted as Recalculate counts them (see start_unanswered_recalculation()): a line
+	 * Add item(s) added while it is still on the order, a line Save or Update changed
+	 * while its amount, tax class or tax status differs from what it was taxed on, and
+	 * the address while the order's differs from the one it was taxed at. An edit taken
+	 * back since, such as a line saved at another amount and then back, a line added and
+	 * deleted, or the address changed and changed back, changed nothing.
+	 *
+	 * @param WC_Order $order The order, with the changes of this request.
 	 * @return bool
 	 */
 	private function has_order_tax_base_edits( WC_Order $order ) {
 		$edits = $this->get_order_tax_base_edits( $order );
+		if ( ! $edits['items'] && ! $edits['added'] && null === $edits['address'] ) {
+			return false;
+		}
 
-		return $edits['items'] || $edits['added'] || null !== $edits['address'];
+		$items = $order->get_items( array( 'line_item', 'fee', 'shipping' ) );
+		foreach ( $edits['added'] as $item_id ) {
+			if ( isset( $items[ $item_id ] ) ) {
+				return true;
+			}
+		}
+
+		foreach ( $edits['items'] as $item_id => $base ) {
+			if ( isset( $items[ (int) $item_id ] ) && self::diff_order_item_tax_base( self::get_order_item_tax_base( $base ), self::get_order_item_current_base( $items[ (int) $item_id ] ) ) ) {
+				return true;
+			}
+		}
+
+		if ( null !== $edits['address'] ) {
+			$address = $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $this->get_order_tax_location_type( $order ) ), $order );
+
+			return array_map( 'strval', array_values( $address->to_taxable_tuple() ) ) !== $edits['address'];
+		}
+
+		return false;
 	}
 
 	/**
