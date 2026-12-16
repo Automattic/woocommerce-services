@@ -7,6 +7,7 @@
 
 use Automattic\WCServices\Tax\CustomerAddressValidator;
 use Automattic\WCServices\Tax\OrderTaxAddress;
+use Automattic\WCServices\Tax\TaxAreaLookup;
 use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
 use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
 use Automattic\WooCommerce\Utilities\OrderUtil;
@@ -43,6 +44,14 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	 * @var string
 	 */
 	private $validation = 'match';
+
+	/**
+	 * Whether the fake tax lookup names the town (DOLORES) only for the checked ZIP+4, and
+	 * answers anything else with the county alone, as for an address outside town.
+	 *
+	 * @var bool
+	 */
+	private $town_only_at_checked_zip = false;
 
 	/**
 	 * Product used for the lines.
@@ -96,8 +105,9 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
 		WC()->customer->set_is_vat_exempt( false );
 
-		$this->requests   = array();
-		$this->validation = 'match';
+		$this->requests                 = array();
+		$this->validation               = 'match';
+		$this->town_only_at_checked_zip = false;
 
 		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
 		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_proxy' ) );
@@ -117,6 +127,8 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 	 */
 	public function tear_down() {
 		global $wpdb;
+		remove_filter( 'wc_services_save_tax_rates_by_tax_area', '__return_true' );
+		( new TaxAreaLookup() )->forget_all();
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
 		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%tj_tax_%' OR option_name LIKE '_transient%wcs_tax_addr_%'" );
@@ -200,6 +212,15 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		} else {
 			$rate = 0.033;
 		}
+		$jurisdictions = array(
+			'country' => 'US',
+			'state'   => 'CO',
+			'county'  => 'MONTEZUMA',
+			'city'    => 'DOLORES',
+		);
+		if ( $this->town_only_at_checked_zip && '81323-9733' !== $body['to_zip'] ) {
+			unset( $jurisdictions['city'] );
+		}
 		$lines = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
 			$lines[] = array(
@@ -217,12 +238,7 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 					'rate'            => $rate,
 					'has_nexus'       => true,
 					'freight_taxable' => false,
-					'jurisdictions'   => array(
-						'country' => 'US',
-						'state'   => 'CO',
-						'county'  => 'MONTEZUMA',
-						'city'    => 'DOLORES',
-					),
+					'jurisdictions'   => $jurisdictions,
 					'breakdown'       => array( 'line_items' => $lines ),
 				),
 			)
@@ -517,6 +533,62 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		);
 
 		$this->assertNotEmpty( $rates );
+		$this->assertEqualsWithDelta( 7.3, (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 0.0001 );
+	}
+
+	/**
+	 * @testdox With rates saved by tax area (WOOTAX-314), the typed address is matched to the tax area TaxJar answered for the checked address, and WooCommerce taxes the typed address from that set.
+	 */
+	public function test_rates_by_tax_area_match_typed_address_to_area_of_checked_address() {
+		global $wpdb;
+		add_filter( 'wc_services_save_tax_rates_by_tax_area', '__return_true' );
+		// The invented 81323-2100 would be answered with the county alone, so an area of
+		// MONTEZUMA DOLORES can only come from the answer for the checked 81323-9733.
+		$this->town_only_at_checked_zip = true;
+
+		$taxes = $this->look_up();
+
+		$this->assertSame( '81323-9733', $this->sent( 'taxes' )[0]['to_zip'], 'the checked address is sent' );
+		$this->assertEqualsWithDelta( 0.073, (float) $taxes['tax_rate'], 0.00001 );
+
+		$address = static function ( $postcode ) {
+			return Automattic\WCServices\Tax\Address::from_options(
+				array(
+					'to_country' => 'US',
+					'to_state'   => 'CO',
+					'to_zip'     => $postcode,
+					'to_city'    => 'Dolores',
+				)
+			);
+		};
+		$this->assertSame(
+			array(
+				'area'  => 'MONTEZUMA DOLORES',
+				'label' => 'MONTEZUMA DOLORES',
+			),
+			( new TaxAreaLookup() )->get( $address( '81323-2100' ) ),
+			'the typed address is matched to the area of the checked address'
+		);
+		$this->assertNull( ( new TaxAreaLookup() )->get( $address( '81323-9733' ) ), 'the checked address, which the order does not keep as its address, is not matched' );
+
+		// The rows are the area's: no postcode, the area in the City column.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$locations = $wpdb->get_results( "SELECT location_type, location_code FROM {$wpdb->prefix}woocommerce_tax_rate_locations", ARRAY_A );
+		$this->assertNotEmpty( $locations );
+		foreach ( $locations as $location ) {
+			$this->assertSame( array( 'city', 'MONTEZUMA DOLORES' ), array( $location['location_type'], $location['location_code'] ) );
+		}
+
+		// When TaxJar does not answer, WooCommerce taxes the typed address from the set.
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CO',
+				'postcode'  => '81323-2100',
+				'city'      => 'DOLORES',
+				'tax_class' => '',
+			)
+		);
 		$this->assertEqualsWithDelta( 7.3, (float) array_sum( wp_list_pluck( $rates, 'rate' ) ), 0.0001 );
 	}
 
