@@ -534,6 +534,17 @@ class WC_Connect_TaxJar_Integration {
 	private $tax_address_order = null;
 
 	/**
+	 * The body calculate_tax() sent to TaxJar, while it runs maybe_override_taxjar_tax().
+	 *
+	 * The override filter's third argument holds the address as typed; this is its fourth.
+	 * It is passed this way so calculate_tax() still calls the public method, which
+	 * subclasses can override, with its two arguments.
+	 *
+	 * @var array|null
+	 */
+	private $override_sent_body = null;
+
+	/**
 	 * Whether the lookups running now are for an order's payment page, so a customer is
 	 * waiting on them as on a cart step. See look_up_order_on_pay_page().
 	 *
@@ -3673,7 +3684,9 @@ class WC_Connect_TaxJar_Integration {
 	 * breakdown or shipping, a non-object line item) are tolerated further down.
 	 *
 	 * @param mixed $taxjar_resp_tax TaxJar response tax node. Expected to be an object.
-	 * @param array $body            Body of TaxJar request.
+	 * @param array $body            Body of TaxJar request, with the customer's address as
+	 *                               typed. Called from outside calculate_tax(), the filter
+	 *                               gets it as both its third and fourth argument.
 	 *
 	 * @return mixed The tax object with its rates overridden, or the input returned
 	 *               unchanged when it is not an object.
@@ -3684,7 +3697,23 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
-		$new_tax_rate  = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body ) );
+		$sent_body     = is_array( $this->override_sent_body ) ? $this->override_sent_body : $body;
+
+		/**
+		 * Filter the tax rate TaxJar answered for a lookup.
+		 *
+		 * @since 3.7.9 The fourth argument, `$sent_body`.
+		 *
+		 * @param float|string $rate      Rate TaxJar answered.
+		 * @param object       $tax       TaxJar response tax node.
+		 * @param array        $body      Request body, with the customer's address as typed
+		 *                                in its `to_*` fields.
+		 * @param array        $sent_body Request body as sent to TaxJar. Its `to_zip`,
+		 *                                `to_city` and `to_street` can hold the address
+		 *                                TaxJar's address validation checked (a ZIP+4, a
+		 *                                corrected city or street) instead of the typed one.
+		 */
+		$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body, $sent_body ) );
 
 		if ( $new_tax_rate === $original_rate ) {
 			return $taxjar_resp_tax;
@@ -4039,8 +4068,17 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $body );
-		$taxes        = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
+		// The override filter's third argument has always held the address as typed, so
+		// callbacks that match it keep working. The body sent to TaxJar is its fourth.
+		$typed_body               = $destination_for_tax !== $destination ? array_merge( $body, $destination->to_taxjar_body( 'to_' ) ) : $body;
+		$outer_sent_body          = $this->override_sent_body;
+		$this->override_sent_body = $body;
+		try {
+			$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $typed_body );
+		} finally {
+			$this->override_sent_body = $outer_sent_body;
+		}
+		$taxes = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
 
 		return $taxes;
 	} // End calculate_tax().
