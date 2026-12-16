@@ -306,6 +306,18 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 	}
 
 	/**
+	 * Delete the store's saved tax rates: those the fixture and the tax service's answers
+	 * saved. The order keeps the rates it recorded.
+	 */
+	private function delete_saved_rates() {
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" );
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" );
+		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient%tj_tax_%'" );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+	}
+
+	/**
 	 * Move a line's product to another tax class in the catalog.
 	 *
 	 * @param WC_Order $order     Order.
@@ -584,6 +596,68 @@ class WP_Test_WC_Connect_TaxJar_Recalculate_Product_Tax_Class extends WC_Unit_Te
 		$this->assertSame(
 			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product. T-shirt got no tax, because the sales tax service did not answer and the store has no saved Clothing 20010 tax rates for the order\'s address.' ),
 			$this->class_notes( $order ),
+			'one note: ' . implode( ' | ', $this->note_texts( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox When the tax service doesn't answer and the store has no saved rates for the address, the order keeps its tax and a moved line gets none: the rates of its old class are not lent to it, and the one note says so.
+	 */
+	public function test_recalculate_without_answer_or_saved_rates_keeps_tax_and_moved_line_gets_none() {
+		$fixture = $this->create_placed_order();
+		$this->delete_saved_rates();
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$this->taxjar_down = true;
+
+		$order = $this->press_recalculate( $fixture['order'] );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['shirt'] )->get_tax_class(), 'the T-shirt line follows its product' );
+		$this->assertCount( 1, $this->requests, 'Recalculate asks the tax service once' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: the order has no Clothing 20010 rate, and its Standard 6% is not lent to it' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['mug'] ), 0.001, 'Mug: unchanged, keeps its 6%' );
+		$this->assertEqualsWithDelta( 1.20, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 31.20, (float) $order->get_total(), 0.001, 'order total' );
+
+		$this->assertSame(
+			array( 'Tax class of T-shirt changed from Standard to Clothing 20010 to match the product. Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. Check the order\'s address and its tax. Tax updated from $1.80 to $1.20 because the order changed. The tax rates already saved on the order were used. No tax was added for T-shirt, because the order has no recorded tax rate for it. Check the tax on this order.' ),
+			$this->class_notes( $order ),
+			'one note: ' . implode( ' | ', $this->note_texts( $order ) )
+		);
+	}
+
+	/**
+	 * @testdox When the tax service doesn't answer and the store has no saved rates for the address, a moved line is taxed at the rates the order already has in its new class.
+	 */
+	public function test_recalculate_without_answer_or_saved_rates_taxes_moved_line_at_order_rates_of_new_class() {
+		$fixture = $this->create_placed_order();
+		// An answered Recalculate moves the T-shirt: the order now has a Clothing 20010 rate (2.9%).
+		$this->move_product( $fixture['order'], $fixture['shirt'], $this->clothing_slug );
+		$order = $this->press_recalculate( $fixture['order'] );
+		$this->assertEqualsWithDelta( 1.49, (float) $order->get_cart_tax(), 0.001, 'answered: T-shirt 0.29 + Mug 1.20' );
+
+		// The next Recalculate is a new request: it doesn't see what this one saved.
+		$property = new ReflectionProperty( $this->integration, 'order_item_base_before_save' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array() );
+		$this->forget_created_in_request();
+		$this->requests = array();
+
+		$this->delete_saved_rates();
+		$this->move_product( $order, $fixture['mug'], $this->clothing_slug );
+		$this->taxjar_down = true;
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $this->clothing_slug, $order->get_item( $fixture['mug'] )->get_tax_class(), 'the Mug line follows its product' );
+		$this->assertEqualsWithDelta( 0.29, $this->item_tax( $order, $fixture['shirt'] ), 0.001, 'T-shirt: unchanged' );
+		$this->assertEqualsWithDelta( 0.58, $this->item_tax( $order, $fixture['mug'] ), 0.001, 'Mug: $20 at the order\'s Clothing 20010 2.9%, not its old 6%' );
+		$this->assertEqualsWithDelta( 0.87, (float) $order->get_cart_tax(), 0.001, 'cart tax' );
+		$this->assertEqualsWithDelta( 30.87, (float) $order->get_total(), 0.001, 'order total' );
+
+		$notes = $this->class_notes( $order );
+		$this->assertSame(
+			'Tax class of Mug changed from Standard to Clothing 20010 to match the product. Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. Check the order\'s address and its tax. Tax updated from $1.49 to $0.87 because the order changed. The tax rates already saved on the order were used.',
+			end( $notes ),
 			'one note: ' . implode( ' | ', $this->note_texts( $order ) )
 		);
 	}

@@ -7,6 +7,9 @@
 
 use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
+use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
+use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use Automattic\WooCommerce\Utilities\OrderUtil;
 
 /**
  * Class WP_Test_WC_Connect_TaxJar_Untaxed_Orders
@@ -80,11 +83,25 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $failed_carts = array();
 
 	/**
+	 * The order the last Recalculate gave WooCommerce to print in its response.
+	 *
+	 * @var WC_Order|null
+	 */
+	private $recalculate_response;
+
+	/**
 	 * Hooks a test added to act as WooCommerce Subscriptions, removed on tear down.
 	 *
 	 * @var array[] Hook name, callback, priority.
 	 */
 	private $subscriptions_hooks = array();
+
+	/**
+	 * The HPOS setting before use_order_storage() changed it, or null when it did not.
+	 *
+	 * @var string|false|null
+	 */
+	private $hpos_option = null;
 
 	/**
 	 * Load the integration's dependencies.
@@ -194,6 +211,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			WC_Subscriptions_Cart::$calculation_type = 'none';
 		}
 		delete_option( 'woocommerce_feature_fulfillments_enabled' );
+		if ( null !== $this->hpos_option ) {
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $this->hpos_option );
+			$this->hpos_option = null;
+			remove_filter( 'wc_allow_changing_orders_storage_while_sync_is_pending', '__return_true' );
+		}
 		wc_clear_notices();
 		WC()->cart->empty_cart();
 		WC()->session->set( 'order_awaiting_payment', null );
@@ -382,9 +404,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 	/**
 	 * A saved 6% Colorado rate, as an earlier lookup or the merchant leaves in the table.
+	 *
+	 * @return int The rate's id.
 	 */
 	private function save_colorado_rate() {
-		WC_Tax::_insert_tax_rate(
+		return WC_Tax::_insert_tax_rate(
 			array(
 				'tax_rate_country'  => 'US',
 				'tax_rate_state'    => 'CO',
@@ -501,29 +525,35 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	/**
 	 * Press the order screen's Recalculate button for a Denver address.
 	 *
-	 * @param WC_Order $order Order.
+	 * @param WC_Order $order   Order.
+	 * @param array    $items   The order items form, as WooCommerce's wc_save_order_items() reads it. Empty: nothing edited.
+	 * @param array    $address Address fields that differ from the Denver address in the form.
 	 * @return WC_Order The order read back.
 	 */
-	private function press_recalculate( WC_Order $order ) {
+	private function press_recalculate( WC_Order $order, array $items = array(), array $address = array() ) {
 		global $wp_filter;
 
-		$post  = array(
-			'order_id' => $order->get_id(),
-			'items'    => '',
-			'country'  => 'US',
-			'state'    => 'CO',
-			'postcode' => '80202',
-			'city'     => 'Denver',
-			'street'   => '1 Test St',
+		$post  = array_merge(
+			array(
+				'order_id' => $order->get_id(),
+				'items'    => http_build_query( $items ),
+				'country'  => 'US',
+				'state'    => 'CO',
+				'postcode' => '80202',
+				'city'     => 'Denver',
+				'street'   => '1 Test St',
+			),
+			$address
 		);
 		$_POST = $post; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The request Recalculate posts.
 
-		$saved_hook = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
+		$this->recalculate_response = null;
+		$saved_hook                 = $wp_filter['wp_ajax_woocommerce_calc_line_taxes'] ?? null;
 		remove_all_actions( 'wp_ajax_woocommerce_calc_line_taxes' );
 		add_action(
 			'wp_ajax_woocommerce_calc_line_taxes',
-			static function () use ( $post ) {
-				wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+			function () use ( $post ) {
+				$this->recalculate_response = wc_get_container()->get( Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
 			}
 		);
 		add_filter( 'wp_doing_ajax', '__return_true' );
@@ -1094,6 +1124,15 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order        = $this->press_recalculate( $order );
 		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed once the tax service answered.' );
 
+		// The merchant takes the tax lines off, as the order screen's delete icon on each
+		// does. Recalculate keeps an order's tax when the tax service does not answer, so
+		// only an order with no tax line is left with none by an outage.
+		foreach ( $order->get_taxes() as $tax_item ) {
+			wc_delete_order_item( $tax_item->get_id() );
+			$order = wc_get_order( $order->get_id() );
+			$order->calculate_totals( false );
+		}
+
 		$this->start_new_request();
 		$this->reset_rate_table();
 		$this->forget_cached_answers();
@@ -1318,19 +1357,1362 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Recalculate that drops an unpaid order's tax because of no answer says so.
+	 * An unpaid order Recalculate taxed from TaxJar's answer, $6.00, then the tax service
+	 * stops answering. The saved rows the answer wrote are for this address; without them
+	 * no rate applies. The cached answer is dropped too, as it is after an hour.
+	 *
+	 * @param int $lines Optional: how many $100 lines the order has. Default 1.
+	 * @return WC_Order
 	 */
-	public function test_recalculate_that_drops_tax_without_an_answer_is_told() {
-		$order = $this->press_recalculate( $this->admin_order() );
-		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed first.' );
+	private function taxed_order_in_an_outage( $lines = 1 ) {
+		$order = $this->admin_order();
+		if ( 1 < $lines ) {
+			for ( $line = 1; $line < $lines; $line++ ) {
+				$order->add_product( $this->create_product(), 1 );
+			}
+			$order->calculate_totals( false );
+			$order->save();
+		}
+		$order = $this->press_recalculate( $order );
+		$this->assertEqualsWithDelta( 6.0 * $lines, (float) $order->get_total_tax(), 0.001, 'Taxed first.' );
 
-		// The saved rows TaxJar's answer wrote are for this address; without them no rate
-		// applies. The cached answer is dropped too, as it is after an hour.
+		$this->start_new_request();
 		$this->reset_rate_table();
 		$this->forget_cached_answers();
 		$this->taxjar = 503;
 
-		$this->assert_untaxed_and_told( $this->press_recalculate( $order ) );
+		return $order;
+	}
+
+	/**
+	 * The order items form with the order's one line set to a quantity of $100 each, and
+	 * its tax scaled with it, as the order screen's script posts it.
+	 *
+	 * @param WC_Order $order    Order.
+	 * @param int      $quantity New quantity.
+	 * @return array
+	 */
+	private function quantity_form( WC_Order $order, $quantity ) {
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$taxes   = $item->get_taxes();
+		$scale   = static function ( $tax ) use ( $item, $quantity ) {
+			return wc_format_decimal( (float) $tax / max( 1, $item->get_quantity() ) * $quantity );
+		};
+
+		return array(
+			'order_item_id'        => array( $item_id ),
+			'order_item_name'      => array( $item_id => $item->get_name() ),
+			'order_item_qty'       => array( $item_id => (string) $quantity ),
+			'order_item_tax_class' => array( $item_id => $item->get_tax_class() ),
+			'line_subtotal'        => array( $item_id => (string) ( 100 * $quantity ) ),
+			'line_total'           => array( $item_id => (string) ( 100 * $quantity ) ),
+			'line_subtotal_tax'    => array( $item_id => array_map( $scale, $taxes['subtotal'] ) ),
+			'line_tax'             => array( $item_id => array_map( $scale, $taxes['total'] ) ),
+		);
+	}
+
+	/**
+	 * The note for an order whose tax could not be looked up and was kept.
+	 *
+	 * @return string
+	 */
+	private static function failed_lookup_note() {
+		return 'Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. Check the order\'s address and its tax.';
+	}
+
+	/**
+	 * @testdox Recalculate with no answer on an unpaid order that had tax keeps that tax, says the lookup failed, and asks again next time (decision D-1 on WOOTAX-436).
+	 */
+	public function test_recalculate_without_an_answer_keeps_an_unpaid_orders_tax() {
+		$order     = $this->taxed_order_in_an_outage();
+		$tax_lines = array_map(
+			static function ( $tax_item ) {
+				return array( $tax_item->get_rate_id(), $tax_item->get_label(), (float) $tax_item->get_tax_total() );
+			},
+			array_values( $order->get_taxes() )
+		);
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame(
+			$tax_lines,
+			array_map(
+				static function ( $tax_item ) {
+					return array( $tax_item->get_rate_id(), $tax_item->get_label(), (float) $tax_item->get_tax_total() );
+				},
+				array_values( $order->get_taxes() )
+			),
+			'Its tax lines are kept.'
+		);
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The total keeps the tax.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $this->recalculate_response->get_total_tax(), 0.001, 'Recalculate\'s response shows the kept tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the order has no tax.' );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::kept_tax_note(), $this->notes( $order )[0], 'The note says the lookup failed and the tax was kept.' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked: asked again next time.' );
+		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $order ) );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a quantity change taxes the new amount at the order's recorded rate.
+	 */
+	public function test_recalculate_without_an_answer_after_an_amount_change_uses_the_recorded_rate() {
+		$order = $this->taxed_order_in_an_outage();
+
+		$order = $this->press_recalculate( $order, $this->quantity_form( $order, 2 ) );
+
+		$this->assertSame( 2, current( $order->get_items() )->get_quantity(), 'The new quantity is saved.' );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, '6% on $200.' );
+		$this->assertEqualsWithDelta( 212.0, (float) $order->get_total(), 0.001 );
+		$this->assertEqualsWithDelta( 12.0, (float) $this->recalculate_response->get_total_tax(), 0.001, 'Recalculate\'s response shows it.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids() );
+		$note = $this->notes( $order )[0];
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $note );
+		$this->assertStringContainsString( 'because the order changed. The tax rates already saved on the order were used.', $note );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer for a new address keeps the order's tax and says it was not updated for that address.
+	 */
+	public function test_recalculate_without_an_answer_for_a_new_address_keeps_the_tax() {
+		$order = $this->taxed_order_in_an_outage();
+
+		$order = $this->press_recalculate( $order, array(), array( 'postcode' => '80203' ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids() );
+		$this->assertSame(
+			'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address. The tax this order already had was kept. Check the order\'s address and its tax.',
+			$this->notes( $order )[0]
+		);
+	}
+
+	/**
+	 * @testdox An order Recalculate kept the tax of while the tax service did not answer is looked up on its next edit, and the answer replaces the kept tax.
+	 */
+	public function test_order_that_kept_its_tax_in_an_outage_is_looked_up_again() {
+		$order = $this->press_recalculate( $this->taxed_order_in_an_outage() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Kept.' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The tax service is asked again.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes.' );
+	}
+
+	/**
+	 * @testdox A paid order keeps the tax it was charged on Recalculate with no answer, and gets no note about the lookup: its tax is locked.
+	 */
+	public function test_recalculate_of_a_paid_order_with_tax_without_an_answer_keeps_it() {
+		$order = $this->taxed_order_in_an_outage();
+		$order->set_status( 'processing' );
+		$order->set_date_paid( time() );
+		$order->save();
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Not looked up.' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax charged.' );
+		$this->assertNotContains( self::failed_lookup_note(), $this->notes( $order ) );
+		$this->assertNotContains( self::kept_tax_note(), $this->notes( $order ) );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked.' );
+	}
+
+	/**
+	 * An unpaid order TaxJar answered with no tax, so it has the "no tax charged"
+	 * record; then the tax service stops answering, and no rate is saved for the address.
+	 *
+	 * @param WC_Order $order An order TaxJar has not answered for yet.
+	 * @return WC_Order
+	 */
+	private function answered_with_no_tax_in_an_outage( WC_Order $order ) {
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'TaxJar taxed none of it.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001 );
+
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$this->start_new_request();
+
+		return $order;
+	}
+
+	/**
+	 * @testdox Recalculate with no answer of an order TaxJar answered with no tax keeps $0 and adds no note that the store has no saved rates: the $0 is TaxJar's answer (decision D-6 on services#3083).
+	 */
+	public function test_recalculate_without_an_answer_of_an_order_answered_with_no_tax_is_not_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+		$lookups      = $this->lookups;
+
+		$order = $this->press_recalculate( $order );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked: asked again next time.' );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, which changes nothing its tax is based on, keeps $0 and says the lookup failed, not that the store has no saved rates (decision D-6 on services#3083).
+	 */
+	public function test_rest_edit_without_an_answer_of_an_order_answered_with_no_tax_is_not_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->rest_create() );
+		// Recalculate during the outage marks it, so the next edit asks again.
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->start_new_request();
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a quantity change on an order TaxJar answered with no tax: the changed line got no tax because of the outage, so it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_of_a_changed_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+
+		$order = $this->press_recalculate( $order, $this->quantity_form( $order, 2 ) );
+
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	// Recalculate in an outage after the order screen's Add item(s), Save or Update,
+	// each its own request (review of services#3133).
+
+	/**
+	 * The order screen's item fields as the browser posts them (html-order-item.php):
+	 * every line has a tax field for each tax rate on the order, holding the tax the line
+	 * carries under that rate, or nothing.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $edits Optional changes, keyed by item id: 'qty' and 'total'.
+	 * @return array
+	 */
+	private function order_screen_form( WC_Order $order, array $edits = array() ) {
+		$rate_ids = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+
+		$form = array();
+		foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item_id => $item ) {
+			$edit  = $edits[ $item_id ] ?? array();
+			$taxes = $item->get_taxes();
+
+			$form['order_item_id'][]                  = $item_id;
+			$form['order_item_name'][ $item_id ]      = $item->get_name();
+			$form['order_item_qty'][ $item_id ]       = (string) ( $edit['qty'] ?? $item->get_quantity() );
+			$form['order_item_tax_class'][ $item_id ] = $item->get_tax_class();
+			$form['line_subtotal'][ $item_id ]        = (string) ( $edit['total'] ?? $item->get_subtotal() );
+			$form['line_total'][ $item_id ]           = (string) ( $edit['total'] ?? $item->get_total() );
+			foreach ( $rate_ids as $rate_id ) {
+				$form['line_tax'][ $item_id ][ $rate_id ]          = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+				$form['line_subtotal_tax'][ $item_id ][ $rate_id ] = (string) ( $taxes['subtotal'][ $rate_id ] ?? '' );
+			}
+		}
+
+		return $form;
+	}
+
+	/**
+	 * Press the order screen's Add item(s) button, in its own request: what
+	 * WC_AJAX::maybe_add_order_item() does to the order. It reads the order, saves the
+	 * line edits the form sends with it, if any, adds the line to the order it read, and
+	 * recalculates nothing.
+	 *
+	 * @param WC_Order   $order   Order.
+	 * @param WC_Product $product Product to add.
+	 * @param array      $items   Optional: the form's item fields, sent while lines are being edited. See order_screen_form().
+	 * @return int The new line's id.
+	 */
+	private function press_add_items( WC_Order $order, WC_Product $product, array $items = array() ) {
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		if ( $items ) {
+			wc_save_order_items( $order->get_id(), $items );
+		}
+		$item_id = $order->add_product( $product, 1, array( 'order' => $order ) );
+		do_action( 'woocommerce_ajax_order_items_added', array( $item_id => $order->get_item( $item_id ) ), $order );
+		$this->start_new_request();
+
+		return $item_id;
+	}
+
+	/**
+	 * Press the order screen's Save button after editing lines, in its own request:
+	 * WC_AJAX::save_order_items() saves the form's item fields and recalculates nothing.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $items The form's item fields, see order_screen_form().
+	 * @return WC_Order The order read back.
+	 */
+	private function press_save( WC_Order $order, array $items ) {
+		$this->start_new_request();
+		wc_save_order_items( $order->get_id(), $items );
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Press the order screen's Update button, in its own request:
+	 * woocommerce_process_shop_order_meta, with WooCommerce's two order meta boxes at
+	 * their priorities. The items box saves the form's item fields (priority 10); the
+	 * order data box then saves what the address pencil changed, and recalculates
+	 * nothing (priority 40).
+	 *
+	 * @param WC_Order $order Order.
+	 * @param array    $items The form's item fields, see order_screen_form().
+	 * @param array    $props Order props the order data box saves, such as 'shipping_postcode'.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_update( WC_Order $order, array $items, array $props = array() ) {
+		$this->start_new_request();
+		$order_id   = $order->get_id();
+		$save_items = static function ( $id ) use ( $items ) {
+			wc_save_order_items( $id, $items );
+		};
+		$save_order = static function ( $id ) use ( $props ) {
+			$order = wc_get_order( $id );
+			$order->set_props( $props );
+			$order->save();
+		};
+
+		add_action( 'woocommerce_process_shop_order_meta', $save_items, 10 );
+		add_action( 'woocommerce_process_shop_order_meta', $save_order, 40 );
+		try {
+			do_action( 'woocommerce_process_shop_order_meta', $order_id, wc_get_order( $order_id ) );
+		} finally {
+			remove_action( 'woocommerce_process_shop_order_meta', $save_items, 10 );
+			remove_action( 'woocommerce_process_shop_order_meta', $save_order, 40 );
+		}
+		$this->start_new_request();
+
+		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * A $50 product.
+	 *
+	 * @return WC_Product
+	 */
+	private function create_50_product() {
+		$product = $this->create_product();
+		$product->set_regular_price( '50' );
+		$product->save();
+
+		return $product;
+	}
+
+	/**
+	 * The new Denver ZIP code the order's addresses are saved with.
+	 *
+	 * @return array Order props for press_update().
+	 */
+	private static function new_postcode_props() {
+		return array(
+			'billing_postcode'  => '80203',
+			'shipping_postcode' => '80203',
+		);
+	}
+
+	/**
+	 * The note for an order whose tax could not be looked up on Recalculate and was kept
+	 * as it was.
+	 *
+	 * @return string
+	 */
+	private static function kept_tax_note() {
+		return 'Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. The tax this order already had was kept. Check the order\'s address and its tax.';
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a line's total was saved with Save taxes the saved total at the order's recorded rates.
+	 */
+	public function test_recalculate_without_an_answer_after_a_saved_line_total_uses_the_recorded_rate() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Save recalculates nothing.' );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+		$this->assertEqualsWithDelta( 53.0, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$note = $this->notes( $order )[0];
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $note );
+		$this->assertStringContainsString( 'because the order changed. The tax rates already saved on the order were used.', $note );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after a line's quantity was saved with Update taxes the saved quantity at the order's recorded rates.
+	 */
+	public function test_recalculate_without_an_answer_after_a_quantity_saved_with_update_uses_the_recorded_rate() {
+		$order = $this->taxed_order_in_an_outage();
+		$order = $this->press_update( $order, $this->quantity_form( $order, 2 ) );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, '6% on $200.' );
+		$this->assertEqualsWithDelta( 212.0, (float) $order->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Add item(s) taxes the added line at the recorded rates of the order's lines in its tax class.
+	 */
+	public function test_recalculate_without_an_answer_after_add_items_taxes_the_added_line() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = $this->press_add_items( $order, $this->create_50_product() );
+
+		$order = $this->press_recalculate( wc_get_order( $order->get_id() ), $this->order_screen_form( wc_get_order( $order->get_id() ) ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $item_id )->get_total_tax(), 0.001, '6% on the added $50.' );
+		$this->assertEqualsWithDelta( 9.0, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 159.0, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * Where orders are stored: in the HPOS tables, or in the posts tables.
+	 *
+	 * @return array
+	 */
+	public function provide_order_storage() {
+		return array(
+			'HPOS on'  => array( true ),
+			'HPOS off' => array( false ),
+		);
+	}
+
+	/**
+	 * Store orders in the HPOS tables or in the posts tables for this test; tear_down()
+	 * restores the setting.
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	private function use_order_storage( $hpos ) {
+		if ( ! class_exists( OrderUtil::class ) || ! class_exists( DataSynchronizer::class ) ) {
+			$this->markTestSkipped( 'This WooCommerce has no HPOS.' );
+		}
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() !== $hpos ) {
+			$synchronizer = wc_get_container()->get( DataSynchronizer::class );
+			if ( ! $synchronizer->check_orders_table_exists() ) {
+				$synchronizer->create_database_tables();
+			}
+
+			// Earlier tests' orders are not synced to the other tables: this one makes its own.
+			add_filter( 'wc_allow_changing_orders_storage_while_sync_is_pending', '__return_true' );
+			$this->hpos_option = get_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, false );
+			update_option( CustomOrdersTableController::CUSTOM_ORDERS_TABLE_USAGE_ENABLED_OPTION, $hpos ? 'yes' : 'no' );
+		}
+
+		$this->assertSame( $hpos, OrderUtil::custom_orders_table_usage_is_enabled() );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Add item(s) was pressed while a line was being edited taxes both the edited line and the added one at the order's recorded rates.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_add_items_with_an_unsaved_line_edit_taxes_both( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+
+		// The $100 line is set to $40 in the editor, not saved: Add item(s) sends it along.
+		$new_id = $this->press_add_items( $order, $this->create_50_product(), $this->order_screen_form( $order, array( $item_id => array( 'total' => '40' ) ) ) );
+		$order  = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Add item(s) recalculates nothing.' );
+		$this->assertCount( 1, $order->get_meta( '_wc_connect_taxjar_tax_base_edits', false ), 'One record of the edits.' );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 2.4, (float) $order->get_item( $item_id )->get_total_tax(), 0.001, '6% on the edited $40.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $new_id )->get_total_tax(), 0.001, '6% on the added $50.' );
+		$this->assertEqualsWithDelta( 5.4, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 95.4, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $this->notes( $order )[0] );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edits are taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save on one line, then Add item(s) while another line was being edited, taxes all three changes at the order's recorded rates.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_then_add_items_with_an_unsaved_line_edit_taxes_all_changes( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order    = $this->taxed_order_in_an_outage( 2 );
+		$item_ids = array_keys( $order->get_items() );
+		$first_id = $item_ids[0];
+		$next_id  = $item_ids[1];
+
+		$order  = $this->press_save( $order, $this->order_screen_form( $order, array( $first_id => array( 'total' => '50' ) ) ) );
+		$new_id = $this->press_add_items( $order, $this->create_50_product(), $this->order_screen_form( $order, array( $next_id => array( 'total' => '40' ) ) ) );
+		$order  = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'Save and Add item(s) recalculate nothing.' );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $first_id )->get_total_tax(), 0.001, '6% on the saved $50.' );
+		$this->assertEqualsWithDelta( 2.4, (float) $order->get_item( $next_id )->get_total_tax(), 0.001, '6% on the edited $40.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_item( $new_id )->get_total_tax(), 0.001, '6% on the added $50.' );
+		$this->assertEqualsWithDelta( 8.4, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 148.4, (float) $order->get_total(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after the address was saved with Update keeps the tax and says it was not updated for the new address.
+	 */
+	public function test_recalculate_without_an_answer_after_an_address_saved_with_update_says_so() {
+		$order = $this->taxed_order_in_an_outage();
+		$order = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+		$this->assertSame( '80203', $order->get_shipping_postcode() );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ), array( 'postcode' => '80203' ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame(
+			'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address. The tax this order already had was kept. Check the order\'s address and its tax.',
+			$this->notes( $order )[0]
+		);
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Add item(s) on an order TaxJar answered with no tax: the added line got no tax because of the outage, so it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_after_add_items_on_an_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+		$this->press_add_items( $order, $this->create_50_product() );
+
+		$order = $this->press_recalculate( wc_get_order( $order->get_id() ), $this->order_screen_form( wc_get_order( $order->get_id() ) ) );
+
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Add item(s) on an order TaxJar answered with no tax: the added line got no tax because of the outage, so it is noted untaxed, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_add_items_on_an_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->rest_create() );
+		// Recalculate during the outage marks it, so the next edit asks again.
+		$order = $this->press_recalculate( $order );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+		$this->press_add_items( $order, $this->create_50_product() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The REST edit did not tax the added line.' );
+	}
+
+	// A REST edit counts the order screen's edits as Recalculate does: only what is
+	// still different from what the order was taxed on (review of services#3133).
+
+	/**
+	 * A REST order TaxJar answered with no tax, then marked by a Recalculate in the
+	 * outage, so the next REST edit asks again. Recalculate leaves it unchanged: no note
+	 * says the store has no saved rates.
+	 *
+	 * @return WC_Order
+	 */
+	private function rest_order_answered_with_no_tax_marked_in_an_outage() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->press_recalculate( $this->answered_with_no_tax_in_an_outage( $this->rest_create() ) );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+
+		return $order;
+	}
+
+	/**
+	 * Press a line's delete icon on the order screen, in its own request: what
+	 * WC_AJAX::remove_order_item() does once it has checked the request. It deletes the
+	 * line, then taxes the order for the address in the form.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line to delete.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_delete( WC_Order $order, $item_id ) {
+		global $wp_filter;
+
+		$this->start_new_request();
+		$post  = array(
+			'order_id'       => $order->get_id(),
+			'order_item_ids' => (string) $item_id,
+			'country'        => 'US',
+			'state'          => 'CO',
+			'postcode'       => '80202',
+			'city'           => 'Denver',
+		);
+		$_POST = $post; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The request the delete icon posts.
+
+		$saved_hook = $wp_filter['wp_ajax_woocommerce_remove_order_item'] ?? null;
+		remove_all_actions( 'wp_ajax_woocommerce_remove_order_item' );
+		add_action(
+			'wp_ajax_woocommerce_remove_order_item',
+			static function () use ( $post ) {
+				wc_delete_order_item( absint( $post['order_item_ids'] ) );
+				$order = wc_get_order( $post['order_id'] );
+				$order->calculate_taxes(
+					array(
+						'country'  => $post['country'],
+						'state'    => $post['state'],
+						'postcode' => $post['postcode'],
+						'city'     => wc_strtoupper( $post['city'] ),
+					)
+				);
+				$order->calculate_totals( false );
+			}
+		);
+		add_filter( 'wp_doing_ajax', '__return_true' );
+
+		try {
+			do_action( 'wp_ajax_woocommerce_remove_order_item' );
+		} finally {
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_all_actions( 'wp_ajax_woocommerce_remove_order_item' );
+			if ( null !== $saved_hook ) {
+				$wp_filter['wp_ajax_woocommerce_remove_order_item'] = $saved_hook; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restores the hook this helper swapped.
+			}
+			$_POST = array();
+		}
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Assert a REST edit with no answer kept TaxJar's $0 and said only that the lookup failed.
+	 *
+	 * @param WC_Order $order   The order after the edit.
+	 * @param int      $lookups Lookups before the edit.
+	 */
+	private function assert_rest_edit_keeps_answered_no_tax( WC_Order $order, $lookups ) {
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame( self::failed_lookup_note(), $this->notes( $order )[0], 'The note says the lookup failed.' );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line was saved at another amount and saved back, keeps $0 with no untaxed note, as Recalculate does: the line is what it was taxed on.
+	 */
+	public function test_rest_edit_without_an_answer_after_a_line_amount_saved_back_is_not_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$total   = (string) $item->get_total();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => $total ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The first Save is remembered.' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line saved at another amount, is noted untaxed: the changed line got no tax because of the outage.
+	 */
+	public function test_rest_edit_without_an_answer_after_a_line_amount_saved_is_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after a line was added with Add item(s) and deleted, keeps $0 with no untaxed note, as Recalculate does: the added line is gone.
+	 */
+	public function test_rest_edit_without_an_answer_after_add_items_and_delete_is_not_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$item_id = $this->press_add_items( $order, $this->create_50_product() );
+		$order   = $this->press_delete( wc_get_order( $order->get_id() ), $item_id );
+		$this->assertFalse( $order->get_item( $item_id ), 'The added line is deleted.' );
+		$this->assertCount( 1, $order->get_items() );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'The delete is not noted untaxed. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after its address was saved with Update and changed back, keeps $0 with no untaxed note, as Recalculate does: the order is at the address it was taxed at.
+	 */
+	public function test_rest_edit_without_an_answer_after_an_address_saved_back_is_not_noted_untaxed() {
+		$order = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$order = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Update remembers the address it was taxed at.' );
+		$order = $this->press_update(
+			$order,
+			$this->order_screen_form( $order ),
+			array(
+				'billing_postcode'  => '80202',
+				'shipping_postcode' => '80202',
+			)
+		);
+		$this->assertSame( '80202', $order->get_shipping_postcode() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer of an order TaxJar answered with no tax, after its address was saved with Update, is noted untaxed: the $0 is not TaxJar's answer for that address.
+	 */
+	public function test_rest_edit_without_an_answer_after_an_address_saved_is_noted_untaxed() {
+		$order   = $this->rest_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after the address of an order TaxJar answered with no tax was saved with Update: the $0 is not TaxJar's answer for that address, so it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_after_an_address_saved_on_an_order_answered_with_no_tax_is_noted_untaxed() {
+		$this->taxjar = 'no_tax';
+		$order        = $this->answered_with_no_tax_in_an_outage( $this->press_recalculate( $this->admin_order() ) );
+		$order        = $this->press_update( $order, $this->order_screen_form( $order ), self::new_postcode_props() );
+
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ), array( 'postcode' => '80203' ) );
+
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	// Save or Update switches the shipping method to or from local pickup, which moves
+	// the address the order is taxed at to or from the store's, then Recalculate or a
+	// REST edit in an outage (review of services#3133).
+
+	/**
+	 * Customer addresses away from the Denver store, in the order's field shape: Portland,
+	 * Oregon, which has no sales tax, so its orders are not looked up, and Boulder,
+	 * Colorado, which is.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return array
+	 */
+	private static function customer_address( $where ) {
+		$address = 'portland' === $where
+			? array(
+				'state'    => 'OR',
+				'postcode' => '97201',
+				'city'     => 'Portland',
+			)
+			: array(
+				'state'    => 'CO',
+				'postcode' => '80302',
+				'city'     => 'Boulder',
+			);
+
+		return array_merge(
+			array(
+				'country'   => 'US',
+				'address_1' => '1 Test Ave',
+				'email'     => 'shopper@example.com',
+			),
+			$address
+		);
+	}
+
+	/**
+	 * A customer address as the order screen's Recalculate posts it.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return array Address fields for press_recalculate().
+	 */
+	private static function form_address( $where ) {
+		$address = self::customer_address( $where );
+
+		return array(
+			'state'    => $address['state'],
+			'postcode' => $address['postcode'],
+			'city'     => $address['city'],
+			'street'   => $address['address_1'],
+		);
+	}
+
+	/**
+	 * An unpaid order made in the admin for a customer away from the store: the $100
+	 * product and a $10 shipping line, no tax yet.
+	 *
+	 * @param string $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @param string $where     'portland' or 'boulder'.
+	 * @return WC_Order
+	 */
+	private function order_shipped_by( $method_id, $where ) {
+		$order = wc_create_order();
+		$order->set_address( self::customer_address( $where ), 'billing' );
+		$order->set_address( self::customer_address( $where ), 'shipping' );
+		$order->add_product( $this->create_product(), 1 );
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_props(
+			array(
+				'method_id'    => $method_id,
+				'method_title' => 'local_pickup' === $method_id ? 'Local pickup' : 'Flat rate',
+				'total'        => '10',
+			)
+		);
+		$order->add_item( $shipping );
+		$order->calculate_totals( false );
+		$order->save();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * The order items form with the order's shipping lines set to a method, at the same
+	 * cost, as the order screen's script posts them (html-order-shipping.php).
+	 *
+	 * @param WC_Order $order     Order.
+	 * @param string   $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @return array
+	 */
+	private function shipping_method_form( WC_Order $order, $method_id ) {
+		$form     = $this->order_screen_form( $order );
+		$rate_ids = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+
+		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
+			$taxes = $item->get_taxes();
+
+			$form['shipping_method_id'][]              = $item_id;
+			$form['shipping_method'][ $item_id ]       = $method_id;
+			$form['shipping_method_title'][ $item_id ] = 'local_pickup' === $method_id ? 'Local pickup' : 'Flat rate';
+			$form['shipping_cost'][ $item_id ]         = (string) $item->get_total();
+			$form['shipping_taxes'][ $item_id ]        = array();
+			foreach ( $rate_ids as $rate_id ) {
+				$form['shipping_taxes'][ $item_id ][ $rate_id ] = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+			}
+		}
+
+		return $form;
+	}
+
+	/**
+	 * The order's shipping method ids.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private static function shipping_method_ids( WC_Order $order ) {
+		$method_ids = array();
+		foreach ( $order->get_shipping_methods() as $item ) {
+			$method_ids[] = $item->get_method_id();
+		}
+
+		return $method_ids;
+	}
+
+	/**
+	 * An order shipped by flat rate to a customer away from the store, with TaxJar's
+	 * answer of no tax, then the tax service stops answering. A Portland order is not
+	 * looked up: it records no tax charged all the same.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return WC_Order
+	 */
+	private function shipped_order_answered_with_no_tax_in_an_outage( $where ) {
+		$this->taxjar = 'no_tax';
+		$order        = $this->order_shipped_by( 'flat_rate', $where );
+		$order        = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( $where ) );
+
+		return $this->answered_with_no_tax_in_an_outage( $order );
+	}
+
+	/**
+	 * Press Save with the order's shipping switched to another method.
+	 *
+	 * @param WC_Order $order     Order.
+	 * @param string   $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @return WC_Order The order read back.
+	 */
+	private function save_shipping_method( WC_Order $order, $method_id ) {
+		$order = $this->press_save( $order, $this->shipping_method_form( $order, $method_id ) );
+		$this->assertSame( array( $method_id ), self::shipping_method_ids( $order ), 'Save switched the shipping method.' );
+		$this->assertEqualsWithDelta( 10.0, (float) $order->get_shipping_total(), 0.001, 'At the same cost.' );
+
+		return $order;
+	}
+
+	/**
+	 * The country, state and ZIP code of the address the order's edits record it was
+	 * taxed at.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array|null
+	 */
+	private static function recorded_taxed_at( WC_Order $order ) {
+		$edits = $order->get_meta( '_wc_connect_taxjar_tax_base_edits' );
+
+		return is_array( $edits['address'] ?? null ) ? array_slice( $edits['address'], 0, 3 ) : null;
+	}
+
+	/**
+	 * Where the order is shipped to.
+	 *
+	 * @return array
+	 */
+	public function provide_portland_or_boulder() {
+		return array(
+			'Portland, Oregon'  => array( 'portland' ),
+			'Boulder, Colorado' => array( 'boulder' ),
+		);
+	}
+
+	/**
+	 * Where orders are stored, and where the order is shipped to.
+	 *
+	 * @return array
+	 */
+	public function provide_order_storage_and_destination() {
+		$cases = array();
+		foreach ( $this->provide_order_storage() as $storage => list( $hpos ) ) {
+			foreach ( $this->provide_portland_or_boulder() as $destination => list( $where ) ) {
+				$cases[ $storage . ', ' . $destination ] = array( $hpos, $where );
+			}
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order TaxJar answered with no tax to local pickup: the order is taxed at the store now, and the $0 is not TaxJar's answer for it, so it is noted untaxed.
+	 *
+	 * @dataProvider provide_order_storage_and_destination
+	 *
+	 * @param bool   $hpos  Whether orders are stored in the HPOS tables.
+	 * @param string $where Where the order is shipped to.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_to_local_pickup_is_noted_untaxed( $hpos, $where ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( $where );
+		$order = $this->save_shipping_method( $order, 'local_pickup' );
+		$this->assertSame( array( 'US', self::customer_address( $where )['state'], self::customer_address( $where )['postcode'] ), self::recorded_taxed_at( $order ), 'Save remembers the address the order was taxed at.' );
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), self::form_address( $where ) );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked about the store address.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order TaxJar answered with no tax to local pickup and back keeps $0 with no untaxed note: the order is taxed where TaxJar answered for it.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_to_local_pickup_and_back_is_not_noted_untaxed( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'boulder' );
+		$order = $this->save_shipping_method( $order, 'local_pickup' );
+		$order = $this->save_shipping_method( $order, 'flat_rate' );
+		$this->assertCount( 1, $order->get_meta( '_wc_connect_taxjar_tax_base_edits', false ), 'One record of the edits.' );
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Update switched an order TaxJar answered with no tax to local pickup and saved a new ZIP code: the address it was taxed at is remembered, not the new one, and it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_after_update_switched_to_local_pickup_with_a_new_address_is_noted_untaxed() {
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'portland' );
+		$order = $this->press_update(
+			$order,
+			$this->shipping_method_form( $order, 'local_pickup' ),
+			array(
+				'billing_postcode'  => '97204',
+				'shipping_postcode' => '97204',
+			)
+		);
+		$this->assertSame( array( 'local_pickup' ), self::shipping_method_ids( $order ) );
+		$this->assertSame( '97204', $order->get_shipping_postcode() );
+		$this->assertSame( array( 'US', 'OR', '97201' ), self::recorded_taxed_at( $order ), 'Update remembers the address the order was taxed at.' );
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), array_merge( self::form_address( 'portland' ), array( 'postcode' => '97204' ) ) );
+
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order taxed at the store for local pickup to flat rate shipping to Boulder keeps the tax and says it was not updated for the new address.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_from_local_pickup_says_the_address_is_new( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->order_shipped_by( 'local_pickup', 'boulder' );
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), self::form_address( 'boulder' ) );
+		$tax   = (float) $order->get_total_tax();
+		$this->assertGreaterThan( 0.0, $tax, 'Taxed at the store first.' );
+
+		$this->start_new_request();
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$order        = $this->save_shipping_method( $order, 'flat_rate' );
+		$this->assertSame( array( 'US', 'CO', '80202' ), self::recorded_taxed_at( $order ), 'Save remembers the store address the order was taxed at.' );
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame(
+			'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address. The tax this order already had was kept. Check the order\'s address and its tax.',
+			$this->notes( $order )[0]
+		);
+	}
+
+	/**
+	 * A Boulder order shipped by flat rate that TaxJar answered with no tax, then marked
+	 * by a Recalculate in the outage, so the next REST edit asks again.
+	 *
+	 * @return WC_Order
+	 */
+	private function shipped_order_answered_with_no_tax_marked_in_an_outage() {
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'boulder' );
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+
+		return $order;
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Save switched an order TaxJar answered with no tax to local pickup is noted untaxed, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_save_switched_to_local_pickup_is_noted_untaxed() {
+		$order   = $this->shipped_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->save_shipping_method( $order, 'local_pickup' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Save switched an order TaxJar answered with no tax to local pickup and back keeps $0 with no untaxed note, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_save_switched_to_local_pickup_and_back_is_not_noted_untaxed() {
+		$order   = $this->shipped_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->save_shipping_method( $order, 'local_pickup' );
+		$order   = $this->save_shipping_method( $order, 'flat_rate' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
+	/**
+	 * @testdox Recalculate with an answer after Save taxes the order from the answer and forgets the saved edit, so a later outage keeps that tax as it is.
+	 */
+	public function test_answered_recalculate_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Save remembers the edit.' );
+
+		$this->taxjar = 'answer';
+		$order        = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * Whether the tax service answers a REST edit made between Save and Recalculate.
+	 *
+	 * @return array
+	 */
+	public function provide_service_up_or_down() {
+		return array(
+			'service up'   => array( 'answer' ),
+			'service down' => array( 503 ),
+		);
+	}
+
+	/**
+	 * @testdox A REST edit that changes nothing the tax is based on keeps the saved edit, so Recalculate with no answer still taxes the saved total at the order's recorded rates.
+	 *
+	 * @dataProvider provide_service_up_or_down
+	 *
+	 * @param string|int $taxjar How the tax service answers during the REST edit.
+	 */
+	public function test_rest_edit_that_keeps_the_tax_keeps_the_saved_edit( $taxjar ) {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$this->taxjar = $taxjar;
+		$order        = $this->rest_rename_customer( $order );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The rename asks nothing and keeps the tax.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The tax still follows the order before Save.' );
+
+		$this->start_new_request();
+		$this->taxjar = 503;
+		$order        = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+		$this->assertEqualsWithDelta( 53.0, (float) $order->get_total(), 0.001 );
+		$this->assertStringStartsWith( self::failed_lookup_note() . ' Tax updated from ', $this->notes( $order )[0] );
+	}
+
+	/**
+	 * @testdox A REST edit whose lookup gets no answer keeps the saved edit, which that edit did not see, so a later Recalculate with no answer still taxes it.
+	 */
+	public function test_unanswered_rest_edit_keeps_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$order = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The REST edit keeps the tax.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The REST edit did not tax the saved $50.' );
+
+		$this->start_new_request();
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ), array( 'postcode' => '80203' ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+	}
+
+	/**
+	 * @testdox A REST edit the tax service answers taxes the order from the answer and forgets the saved edit.
+	 */
+	public function test_answered_rest_edit_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+
+		$this->taxjar = 'answer';
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, 'Taxed from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Payment takes the saved edit off the order: a paid order's tax is not calculated again.
+	 */
+	public function test_payment_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+
+		$order->payment_complete();
+
+		$this->assertFalse( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
+
+	/**
+	 * @testdox A lookup with no answer after an answer in the same request keeps an edit saved between them, which no answer has taxed.
+	 */
+	public function test_unanswered_lookup_after_an_answer_in_one_request_keeps_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+
+		// One request, as an integration that saves the order more than once: an edit the
+		// tax service answers, the line saved at $50, then an edit whose lookup gets no answer.
+		$this->taxjar = 'answer';
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80203' ) ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Nothing saved yet.' );
+		wc_save_order_items( $order->get_id(), $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( wc_get_order( $order->get_id() )->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Save remembers the edit.' );
+		$this->taxjar = 503;
+		$order        = $this->rest_update( $order, array( 'shipping' => array( 'postcode' => '80202' ) ) );
+
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The last lookup got no answer.' );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'No answer taxed the saved $50.' );
+
+		// Still in the outage, with no rows the answer saved.
+		$this->start_new_request();
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$order = $this->press_recalculate( $order, $this->order_screen_form( $order ) );
+
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50.' );
+	}
+
+	/**
+	 * @testdox A calculation that taxes the order's lines from an answer of the same request, as the Store API does from the cart's lookup, forgets the saved edit.
+	 */
+	public function test_answer_applied_to_the_lines_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item    = current( $order->get_items() );
+		$item_id = $item->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Save remembers the edit.' );
+
+		// This request's answer, for the line's product, applied to the order's line.
+		$rate_id  = $this->save_colorado_rate();
+		$property = new ReflectionProperty( $this->integration, 'response_rate_ids' );
+		$property->setAccessible( true );
+		$property->setValue( $this->integration, array( $item->get_product_id() . '-0' => array( $rate_id ) ) );
+		$lookups = $this->lookups;
+
+		$order = wc_get_order( $order->get_id() );
+		$order->calculate_totals( true );
+		$order = wc_get_order( $order->get_id() );
+
+		$this->assertSame( $lookups, $this->lookups, 'Nothing else was asked.' );
+		$this->assertEqualsWithDelta( 3.0, (float) $order->get_total_tax(), 0.001, '6% on the saved $50, from the answer.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Shipping an unpaid order takes the saved edit off at its next save: a shipped order's tax is not calculated again.
+	 */
+	public function test_shipping_forgets_the_saved_edit() {
+		$order   = $this->taxed_order_in_an_outage();
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save( $order, $this->order_screen_form( $order, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+
+		$this->ship( $order );
+		$order = wc_get_order( $order->get_id() );
+		$order->set_customer_note( 'Leave it at the door.' );
+		$order->save();
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertNull( $order->get_date_paid(), 'Not paid.' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
+
+	/**
+	 * @testdox Save of an unchanged form, and Save on an order with no tax, remember nothing.
+	 */
+	public function test_save_without_a_change_remembers_nothing() {
+		$order = $this->taxed_order_in_an_outage();
+		$order = $this->press_save( $order, $this->order_screen_form( $order ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Nothing changed.' );
+
+		$untaxed = $this->admin_order();
+		$item_id = current( $untaxed->get_items() )->get_id();
+		$untaxed = $this->press_save( $untaxed, $this->order_screen_form( $untaxed, array( $item_id => array( 'total' => '50' ) ) ) );
+		$this->assertFalse( $untaxed->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'No tax to keep.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer on an unchanged order says the tax was kept, once per outage, however often it is pressed.
+	 */
+	public function test_recalculate_without_an_answer_notes_a_kept_tax_once() {
+		$order = $this->taxed_order_in_an_outage();
+
+		for ( $press = 0; $press < 3; $press++ ) {
+			$order = $this->press_recalculate( $order );
+			$this->start_new_request();
+		}
+
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001 );
+		$kept = array_values(
+			array_filter(
+				$this->notes( $order ),
+				static function ( $note ) {
+					return 0 === strpos( $note, 'Tax could not be calculated for this order' );
+				}
+			)
+		);
+		$this->assertSame( array( self::kept_tax_note() ), $kept, 'One note, which says the tax was kept.' );
+	}
+
+	/**
+	 * @testdox After an answer, the next outage notes the kept tax again.
+	 */
+	public function test_recalculate_without_an_answer_notes_a_kept_tax_again_in_a_later_outage() {
+		$order = $this->press_recalculate( $this->taxed_order_in_an_outage() );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$order        = $this->press_recalculate( $order );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered.' );
+
+		$this->start_new_request();
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$order        = $this->press_recalculate( $order );
+
+		$this->assertCount( 2, array_keys( $this->notes( $order ), self::kept_tax_note(), true ), 'Each outage notes it.' );
+	}
+
+	/**
+	 * @testdox The order screen's "Tax not calculated" tip says the tax may be the tax the order already had.
+	 */
+	public function test_tax_not_calculated_tip_mentions_a_kept_tax() {
+		$order = $this->press_recalculate( $this->taxed_order_in_an_outage() );
+
+		$this->assertStringContainsString( 'so its tax is the tax the order already had, or comes from the store', html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
 	}
 
 	/**
