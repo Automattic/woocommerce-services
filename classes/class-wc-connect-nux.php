@@ -669,12 +669,10 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
+			$description_base = __( "Connect your store to activate <strong>WooCommerce Tax</strong>. Once you connect your store to WordPress.com, you'll have access to %s.", 'woocommerce-services' );
 			$banner_content   = array(
-				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
 				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
-				'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 				'should_show_terms' => true,
 			);
 
@@ -716,14 +714,12 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$country = WC()->countries->get_base_country();
 
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock %s.', 'woocommerce-services' );
+			$description_base = __( 'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access %s.', 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
-					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
 					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
-					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => true,
 				)
 			);
@@ -785,8 +781,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$this->show_nux_banner(
 				array(
+					'status'            => 'success',
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
-					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
+					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
@@ -795,10 +792,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							)
 						),
 						self::DISMISS_AFTER_CXN_BANNER_NONCE_ACTION
-					),
-					'image_url'         => plugins_url(
-						'images/wcs-notice.png',
-						__DIR__
 					),
 					'should_show_terms' => false,
 				)
@@ -835,13 +828,12 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$country = WC()->countries->get_base_country();
 			/* translators: %s: list of features, potentially comma separated */
-			$description_base = __( "WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to %s.", 'woocommerce-services' );
+			$description_base = __( 'Your store is connected to WordPress.com. Accept our terms to activate <strong>WooCommerce Tax</strong> and access %s.', 'woocommerce-services' );
 
 			$this->show_nux_banner(
 				array(
-					'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
-					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
-					'button_text'       => __( 'Connect', 'woocommerce-services' ),
+					'description'       => $this->get_banner_description( $description_base, $country ),
+					'button_text'       => __( 'Enable WooCommerce Tax', 'woocommerce-services' ),
 					'button_link'       => wp_nonce_url(
 						add_query_arg(
 							array(
@@ -849,10 +841,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							)
 						),
 						self::ACCEPT_TOS_NONCE_ACTION
-					),
-					'image_url'         => plugins_url(
-						'images/wcs-notice.png',
-						__DIR__
 					),
 					'should_show_terms' => true,
 				)
@@ -871,37 +859,51 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			$connection_owner = WC_Connect_Jetpack::get_connection_owner();
 			if ( $connection_owner ) {
 				/* translators: %s: display name of the Jetpack connection owner */
-				$description = sprintf( __( 'The Jetpack connection owner (%s) needs to accept the Terms of Service to activate WooCommerce Tax features.', 'woocommerce-services' ), $connection_owner->display_name );
+				$description = sprintf( __( 'The Jetpack connection owner (%s) needs to accept the Terms of Service to activate <strong>WooCommerce Tax</strong> features.', 'woocommerce-services' ), esc_html( $connection_owner->display_name ) );
 			} else {
-				$description = __( 'The Jetpack connection owner needs to accept the Terms of Service to activate WooCommerce Tax features.', 'woocommerce-services' );
+				$description = __( 'The Jetpack connection owner needs to accept the Terms of Service to activate <strong>WooCommerce Tax</strong> features.', 'woocommerce-services' );
 			}
 
 			$this->show_nux_banner(
 				array(
-					'title'             => __( 'WooCommerce Tax requires Terms of Service acceptance', 'woocommerce-services' ),
 					'description'       => $description,
-					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => false,
 				)
 			);
 		}
 
+		/**
+		 * Render an admin notice with its text on one side and its button on the other.
+		 *
+		 * @param array $content {
+		 *     What the notice shows.
+		 *
+		 *     @type string $description       Text of the notice. May contain <strong> tags.
+		 *     @type string $title             Optional. Shown in bold before the description.
+		 *     @type string $status            Optional. 'warning', 'success' or 'info'. Default 'warning'.
+		 *     @type string $button_text       Optional. Without it the notice has no button.
+		 *     @type string $button_link       Optional. Without it the button starts the WordPress.com connection.
+		 *     @type bool   $should_show_terms Optional. Whether to show the Terms of Service line.
+		 *     @type string $dismissible_id    Optional. Makes the notice dismissible, and remembers it under this ID.
+		 * }
+		 */
 		public function show_nux_banner( $content ) {
 			if ( isset( $content['dismissible_id'] ) && $this->is_notice_dismissed( sanitize_key( $content['dismissible_id'] ) ) ) {
 				return;
 			}
 
+			$status = isset( $content['status'] ) && in_array( $content['status'], array( 'success', 'info' ), true )
+				? $content['status']
+				: 'warning';
+
 			?>
-			<div class="notice wcs-nux__notice <?php echo isset( $content['dismissible_id'] ) ? 'is-dismissible' : ''; ?>">
-				<div class="wcs-nux__notice-logo <?php echo isset( $content['compact_logo'] ) && $content['compact_logo'] ? 'is-compact' : ''; ?>">
-					<img class="wcs-nux__notice-logo-graphic" src="<?php echo esc_url( $content['image_url'] ); ?>">
-				</div>
+			<div class="notice wcs-nux__notice notice-<?php echo esc_attr( $status ); ?> <?php echo isset( $content['dismissible_id'] ) ? 'is-dismissible' : ''; ?>">
 				<div class="wcs-nux__notice-content">
-					<h1 class="wcs-nux__notice-content-title">
-						<?php echo esc_html( $content['title'] ); ?>
-					</h1>
 					<p class="wcs-nux__notice-content-text">
-						<?php echo esc_html( $content['description'] ); ?>
+						<?php if ( ! empty( $content['title'] ) ) : ?>
+							<strong class="wcs-nux__notice-content-title"><?php echo esc_html( $content['title'] ); ?></strong>
+						<?php endif; ?>
+						<?php echo wp_kses( $content['description'], array( 'strong' => array() ) ); ?>
 					</p>
 					<?php if ( isset( $content['should_show_terms'] ) && $content['should_show_terms'] ) : ?>
 						<p class="wcs-nux__notice-content-tos">
@@ -923,7 +925,9 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							?>
 						</p>
 					<?php endif; ?>
-					<?php if ( isset( $content['button_text'] ) ) : ?>
+				</div>
+				<?php if ( isset( $content['button_text'] ) ) : ?>
+					<div class="wcs-nux__notice-action">
 						<?php if ( isset( $content['button_link'] ) ) : ?>
 						<a
 							class="wcs-nux__notice-content-button button button-primary"
@@ -945,8 +949,8 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							</button>
 						</form>
 						<?php endif; ?>
-					<?php endif; ?>
-				</div>
+					</div>
+				<?php endif; ?>
 			</div>
 			<?php
 			if ( isset( $content['dismissible_id'] ) ) :

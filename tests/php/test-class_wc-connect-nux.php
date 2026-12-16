@@ -754,13 +754,13 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		return array(
 			'before connection'    => array(
 				'show_banner_before_connection',
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
+				"Once you connect your store to WordPress.com, you'll have access to automated sales tax calculation for US stores.",
+				"Once you connect your store to WordPress.com, you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
 			),
 			'site-only connection' => array(
 				'show_banner_site_only_connection',
-				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated sales tax calculation for US stores.',
-				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to finish connecting and unlock automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access automated sales tax calculation for US stores.',
+				'Your site is connected to WordPress.com, but no WordPress.com account is linked to it yet. Sign in to activate <strong>WooCommerce Tax</strong> and access automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 			'after connection'     => array(
 				'show_banner_after_connection',
@@ -769,8 +769,8 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 			),
 			'terms of service'     => array(
 				'show_tos_banner',
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated sales tax calculation for US stores.",
-				"WooCommerce Tax is almost ready to go! Once you connect your site to WordPress.com you'll have access to automated tax calculation. WooCommerce Tax is designed for stores based in the United States.",
+				'Accept our terms to activate <strong>WooCommerce Tax</strong> and access automated sales tax calculation for US stores.',
+				'Accept our terms to activate <strong>WooCommerce Tax</strong> and access automated tax calculation. WooCommerce Tax is designed for stores based in the United States.',
 			),
 		);
 	}
@@ -790,7 +790,7 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 		$result = $this->run_banner( $nux, $method );
 
 		$this->assertNull( $result['redirect'] );
-		$this->assertStringContainsString( esc_html( $us_text ), $result['output'] );
+		$this->assertStringContainsString( $us_text, $result['output'] );
 		$this->assertStringNotContainsString( 'designed for stores based in the United States', $result['output'] );
 	}
 
@@ -813,9 +813,74 @@ class WP_Test_WC_Connect_NUX extends WC_Unit_Test_Case {
 			$result = $this->run_banner( $nux, $method );
 
 			$this->assertNull( $result['redirect'], $default_country );
-			$this->assertStringContainsString( esc_html( $non_us_text ), $result['output'], $default_country );
+			$this->assertStringContainsString( $non_us_text, $result['output'], $default_country );
 			$this->assertStringNotContainsString( 'sales tax', $result['output'], $default_country );
 		}
+	}
+
+	/**
+	 * Each connection state, with the notice status it shows and its button label, if it has one.
+	 *
+	 * @return array[]
+	 */
+	public function provide_banner_states() {
+		return array(
+			'before connection'    => array( 'show_banner_before_connection', true, 'warning', 'Connect', true ),
+			'site-only connection' => array( 'show_banner_site_only_connection', true, 'warning', 'Finish connecting', true ),
+			'terms of service'     => array( 'show_tos_banner', true, 'warning', 'Enable WooCommerce Tax', true ),
+			'waiting for owner'    => array( 'show_tos_informational_banner', false, 'warning', null, false ),
+			'after connection'     => array( 'show_banner_after_connection', true, 'success', 'Got it, thanks!', false ),
+		);
+	}
+
+	/**
+	 * Every state renders as a core notice of the right status, without an illustration or a
+	 * page heading, and the Terms of Service line names the button that accepts them.
+	 *
+	 * @dataProvider provide_banner_states
+	 *
+	 * @param string      $method      Banner handler.
+	 * @param bool        $as_owner    Whether the connection owner is looking.
+	 * @param string      $status      Expected notice status.
+	 * @param string|null $button_text Expected button label, or null for no button.
+	 * @param bool        $shows_terms Whether the Terms of Service line shows.
+	 */
+	public function test_banner_states_render_as_core_notices( $method, $as_owner, $status, $button_text, $shows_terms ) {
+		$output = $this->run_banner( $this->arm_banner( $as_owner ), $method )['output'];
+
+		$this->assertStringContainsString( 'class="notice wcs-nux__notice notice-' . $status . ' ', $output );
+		$this->assertStringNotContainsString( '<img', $output );
+		$this->assertStringNotContainsString( '<h1', $output );
+
+		if ( null === $button_text ) {
+			$this->assertStringNotContainsString( 'wcs-nux__notice-action', $output );
+		} else {
+			$this->assertMatchesRegularExpression( '/button-primary"[^>]*>\s*' . preg_quote( $button_text, '/' ) . '\s*</', $output );
+		}
+
+		if ( $shows_terms ) {
+			$this->assertStringContainsString( 'By clicking "' . $button_text . '", you agree', $output );
+		} else {
+			$this->assertStringNotContainsString( 'By clicking', $output );
+		}
+	}
+
+	/**
+	 * The description keeps its <strong> tags and loses any other markup, and the title is text.
+	 */
+	public function test_banner_allows_only_strong_in_the_description() {
+		ob_start();
+		$this->get_nux()->show_nux_banner(
+			array(
+				'title'       => '<em>Title</em>',
+				'description' => '<strong>Bold</strong> <img src=x onerror=alert(1)>text',
+			)
+		);
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( '&lt;em&gt;Title&lt;/em&gt;', $output );
+		$this->assertStringContainsString( '<strong>Bold</strong> text', $output );
+		$this->assertStringNotContainsString( '<img', $output );
 	}
 
 	/**
