@@ -655,6 +655,32 @@ class WC_Connect_TaxJar_Integration {
 	const SETUP_WIZARD_OPTION_NAME = 'woocommerce_setup_automated_taxes';
 
 	/**
+	 * WC_Connect_Options name of the note that automated taxes were turned on before the Terms
+	 * of Service were accepted, so the rates still need their backup. It is an option of its own
+	 * (wc_connect_automated_taxes_backup_pending), autoloaded while it exists. Its value is 0
+	 * before the first try. After a backup that could not be written, it is an array: failed_at,
+	 * the time of the last try, and max_rate_id, the highest tax rate ID at the first failed try.
+	 */
+	const BACKUP_PENDING_OPTION_NAME = 'automated_taxes_backup_pending';
+
+	/**
+	 * Whether this request leaves the backup of rates to a later request: rates turned on before
+	 * the terms were accepted, and rates turned on during this request by the settings page, the
+	 * REST settings API or the old setup wizard's choice. Set on the request that accepts the
+	 * terms.
+	 *
+	 * @var bool
+	 */
+	private $defer_backup_turned_on_before_tos = false;
+
+	/**
+	 * Whether this request holds the database lock of the backup of rates.
+	 *
+	 * @var bool
+	 */
+	private $holds_backup_lock = false;
+
+	/**
 	 * Returned by lookup_order_taxes() when it failed because the order's address
 	 * cannot be sent to TaxJar, as opposed to TaxJar failing to answer.
 	 */
@@ -1012,6 +1038,8 @@ class WC_Connect_TaxJar_Integration {
 		// Settings values filter to handle the hardcoded settings
 		add_filter( 'woocommerce_admin_settings_sanitize_option', array( $this, 'sanitize_tax_option' ), 10, 2 );
 
+		$this->back_up_rates_turned_on_before_tos();
+
 		$automated_taxes_on = $this->is_enabled();
 
 		// Tell the merchant on the Tax settings screen about rate rows an earlier lookup may
@@ -1213,6 +1241,11 @@ class WC_Connect_TaxJar_Integration {
 	public function is_enabled() {
 		// Migrate automated taxes selection from the setup wizard
 		if ( get_option( self::SETUP_WIZARD_OPTION_NAME ) ) {
+			// This turns automated taxes on, so back up and clear the rates as the settings page does.
+			// The request that accepts the terms leaves that to the next request.
+			if ( ! ( wc_tax_enabled() && 'yes' === get_option( self::OPTION_NAME ) ) ) {
+				$this->back_up_rates_on_turning_on();
+			}
 			update_option( self::OPTION_NAME, 'yes' );
 			delete_option( self::SETUP_WIZARD_OPTION_NAME );
 
@@ -1365,20 +1398,25 @@ class WC_Connect_TaxJar_Integration {
 	 * @return string new option value, based on the automated taxes state or $value
 	 */
 	public function sanitize_tax_option( $value, $option ) {
-    // phpcs:disable WordPress.Security.NonceVerification.Missing --- Security is taken care of by WooCommerce
-		if (
-			// skip unrecognized option format
-			! is_array( $option )
-			// skip if unexpected option format
-			|| ! isset( $option['id'] )
-			// skip if not enabled or not being enabled in the current request
-			|| ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' != $_POST[ self::OPTION_NAME ] ) ) {
+		// Skip an unrecognized or unexpected option format.
+		if ( ! is_array( $option ) || ! isset( $option['id'] ) ) {
 			return $value;
 		}
 
-		// the option is currently being enabled - backup the rates and flush the rates table
-		if ( ! $this->is_enabled() && self::OPTION_NAME === $option['id'] && 'yes' === $value ) {
-			$this->backup_existing_tax_rates();
+		// The option is being turned on: back up the rates and flush the rates table. This does not
+		// read $_POST: the settings page posts the option, but the REST settings API (WooCommerce's
+		// tax task) sends it as JSON, and both save it through here. The request that accepts the
+		// terms leaves that to the next request.
+		if ( self::OPTION_NAME === $option['id'] ) {
+			if ( 'yes' === $value && ! $this->is_enabled() ) {
+				$this->back_up_rates_on_turning_on();
+			}
+			return $value;
+		}
+
+    // phpcs:disable WordPress.Security.NonceVerification.Missing --- Security is taken care of by WooCommerce
+		// Skip if not enabled or not being enabled in the current request.
+		if ( ! $this->is_enabled() && ( ! isset( $_POST[ self::OPTION_NAME ] ) || 'yes' !== $_POST[ self::OPTION_NAME ] ) ) {
 			return $value;
 		}
 
@@ -6586,6 +6624,13 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Ported from TaxJar's plugin.
 	 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/42cd4cd0/taxjar-woocommerce.php#L75
+	 *
+	 * When the CSV is written but the tables cannot be cleared, that is logged.
+	 *
+	 * @since 3.7.9 Returns whether the CSV was written.
+	 *
+	 * @return bool Whether the rates were written to a CSV: false when there were none or the
+	 *              file could not be written, and then the rates are not cleared.
 	 */
 	public function backup_existing_tax_rates() {
 
@@ -6593,14 +6638,15 @@ class WC_Connect_TaxJar_Integration {
 		$backed_up = WC_Connect_Functions::backup_existing_tax_rates();
 
 		if ( ! $backed_up ) {
-			return;
+			return false;
 		}
 
 		global $wpdb;
 
 		// Delete all tax rates
-		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
-		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+		$rates_cleared     = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
+		$locations_cleared = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
 
 		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
 		// so does a merge stopped part way: its rows are gone.
@@ -6612,6 +6658,413 @@ class WC_Connect_TaxJar_Integration {
 		if ( class_exists( DamagedRatesNotice::class ) ) {
 			( new DamagedRatesNotice() )->reset();
 		}
+
+		if ( false === $rates_cleared || false === $locations_cleared ) {
+			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Remember that automated taxes were turned on before the Terms of Service were accepted.
+	 *
+	 * Until the terms are accepted the integration does not run, so the store keeps charging its
+	 * own tax rates and they are not backed up yet. init() backs them up and clears them once the
+	 * terms are accepted. Hooked to add_option_wc_connect_taxes_enabled on a request that starts
+	 * with the terms not accepted, also when it accepts them.
+	 *
+	 * @internal
+	 *
+	 * @since 3.7.9
+	 *
+	 * @param string $option Option name.
+	 * @param mixed  $value  The value saved.
+	 */
+	public function remember_automated_taxes_added_before_tos( $option, $value ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Signature of the add_option_{$option} hook.
+		$this->remember_automated_taxes_changed_before_tos( false, $value );
+	}
+
+	/**
+	 * Remember that automated taxes were turned on before the Terms of Service were accepted,
+	 * or forget it when they are turned off again. Hooked to update_option_wc_connect_taxes_enabled
+	 * on a request that starts with the terms not accepted, also when it accepts them.
+	 *
+	 * @internal
+	 *
+	 * @since 3.7.9
+	 *
+	 * @param mixed $old_value The value before.
+	 * @param mixed $value     The value saved.
+	 */
+	public function remember_automated_taxes_updated_before_tos( $old_value, $value ) {
+		$this->remember_automated_taxes_changed_before_tos( $old_value, $value );
+	}
+
+	/**
+	 * Keep the note that the rates still need a backup in step with the automated taxes option.
+	 *
+	 * @param mixed $old_value The value before.
+	 * @param mixed $value     The value saved.
+	 */
+	private function remember_automated_taxes_changed_before_tos( $old_value, $value ) {
+		if ( 'yes' !== $value ) {
+			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+		} elseif ( 'yes' !== $old_value ) {
+			WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		}
+	}
+
+	/**
+	 * Remember that automated taxes are already on while the setup opt-in waits for the Terms of
+	 * Service, so the rates are backed up and cleared once the terms are accepted.
+	 *
+	 * 3.7.8 saved the tax task's "Yes please" before the terms were accepted without a note, and a
+	 * store whose terms were reset while automated taxes were on has none either. Automated taxes
+	 * do not run until the terms are accepted, so such a store still charges its own rates. Once
+	 * they run, the rates are backed up and cleared, as turning automated taxes on does.
+	 *
+	 * @internal Called by WC_Connect_Loader::pre_wc_init() while the terms are not accepted and the
+	 *           setup opt-in waits.
+	 *
+	 * @since 3.7.9
+	 */
+	public function remember_automated_taxes_on_while_opt_in_waits() {
+		// Only autoloaded options are read, so this adds no query while the opt-in waits, also
+		// when the option was never saved. The settings page and the REST settings API save it
+		// with autoload on.
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ self::OPTION_NAME ] ) || 'yes' !== $alloptions[ self::OPTION_NAME ] ) {
+			return;
+		}
+
+		$this->note_backup_pending();
+	}
+
+	/**
+	 * Back up and clear the rates as automated taxes are turned on. The request that accepts the
+	 * Terms of Service only leaves the note, so the next request, which starts with the terms
+	 * accepted, backs them up and clears them: when two requests overlap as the terms get
+	 * accepted, the acceptance can be lost again, and then automated taxes do not run and the
+	 * rates must stay.
+	 *
+	 * When the backup cannot be written, the rates are kept, the failure is logged, and the
+	 * backup is tried again an hour later, as for the note's backup.
+	 */
+	private function back_up_rates_on_turning_on() {
+		if ( $this->defer_backup_turned_on_before_tos ) {
+			$this->note_backup_pending();
+			return;
+		}
+
+		// Another request is backing up the rates right now. Reading them while it clears them
+		// would write a broken CSV, so this request leaves the note instead: the next request
+		// backs up what that one left, if anything, also when it could not write its CSV. A CSV
+		// written in the same second as that one's gets a name of its own, so it never replaces it.
+		if ( ! $this->lock_backup() ) {
+			$this->note_backup_pending();
+			return;
+		}
+
+		try {
+			// Rates still there without a CSV mean the backup failed; an empty table had nothing
+			// to back up.
+			if ( ! $this->backup_existing_tax_rates() && $this->has_tax_rates() ) {
+				$this->note_backup_failed( null );
+			}
+		} finally {
+			$this->unlock_backup();
+		}
+	}
+
+	/**
+	 * Note that the backup of rates failed, so it is tried again an hour later, and log it.
+	 *
+	 * @param int|null $max_rate_id Highest ID of the rates an earlier failed try found, or null
+	 *                              to take the rates there now. The retry clears only those, so
+	 *                              rates the merchant adds after the failed try are kept, as a
+	 *                              save while automated taxes are already on keeps rates added since.
+	 */
+	private function note_backup_failed( $max_rate_id ) {
+		WC_Connect_Options::update_option(
+			self::BACKUP_PENDING_OPTION_NAME,
+			array(
+				'failed_at'   => time(),
+				'max_rate_id' => null === $max_rate_id ? $this->get_max_tax_rate_id() : $max_rate_id,
+			)
+		);
+		$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
+	}
+
+	/**
+	 * Take the database lock of the backup of rates, without waiting for it.
+	 *
+	 * Requests that start together can all find the rates still to back up. A request that
+	 * read the rates before another one cleared them, and their postcodes and cities after,
+	 * would write a CSV that charges each rate across its whole state, so only the request that
+	 * holds this lock backs up and clears the rates.
+	 *
+	 * @return bool False when another request holds the lock. True when this request holds it,
+	 *              or when the database cannot take it: then the backup runs as before.
+	 */
+	private function lock_backup() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A database lock, held across requests; nothing to cache.
+		$locked = (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, 0 )', $this->get_backup_lock_name() ) );
+		if ( '0' === $locked ) {
+			return false;
+		}
+
+		$this->holds_backup_lock = '1' === $locked;
+
+		return true;
+	}
+
+	/**
+	 * Release the database lock of the backup of rates, if this request holds it.
+	 */
+	private function unlock_backup() {
+		global $wpdb;
+
+		if ( ! $this->holds_backup_lock ) {
+			return;
+		}
+
+		$this->holds_backup_lock = false;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Releases the database lock taken in lock_backup().
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $this->get_backup_lock_name() ) );
+	}
+
+	/**
+	 * Name of the database lock of the backup of rates. Database locks are shared by every
+	 * database on the server, so the name holds this site's database and table prefix.
+	 *
+	 * @return string
+	 */
+	private function get_backup_lock_name() {
+		global $wpdb;
+
+		return 'wc_connect_tax_backup_' . md5( ( defined( 'DB_NAME' ) ? (string) DB_NAME : '' ) . '|' . $wpdb->prefix );
+	}
+
+	/**
+	 * Note that the rates still need their backup, unless a note is already there. A note that
+	 * holds the time of a failed backup stays as it is.
+	 */
+	private function note_backup_pending() {
+		$alloptions = wp_load_alloptions();
+		if ( isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
+			return;
+		}
+
+		WC_Connect_Options::update_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+	}
+
+	/**
+	 * Leave the backup of rates turned on before the Terms of Service were accepted to the next
+	 * request, which starts with the terms accepted. Automated taxes turned on during this
+	 * request wait for that request too: by the settings page or the REST settings API (for
+	 * example the tax task's save from a tab opened before), or by the old setup wizard's choice,
+	 * which is_enabled() turns into automated taxes.
+	 *
+	 * When two requests overlap as the terms get accepted, the acceptance can be lost again, and
+	 * then automated taxes do not run. The rates must stay then, so the request that accepts the
+	 * terms does not clear them.
+	 *
+	 * @internal Called by WC_Connect_Loader::pre_wc_init() on the request that accepts the terms.
+	 *
+	 * @since 3.7.9
+	 */
+	public function defer_backup_turned_on_before_tos() {
+		$this->defer_backup_turned_on_before_tos = true;
+	}
+
+	/**
+	 * Back up and clear the rates of a store that turned automated taxes on before the Terms of
+	 * Service were accepted, once, now that the integration runs.
+	 *
+	 * The note is dropped once the rates are written to a CSV, or when there are none. When the
+	 * backup cannot be written, the rates are kept, the failure is logged, and the backup is tried
+	 * again an hour later. The retry writes the whole table to the CSV but clears only the rates
+	 * that were there at the failed try.
+	 *
+	 * Only one request at a time backs up. A request that finds another one backing up leaves
+	 * the note to the next request.
+	 */
+	private function back_up_rates_turned_on_before_tos() {
+		// The note is autoloaded while it exists, so on a store without it this reads nothing
+		// from the database. get_option() would query for the missing option on every request.
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) || $this->defer_backup_turned_on_before_tos ) {
+			return;
+		}
+
+		// Within the hour after a failed backup, take no lock and reload no options: both options
+		// are autoloaded, so this reads nothing from the database. back_up_noted_rates() checks
+		// the hour again once it holds the lock. A note of a store that turned automated taxes
+		// off is still dropped there.
+		$note = WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		if ( is_array( $note ) && 'yes' === get_option( self::OPTION_NAME ) && time() - (int) ( $note['failed_at'] ?? 0 ) < HOUR_IN_SECONDS ) {
+			return;
+		}
+
+		if ( ! $this->lock_backup() ) {
+			return;
+		}
+
+		try {
+			$this->back_up_noted_rates();
+		} finally {
+			$this->unlock_backup();
+		}
+	}
+
+	/**
+	 * Back up and clear the rates of the note, while this request holds the lock of the backup.
+	 */
+	private function back_up_noted_rates() {
+		// Another request may have backed up and dropped the note since this one read its options.
+		wp_cache_delete( 'alloptions', 'options' );
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
+			return;
+		}
+
+		if ( 'yes' !== get_option( self::OPTION_NAME ) ) {
+			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+			return;
+		}
+
+		$note        = WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		$failed_at   = is_array( $note ) ? (int) ( $note['failed_at'] ?? 0 ) : (int) $note;
+		$max_rate_id = is_array( $note ) && isset( $note['max_rate_id'] ) ? (int) $note['max_rate_id'] : null;
+		if ( time() - $failed_at < HOUR_IN_SECONDS ) {
+			return;
+		}
+
+		// The CSV decides: once it is written, the note goes, also when the rates could not be
+		// cleared (that is logged) or a tax lookup has already saved a rate again. Trying again
+		// would only write the same CSV. When nothing was written, rates that are still there
+		// mean the backup failed; an empty table had nothing to back up.
+		if ( null === $max_rate_id ) {
+			$backed_up = $this->backup_existing_tax_rates();
+		} else {
+			$backed_up = $this->back_up_and_clear_rates_up_to( $max_rate_id );
+		}
+
+		if ( ! $backed_up && $this->has_tax_rates() ) {
+			$this->note_backup_failed( $max_rate_id );
+			return;
+		}
+
+		WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
+	}
+
+	/**
+	 * Back up the whole tax rate table to a CSV and clear the rates up to the given ID, the rates
+	 * that were there when an earlier backup failed. Rates added since are kept.
+	 *
+	 * @param int $max_rate_id Highest tax rate ID to clear.
+	 * @return bool Whether the rates were written to a CSV.
+	 */
+	private function back_up_and_clear_rates_up_to( $max_rate_id ) {
+		global $wpdb;
+
+		if ( ! WC_Connect_Functions::backup_existing_tax_rates() ) {
+			return false;
+		}
+
+		$clears_a_set = $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk clear of the rates backed up above, as backup_existing_tax_rates() does with TRUNCATE; the taxes cache group is invalidated below.
+		$locations_cleared = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id <= %d", $max_rate_id ) );
+		$rates_cleared     = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_id <= %d", $max_rate_id ) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+
+		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314) when rows of
+		// a set are cleared. Matches are forgotten all at once, so when the cleared rates are only
+		// the store's own, the matches stay: the rows of sets a lookup saved after the failed try
+		// are kept, and still tax their addresses when the tax service does not answer. A merge
+		// stopped part way is dropped: rows it moved may be gone.
+		if ( $clears_a_set ) {
+			$this->get_tax_area_lookup()->forget_all();
+		}
+		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+
+		// DELETE fires no tax rate hook either: drop the damaged rows notice's stored result, so
+		// it lists no deleted row. Dismissed rows can stay, as DELETE does not reuse row IDs.
+		if ( class_exists( DamagedRatesNotice::class ) ) {
+			( new DamagedRatesNotice() )->forget();
+		}
+
+		if ( false === $rates_cleared || false === $locations_cleared ) {
+			$this->logger->log( 'Automated taxes are on and the store\'s tax rates were backed up to a CSV, but they could not be cleared from the tax rate table.', 'WCS Tax', true );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether the rates up to the given ID hold a row of a tax area's set (see
+	 * TaxAreaRates::set_of_row()).
+	 *
+	 * @param int $max_rate_id Highest tax rate ID to look at.
+	 * @return bool
+	 */
+	private function rates_up_to_hold_a_tax_area_set( $max_rate_id ) {
+		global $wpdb;
+
+		// A set's row is a US row named "<area> : <tax>", with one City location and no postcode.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read once, on the retry of a failed backup, right before those rows are cleared; a cached answer could be stale.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT rates.tax_rate_name, rates.tax_rate, cities.location_code
+				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
+				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS cities ON cities.tax_rate_id = rates.tax_rate_id AND cities.location_type = 'city'
+				WHERE rates.tax_rate_id <= %d AND rates.tax_rate_country = %s AND rates.tax_rate_name LIKE %s
+				AND 1 = ( SELECT COUNT(*) FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS all_cities WHERE all_cities.tax_rate_id = rates.tax_rate_id AND all_cities.location_type = 'city' )
+				AND NOT EXISTS ( SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS postcodes WHERE postcodes.tax_rate_id = rates.tax_rate_id AND postcodes.location_type = 'postcode' )",
+				$max_rate_id,
+				'US',
+				'%' . $wpdb->esc_like( ' : ' ) . '%'
+			),
+			ARRAY_A
+		);
+
+		$sets = $this->get_tax_area_rates();
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			if ( null !== $sets->set_of_row( (string) $row['tax_rate_name'], (float) $row['tax_rate'], array(), array( (string) $row['location_code'] ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Highest ID in WooCommerce's tax rate table.
+	 *
+	 * @return int
+	 */
+	private function get_max_tax_rate_id() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read once, when a backup fails, to keep the rates added after it.
+		return (int) $wpdb->get_var( "SELECT MAX(tax_rate_id) FROM {$wpdb->prefix}woocommerce_tax_rates" );
+	}
+
+	/**
+	 * Whether WooCommerce's tax rate table has a rate.
+	 *
+	 * @return bool
+	 */
+	private function has_tax_rates() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Tells a backup that could not be written from a table with nothing to back up, right after backup_existing_tax_rates() read it; a cached answer could be stale.
+		return (bool) $wpdb->get_var( "SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rates LIMIT 1" );
 	}
 
 	/**

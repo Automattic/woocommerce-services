@@ -30,6 +30,14 @@ class WP_Test_WC_Connect_Loader_Automated_Taxes_While_Opt_In_Waits extends WC_RE
 	const AUTOMATED_TAXES = 'wc_connect_taxes_enabled';
 
 	/**
+	 * A new REST server for each test. WooCommerce 11.4's WC_REST_Unit_Test_Case keeps one per
+	 * class, which would keep the routes and settings of the first test's request.
+	 *
+	 * @var bool
+	 */
+	protected static $reuse_rest_server = false;
+
+	/**
 	 * The Jetpack connection owner, an administrator.
 	 *
 	 * @var int
