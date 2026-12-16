@@ -4,8 +4,8 @@
  * External dependencies
  */
 import {
-	every,
 	fill,
+	filter,
 	find,
 	flatten,
 	forEach,
@@ -120,6 +120,20 @@ export const getForm = ( state, orderId, siteId = getSelectedSiteId( state ) ) =
 	return shippingLabel && shippingLabel.form;
 };
 
+export const getSelectedRate = ( allRates, packageId, selectedRate ) => {
+	if ( ! selectedRate || ! selectedRate.serviceId || ! selectedRate.carrierId ) {
+		return;
+	}
+
+	const { serviceId, carrierId, signatureRequired } = selectedRate;
+	const service = { service_id: serviceId, carrier_id: carrierId };
+	const baseRate = find( get( allRates, [ packageId, 'default', 'rates' ] ), service );
+	// A signature option belongs to a specific service in the package's rate list.
+	if ( ! baseRate || ! signatureRequired ) {
+		return baseRate;
+	}
+	return find( get( allRates, [ packageId, signatureRequired, 'rates' ] ), service );
+};
 
 /**
  * Returns a breakdown of the total price for selected labels in form of { prices, discount, total }
@@ -139,45 +153,36 @@ export const getTotalPriceBreakdown = ( state, orderId, siteId = getSelectedSite
 	const prices = [];
 	let discount = 0;
 	let total = 0;
+	let packageNumber = 0;
 	for ( const packageId in selectedRates ) {
-		if ( ! ( packageId in availableRates ) ) {
+		// Keep the package's position even when an earlier package has no selection.
+		packageNumber++;
+		const selection = selectedRates[ packageId ];
+		const rate = getSelectedRate( availableRates, packageId, selection );
+		if ( ! rate ) {
 			continue;
 		}
-		const { serviceId, signatureRequired } = selectedRates[ packageId ];
-		const packageRates = availableRates[ packageId ].default.rates;
-		let signatureRates = null;
-		let foundRateSignatureRequired = null;
-		if ( ( signatureRequired in availableRates[ packageId ] ) ) {
-			signatureRates = availableRates[ packageId ][ signatureRequired ].rates;
-			foundRateSignatureRequired = find( signatureRates, r => serviceId === r.service_id ) || null;
+		const baseRate = selection.signatureRequired
+			? getSelectedRate( availableRates, packageId, { ...selection, signatureRequired: false } )
+			: rate;
+		const price = {
+			packageNumber,
+			title: baseRate.title,
+			retailRate: baseRate.retail_rate,
+			rateWithDiscount: baseRate.rate,
+			addons: [],
+			carrierId: baseRate.carrier_id,
+			carrierTitle: baseRate.title.split( '-' )[ 0 ].trim(),
+		};
+		if ( selection.signatureRequired ) {
+			price.addons.push( {
+				title: translate( 'Signature Required' ),
+				rate: rate.rate - baseRate.rate,
+			} );
 		}
-
-		const foundRate = find( packageRates, r => serviceId === r.service_id );
-
-		if ( foundRate ) {
-			const rateDiscount = foundRate.retail_rate - foundRate.rate;
-			let rateTotal = foundRate.rate;
-
-			const price = {
-				title: foundRate.title,
-				retailRate: foundRate.retail_rate,
-				rateWithDiscount: rateTotal,
-				addons: [],
-				carrierId: foundRate.carrier_id,
-				carrierTitle: foundRate.title.split( '-' )[0].trim(),
-			}
-			if ( null !== foundRateSignatureRequired ) {
-				price.addons = [ {
-					title: translate( 'Signature Required' ),
-					rate: foundRateSignatureRequired.rate - foundRate.rate,
-				} ];
-				rateTotal = foundRateSignatureRequired.rate;
-			}
-			prices.push( price );
-
-			discount += round( rateDiscount,  2 );
-			total += rateTotal;
-		}
+		prices.push( price );
+		discount += round( baseRate.retail_rate - baseRate.rate, 2 );
+		total += rate.rate;
 	}
 
 	return prices.length
@@ -448,11 +453,11 @@ export const getCustomsErrors = (
 	};
 };
 
-export const hasSelectedRates = ( { values: selectedRates, available: allRates } ) => {
-	const selections = map( allRates, ( rate, boxId ) => selectedRates[ boxId ] );
+export const getSelectedRateCount = ( { values, available } ) =>
+	filter( available, ( rate, boxId ) => getSelectedRate( available, boxId, values[ boxId ] ) ).length;
 
-	return ! isEmpty( selections ) && every( selections );
-};
+export const hasSelectedRates = rates =>
+	! isEmpty( rates.available ) && getSelectedRateCount( rates ) === Object.keys( rates.available ).length;
 
 export const getRatesErrors = ( { values: selectedRates, available: allRates } ) =>
 	mapValues( allRates, ( rate, boxId ) => {
@@ -462,7 +467,7 @@ export const getRatesErrors = ( { values: selectedRates, available: allRates } )
 				? messages
 				: [ "We couldn't get a rate for this package, please try again." ];
 		}
-		if ( selectedRates[ boxId ] && selectedRates[ boxId ].serviceId ) {
+		if ( getSelectedRate( allRates, boxId, selectedRates[ boxId ] ) ) {
 			return [];
 		} else if ( isEmpty( rate.default.rates ) ) {
 			return [
