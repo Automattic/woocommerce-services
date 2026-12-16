@@ -16,7 +16,6 @@ import {
 	isBoolean,
 	isEqual,
 	map,
-	noop,
 	pick,
 	sumBy,
 	uniqBy,
@@ -271,7 +270,7 @@ const tryGetLabelRates = ( orderId, siteId, dispatch, getState ) => {
 
 	const customsItems = isCustomsFormRequired( getState(), orderId, siteId ) ? customs.items : null;
 	const apiPackages = map( packages.selected, pckg => convertToApiPackage( pckg, customsItems ) );
-	getRates( orderId, siteId, dispatch, origin.values, destination.values, apiPackages )
+	return getRates( orderId, siteId, dispatch, origin.values, destination.values, apiPackages )
 		.then( () => {
 			const useLastService = getUseLastService( getState(), siteId );
 			if ( false === useLastService ) {
@@ -402,9 +401,8 @@ export const openPrintingFlow = ( orderId, siteId ) => ( dispatch, getState ) =>
 		dispatch( toggleStep( orderId, siteId, 'destination' ) );
 	}
 
-	waitForAllPromises( promisesQueue ).then( () =>
-		tryGetLabelRates( orderId, siteId, dispatch, getState )
-	).then( () => {
+	waitForAllPromises( promisesQueue ).then( () => {
+		tryGetLabelRates( orderId, siteId, dispatch, getState );
 		const useLastPackage = getUseLastPackage( getState(), siteId );
 		if ( false === useLastPackage ) {
 			return;
@@ -700,7 +698,7 @@ export const removeItem = ( orderId, siteId, packageId, itemIndex ) => ( dispatc
 export const confirmPackages = ( orderId, siteId ) => ( dispatch, getState ) => {
 	dispatch( toggleStep( orderId, siteId, 'packages' ) );
 	dispatch( savePackages( orderId, siteId ) );
-	tryGetLabelRates( orderId, siteId, dispatch, getState );
+	return tryGetLabelRates( orderId, siteId, dispatch, getState );
 };
 
 export const setContentsType = ( orderId, siteId, packageId, contentsType ) => ( {
@@ -854,7 +852,7 @@ const handleLabelPurchaseError = ( orderId, siteId, dispatch, getState, error ) 
 	dispatch( NoticeActions.errorNotice( error.toString(), noticeOptions ) );
 	//re-request the rates on failure to avoid attempting repurchase of the same shipment id
 	dispatch( clearAvailableRates( orderId, siteId ) );
-	tryGetLabelRates( orderId, siteId, dispatch, getState, noop );
+	return tryGetLabelRates( orderId, siteId, dispatch, getState );
 };
 
 const getPDFFileName = ( orderId, isReprint = false ) => {
@@ -1135,7 +1133,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 		if ( saving ) {
 			dispatch( { type: WOOCOMMERCE_SERVICES_SHIPPING_LABEL_PURCHASE_REQUEST, orderId, siteId } );
 		} else if ( error ) {
-			handleLabelPurchaseError( orderId, siteId, dispatch, getState, error );
+			return handleLabelPurchaseError( orderId, siteId, dispatch, getState, error );
 		} else {
 			pollForLabelsPurchase( orderId, siteId, dispatch, getState, labels );
 		}
@@ -1158,7 +1156,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 		addressNormalizationQueue.push( task );
 	}
 
-	Promise.all( addressNormalizationQueue )
+	return Promise.all( addressNormalizationQueue )
 		.then( normalizationResults => {
 			if ( ! every( normalizationResults ) ) {
 				return;
@@ -1200,8 +1198,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 					)
 				);
 				dispatch( clearAvailableRates( orderId, siteId ) );
-				tryGetLabelRates( orderId, siteId, dispatch, getState );
-				return;
+				return tryGetLabelRates( orderId, siteId, dispatch, getState );
 			}
 
 			const formData = {
@@ -1218,7 +1215,7 @@ export const purchaseLabel = ( orderId, siteId ) => ( dispatch, getState ) => {
 			}
 
 			setIsSaving( true );
-			api
+			return api
 				.post( siteId, api.url.orderLabels( orderId ), formData )
 				.then( setSuccess )
 				.catch( setError )

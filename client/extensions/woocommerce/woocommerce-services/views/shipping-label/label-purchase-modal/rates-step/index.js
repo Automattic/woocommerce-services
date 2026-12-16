@@ -8,7 +8,7 @@ import PropTypes from 'prop-types';
 import { connect } from 'react-redux';
 import { bindActionCreators } from 'redux';
 import { localize } from 'i18n-calypso';
-import { forEach, isEmpty, mapValues, some } from 'lodash';
+import { isEmpty, mapValues, some } from 'lodash';
 import formatCurrency from '@automattic/format-currency';
 import Gridicon from 'gridicons';
 
@@ -164,20 +164,6 @@ export const RatesStep = props => {
 	const toggleStepHandler = () => props.toggleStep( orderId, siteId, 'rates' );
 	const updateRateHandler = ( packageId, serviceId, carrierId, signatureRequired ) =>
 		props.updateRate( orderId, siteId, packageId, serviceId, carrierId, signatureRequired );
-
-	// Preselect rates for packages that have only one rate available.
-	forEach( form.packages.selected, ( selectedRate, pckgId ) => {
-		// Skip preselection for already selected values.
-		if( "" !==  values[ pckgId ] ) {
-			return;
-		}
-
-		if ( ( ! isEmpty( available ) ) && ( pckgId in available ) && ( 1 === available[ pckgId ].default.rates.length ) ) {
-			const signatureRequired = false; // Don't preselect signature.
-			const { service_id, carrier_id } = available[ pckgId ].default.rates[ 0 ];
-			updateRateHandler( pckgId, service_id, carrier_id, signatureRequired );
-		}
-	} );
 
 	return (
 		<StepContainer
