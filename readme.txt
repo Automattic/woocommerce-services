@@ -86,6 +86,7 @@ This plugin relies on the following external services:
 * Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
 * Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped.
 * Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
+* Fix   - Keep your own state-wide tax rates from adding to an address's saved rates after the one-time correction of rates saved before 3.7.8 deletes one in a cart with an exempt item.
 
 = 3.7.8 - 2026-12-10 =
 * Add   - woocommerce_services_cart_tax_lookup_failed action, fired when a cart's tax lookup gets no answer.

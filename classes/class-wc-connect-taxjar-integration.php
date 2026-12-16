@@ -4183,7 +4183,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$this->old_rule_line_taxed_by_state = false;
-			$this->apply_old_rule_once();
+			$written                            = $this->without_deleted_priorities( $written, $location, $this->apply_old_rule_once() );
 
 			foreach ( $written as $tax_class => $class_written ) {
 				if ( ! $class_written['vat'] ) {
@@ -4438,13 +4438,24 @@ class WC_Connect_TaxJar_Integration {
 	 * The record is read again from the database just before it is saved, and the ids are
 	 * added to it, so a lookup running at the same time in another request does not lose
 	 * the ids it recorded.
+	 *
+	 * @return array<int, array{tax_class: string, priority: int}> The rows it deleted, by id.
 	 */
 	private function apply_old_rule_once() {
 		$rewritten = $this->old_rows_rewritten;
+		$deleted   = array();
 
 		foreach ( array_keys( $this->old_rows_answered_zero ) as $rate_id ) {
 			if ( isset( $rewritten[ $rate_id ] ) ) {
 				continue;
+			}
+
+			$row = WC_Tax::_get_tax_rate( $rate_id );
+			if ( $row ) {
+				$deleted[ (int) $rate_id ] = array(
+					'tax_class' => (string) $row['tax_rate_class'],
+					'priority'  => (int) $row['tax_rate_priority'],
+				);
 			}
 
 			$this->_log( ':: Removing Tax Rate ' . $rate_id . ' Saved Before 0% Answers Kept Rows, For A 0% Rate ::' );
@@ -4455,7 +4466,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->old_rows_rewritten     = array();
 
 		if ( empty( $rewritten ) ) {
-			return;
+			return $deleted;
 		}
 
 		$rows                = $this->get_old_rule_rows();
@@ -4471,6 +4482,71 @@ class WC_Connect_TaxJar_Integration {
 			),
 			false
 		);
+
+		return $deleted;
+	}
+
+	/**
+	 * The written priorities, without those of the rows apply_old_rule_once() deleted.
+	 *
+	 * A line the state exempts keeps an old row it answers at 0%, and its priority is
+	 * noted as written. A line the state taxes in the same lookup can then delete that
+	 * row. Left in the list, the priority would keep shadow_unscoped_rates_above_components()
+	 * from adding the 0% row beside a merchant's state-wide rate there, which nothing
+	 * outranks any more: an order taxed from the table would pay that rate on top of the
+	 * rates TaxJar answered. So a priority goes when the address has no row left at it in
+	 * the class, as when only the line the state taxes is looked up. A class left with
+	 * none goes too.
+	 *
+	 * @param array $written  Written priorities per tax class, see record_written_priority().
+	 * @param array $location Location in the `to_*` shape, as written.
+	 * @param array $deleted  Rows apply_old_rule_once() deleted, by id.
+	 * @return array
+	 */
+	private function without_deleted_priorities( array $written, array $location, array $deleted ) {
+		if ( empty( $deleted ) ) {
+			return $written;
+		}
+
+		$address = $this->get_rate_table_address( $location, false );
+
+		foreach ( $deleted as $rate_id => $row ) {
+			unset( $this->rate_ids_written_in_request[ $rate_id ] );
+		}
+
+		foreach ( array_keys( $written ) as $tax_class ) {
+			$class_slug = sanitize_title( (string) $tax_class );
+			$gone       = array();
+
+			foreach ( $deleted as $row ) {
+				if ( $row['tax_class'] === $class_slug ) {
+					$gone[ $row['priority'] ] = true;
+				}
+			}
+
+			if ( empty( $gone ) ) {
+				continue;
+			}
+
+			foreach ( $this->get_rates_scoped_to_address( $address, (string) $tax_class ) as $kept ) {
+				unset( $gone[ (int) $kept['tax_rate_priority'] ] );
+			}
+
+			$written[ $tax_class ]['priorities'] = array_values(
+				array_filter(
+					$written[ $tax_class ]['priorities'],
+					function ( $priority ) use ( $gone ) {
+						return ! isset( $gone[ $priority ] );
+					}
+				)
+			);
+
+			if ( empty( $written[ $tax_class ]['priorities'] ) ) {
+				unset( $written[ $tax_class ] );
+			}
+		}
+
+		return $written;
 	}
 
 	/**
