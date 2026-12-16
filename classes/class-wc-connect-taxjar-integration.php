@@ -1137,11 +1137,14 @@ class WC_Connect_TaxJar_Integration {
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
 		// Rates saved by tax area (off by default, see is_saving_rates_by_tax_area()): an
 		// address the table taxes gets the rows of the tax area it was matched to, and no
-		// other set's rows, also after the filter is turned off.
-		add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
-		add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
-		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
-			WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+		// other set's rows, also after the filter is turned off. Guarded like the store
+		// address check above: the callback reads these classes for every US address.
+		if ( self::has_tax_area_classes() ) {
+			add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
+			add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
+			if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+				WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+			}
 		}
 		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this, 'override_cart_item_tax_rates' ), 10, 3 );
 		add_action( 'woocommerce_checkout_create_order_line_item', array( $this, 'remember_order_item_cart_item_key' ), 10, 2 );
@@ -5421,7 +5424,24 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * @param bool $by_tax_area Whether rates are saved by tax area. Default false.
 		 */
-		return true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+		$by_tax_area = true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+
+		// A request served mid-update may not load the classes that save by tax area: it
+		// saves at the typed address, as with the filter off (see has_tax_area_classes()).
+		return $by_tax_area && self::has_tax_area_classes();
+	}
+
+	/**
+	 * Whether the classes that save and read rates by tax area can be loaded.
+	 *
+	 * Plugin updates are not atomic: a request served mid-update can run this file against
+	 * the previous version's autoloader manifest, which does not know classes that are new
+	 * in this release. Skipping the tax area steps there beats fataling every US lookup.
+	 *
+	 * @return bool
+	 */
+	private static function has_tax_area_classes() {
+		return class_exists( TaxAreaRates::class ) && class_exists( TaxAreaLookup::class );
 	}
 
 	/**
