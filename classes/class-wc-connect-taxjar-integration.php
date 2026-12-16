@@ -534,6 +534,17 @@ class WC_Connect_TaxJar_Integration {
 	private $tax_address_order = null;
 
 	/**
+	 * The body calculate_tax() sent to TaxJar, while it runs maybe_override_taxjar_tax().
+	 *
+	 * The override filter's third argument holds the address as typed; this is its fourth.
+	 * It is passed this way so calculate_tax() still calls the public method, which
+	 * subclasses can override, with its two arguments.
+	 *
+	 * @var array|null
+	 */
+	private $override_sent_body = null;
+
+	/**
 	 * Whether the lookups running now are for an order's payment page, so a customer is
 	 * waiting on them as on a cart step. See look_up_order_on_pay_page().
 	 *
@@ -3684,7 +3695,9 @@ class WC_Connect_TaxJar_Integration {
 	 * breakdown or shipping, a non-object line item) are tolerated further down.
 	 *
 	 * @param mixed $taxjar_resp_tax TaxJar response tax node. Expected to be an object.
-	 * @param array $body            Body of TaxJar request.
+	 * @param array $body            Body of TaxJar request, with the customer's address as
+	 *                               typed. Called from outside calculate_tax(), the filter
+	 *                               gets it as both its third and fourth argument.
 	 *
 	 * @return mixed The tax object with its rates overridden, or the input returned
 	 *               unchanged when it is not an object.
@@ -3695,7 +3708,23 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
-		$new_tax_rate  = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body ) );
+		$sent_body     = is_array( $this->override_sent_body ) ? $this->override_sent_body : $body;
+
+		/**
+		 * Filter the tax rate TaxJar answered for a lookup.
+		 *
+		 * @since 3.7.9 The fourth argument, `$sent_body`.
+		 *
+		 * @param float|string $rate      Rate TaxJar answered.
+		 * @param object       $tax       TaxJar response tax node.
+		 * @param array        $body      Request body, with the customer's address as typed
+		 *                                in its `to_*` fields.
+		 * @param array        $sent_body Request body as sent to TaxJar. Its `to_zip`,
+		 *                                `to_city` and `to_street` can hold the address
+		 *                                TaxJar's address validation checked (a ZIP+4, a
+		 *                                corrected city or street) instead of the typed one.
+		 */
+		$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body, $sent_body ) );
 
 		if ( $new_tax_rate === $original_rate ) {
 			return $taxjar_resp_tax;
@@ -4050,8 +4079,17 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $body );
-		$taxes        = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
+		// The override filter's third argument has always held the address as typed, so
+		// callbacks that match it keep working. The body sent to TaxJar is its fourth.
+		$typed_body               = $destination_for_tax !== $destination ? array_merge( $body, $destination->to_taxjar_body( 'to_' ) ) : $body;
+		$outer_sent_body          = $this->override_sent_body;
+		$this->override_sent_body = $body;
+		try {
+			$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $typed_body );
+		} finally {
+			$this->override_sent_body = $outer_sent_body;
+		}
+		$taxes = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
 
 		return $taxes;
 	} // End calculate_tax().
@@ -4367,7 +4405,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$this->old_rule_line_taxed_by_state = false;
-			$this->apply_old_rule_once();
+			$written                            = $this->without_deleted_priorities( $written, $location, $this->apply_old_rule_once() );
 
 			foreach ( $written as $tax_class => $class_written ) {
 				if ( ! $class_written['vat'] ) {
@@ -4622,13 +4660,24 @@ class WC_Connect_TaxJar_Integration {
 	 * The record is read again from the database just before it is saved, and the ids are
 	 * added to it, so a lookup running at the same time in another request does not lose
 	 * the ids it recorded.
+	 *
+	 * @return array<int, array{tax_class: string, priority: int}> The rows it deleted, by id.
 	 */
 	private function apply_old_rule_once() {
 		$rewritten = $this->old_rows_rewritten;
+		$deleted   = array();
 
 		foreach ( array_keys( $this->old_rows_answered_zero ) as $rate_id ) {
 			if ( isset( $rewritten[ $rate_id ] ) ) {
 				continue;
+			}
+
+			$row = WC_Tax::_get_tax_rate( $rate_id );
+			if ( $row ) {
+				$deleted[ (int) $rate_id ] = array(
+					'tax_class' => (string) $row['tax_rate_class'],
+					'priority'  => (int) $row['tax_rate_priority'],
+				);
 			}
 
 			$this->_log( ':: Removing Tax Rate ' . $rate_id . ' Saved Before 0% Answers Kept Rows, For A 0% Rate ::' );
@@ -4639,7 +4688,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->old_rows_rewritten     = array();
 
 		if ( empty( $rewritten ) ) {
-			return;
+			return $deleted;
 		}
 
 		$rows                = $this->get_old_rule_rows();
@@ -4655,6 +4704,71 @@ class WC_Connect_TaxJar_Integration {
 			),
 			false
 		);
+
+		return $deleted;
+	}
+
+	/**
+	 * The written priorities, without those of the rows apply_old_rule_once() deleted.
+	 *
+	 * A line the state exempts keeps an old row it answers at 0%, and its priority is
+	 * noted as written. A line the state taxes in the same lookup can then delete that
+	 * row. Left in the list, the priority would keep shadow_unscoped_rates_above_components()
+	 * from adding the 0% row beside a merchant's state-wide rate there, which nothing
+	 * outranks any more: an order taxed from the table would pay that rate on top of the
+	 * rates TaxJar answered. So a priority goes when the address has no row left at it in
+	 * the class, as when only the line the state taxes is looked up. A class left with
+	 * none goes too.
+	 *
+	 * @param array $written  Written priorities per tax class, see record_written_priority().
+	 * @param array $location Location in the `to_*` shape, as written.
+	 * @param array $deleted  Rows apply_old_rule_once() deleted, by id.
+	 * @return array
+	 */
+	private function without_deleted_priorities( array $written, array $location, array $deleted ) {
+		if ( empty( $deleted ) ) {
+			return $written;
+		}
+
+		$address = $this->get_rate_table_address( $location, false );
+
+		foreach ( $deleted as $rate_id => $row ) {
+			unset( $this->rate_ids_written_in_request[ $rate_id ] );
+		}
+
+		foreach ( array_keys( $written ) as $tax_class ) {
+			$class_slug = sanitize_title( (string) $tax_class );
+			$gone       = array();
+
+			foreach ( $deleted as $row ) {
+				if ( $row['tax_class'] === $class_slug ) {
+					$gone[ $row['priority'] ] = true;
+				}
+			}
+
+			if ( empty( $gone ) ) {
+				continue;
+			}
+
+			foreach ( $this->get_rates_scoped_to_address( $address, (string) $tax_class ) as $kept ) {
+				unset( $gone[ (int) $kept['tax_rate_priority'] ] );
+			}
+
+			$written[ $tax_class ]['priorities'] = array_values(
+				array_filter(
+					$written[ $tax_class ]['priorities'],
+					function ( $priority ) use ( $gone ) {
+						return ! isset( $gone[ $priority ] );
+					}
+				)
+			);
+
+			if ( empty( $written[ $tax_class ]['priorities'] ) ) {
+				unset( $written[ $tax_class ] );
+			}
+		}
+
+		return $written;
 	}
 
 	/**
