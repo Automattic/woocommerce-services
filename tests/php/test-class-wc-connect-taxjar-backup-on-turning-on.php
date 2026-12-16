@@ -110,7 +110,8 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	private $second_session;
 
 	/**
-	 * Database lock queries sent, by lock_queries_on_a_database_that_cannot_lock().
+	 * Queries recorded by lock_queries_on_a_database_that_cannot_lock() and
+	 * record_lock_and_option_reload_queries().
 	 *
 	 * @var string[]
 	 */
@@ -348,27 +349,46 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
-	 * Control: the settings page backs up and clears the rates when it turns automated taxes on.
+	 * How the automated taxes choice is saved once the terms are accepted.
+	 *
+	 * @return array
 	 */
-	public function test_settings_page_backs_up_and_clears_rates() {
-		$this->init_integration();
-
-		$this->save_choice_from_settings_page( 'yes' );
-
-		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ) );
-		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
-		$this->assertCount( 1, $this->backups(), 'The rates must be backed up.' );
+	public function provide_save() {
+		return array(
+			'settings page'                => array( 'settings_page' ),
+			'REST settings API (tax task)' => array( 'rest' ),
+		);
 	}
 
 	/**
-	 * Once the terms are accepted, the REST settings API turning automated taxes on backs up
-	 * and clears the rates, like the settings page.
+	 * Save the automated taxes choice.
+	 *
+	 * @param string $how   rest, settings_page or update_option.
+	 * @param string $value Option value.
 	 */
-	public function test_rest_save_backs_up_and_clears_rates() {
+	private function save_choice( $how, $value ) {
+		if ( 'rest' === $how ) {
+			$this->save_choice_over_rest( $value );
+		} elseif ( 'settings_page' === $how ) {
+			$this->save_choice_from_settings_page( $value );
+		} else {
+			update_option( self::AUTOMATED_TAXES, $value );
+		}
+	}
+
+	/**
+	 * Once the terms are accepted, turning automated taxes on backs up and clears the rates: on
+	 * the settings page, and through the REST settings API, which WooCommerce's tax task uses.
+	 *
+	 * @dataProvider provide_save
+	 *
+	 * @param string $how rest or settings_page.
+	 */
+	public function test_turning_on_backs_up_and_clears_rates( $how ) {
 		wp_set_current_user( $this->owner );
 		$this->init_integration();
 
-		$this->save_choice_over_rest( 'yes' );
+		$this->save_choice( $how, 'yes' );
 
 		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ) );
 		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
@@ -511,19 +531,32 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
-	 * Run init() with the uploads folder not writable. Writing there fails with PHP warnings,
-	 * which this test does not check.
+	 * Run init() with the uploads folder not writable, see without_writable_uploads().
 	 *
 	 * @param WC_Connect_Logger|null $logger Logger.
 	 */
 	private function init_integration_without_writable_uploads( $logger = null ) {
+		$this->without_writable_uploads(
+			function () use ( $logger ) {
+				$this->init_integration( $logger );
+			}
+		);
+	}
+
+	/**
+	 * Run a step with the uploads folder not writable. Writing there fails with PHP warnings,
+	 * which this test does not check.
+	 *
+	 * @param callable $step The step.
+	 */
+	private function without_writable_uploads( callable $step ) {
 		if ( ! $this->not_a_folder ) {
 			$this->not_a_folder = wp_tempnam( 'wcs-not-a-folder' );
 		}
 		add_filter( 'upload_dir', array( $this, 'uploads_in_a_file' ) );
 		set_error_handler( '__return_true', E_WARNING ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler
 		try {
-			$this->init_integration( $logger );
+			$step();
 		} finally {
 			restore_error_handler();
 			remove_filter( 'upload_dir', array( $this, 'uploads_in_a_file' ) );
@@ -708,13 +741,7 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->run_full_request_as( $this->owner );
 		$this->assertTrue( (bool) WC_Connect_Options::get_option( 'tos_accepted' ), 'Precondition: the owner request must accept the terms.' );
 
-		if ( 'rest' === $how ) {
-			$this->save_choice_over_rest( 'yes' );
-		} elseif ( 'settings_page' === $how ) {
-			$this->save_choice_from_settings_page( 'yes' );
-		} else {
-			update_option( self::AUTOMATED_TAXES, 'yes' );
-		}
+		$this->save_choice( $how, 'yes' );
 		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the choice must be saved.' );
 	}
 
@@ -793,26 +820,17 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
-	 * Saving "no" over REST while automated taxes are off keeps the rates.
+	 * Saving "no" while automated taxes are off keeps the rates.
+	 *
+	 * @dataProvider provide_save
+	 *
+	 * @param string $how rest or settings_page.
 	 */
-	public function test_rest_save_of_off_while_off_keeps_rates() {
+	public function test_save_of_off_while_off_keeps_rates( $how ) {
 		wp_set_current_user( $this->owner );
 		$this->init_integration();
 
-		$this->save_choice_over_rest( 'no' );
-
-		$this->assertSame( 'no', get_option( self::AUTOMATED_TAXES ) );
-		$this->assertSame( 1, $this->count_rates(), 'Automated taxes stay off: the rate must stay.' );
-		$this->assertCount( 0, $this->backups() );
-	}
-
-	/**
-	 * Saving "no" on the settings page while automated taxes are off keeps the rates.
-	 */
-	public function test_settings_page_save_of_off_while_off_keeps_rates() {
-		$this->init_integration();
-
-		$this->save_choice_from_settings_page( 'no' );
+		$this->save_choice( $how, 'no' );
 
 		$this->assertSame( 'no', get_option( self::AUTOMATED_TAXES ) );
 		$this->assertSame( 1, $this->count_rates(), 'Automated taxes stay off: the rate must stay.' );
@@ -1171,6 +1189,7 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 		$this->delete_backups();
 		$this->add_manual_rate();
+		$this->add_tax_area_set_row();
 		update_option( self::BACKUP_PENDING, 0 );
 		$this->init_integration_without_writable_uploads();
 		$this->assertIsArray( get_option( self::BACKUP_PENDING ), 'Precondition: the backup must fail.' );
@@ -1181,9 +1200,61 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
 		$this->init_integration();
 
-		$this->assertSame( 1, $this->count_rates(), 'Precondition: the retry must clear only the rate there at the failed try.' );
-		$this->assertNotSame( 'before', get_option( $lookup ), 'The retry must forget the matches.' );
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the retry must clear only the rates there at the failed try.' );
+		$this->assertNotSame( 'before', get_option( $lookup ), 'The retry clears a tax area\'s set: it must forget the matches.' );
 		$this->assertFalse( get_option( $merge ), 'The retry must drop the stopped merge.' );
+	}
+
+	/**
+	 * A retry that clears only the store's own rates keeps the addresses matched to the tax
+	 * areas' sets a lookup saved after the failed try: their rows stay, and still tax those
+	 * addresses when the tax service does not answer.
+	 */
+	public function test_retry_that_clears_no_tax_area_set_keeps_the_matches() {
+		$lookup = \Automattic\WCServices\Tax\TaxAreaLookup::GENERATION_OPTION;
+
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->init_integration_without_writable_uploads();
+		$this->assertIsArray( get_option( self::BACKUP_PENDING ), 'Precondition: the backup must fail.' );
+		$set_row = $this->add_tax_area_set_row();
+		update_option( $lookup, 'before', false );
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$this->init_integration();
+
+		$this->assertCount( 1, $this->backups(), 'Precondition: the retry must write the CSV.' );
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: only the manual rate must be cleared.' );
+		$this->assertNotNull( WC_Tax::_get_tax_rate( $set_row ), 'Precondition: the set\'s row must stay.' );
+		$this->assertSame( 'before', get_option( $lookup ), 'The set\'s rows stay: its matches must be kept.' );
+	}
+
+	/**
+	 * Add a row of a tax area's set, as a lookup saves it with rates saved by tax area: named
+	 * after its area and tax, limited to the area's label as its City, with no postcode.
+	 *
+	 * @return int Rate ID.
+	 */
+	private function add_tax_area_set_row() {
+		$name = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'generate_itemized_tax_rate_name' );
+		$name->setAccessible( true );
+
+		$rate_id = (int) WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '8.8100',
+				'tax_rate_name'     => $name->invoke( null, 'state_sales_tax_rate', 'US', array( 'county' => 'DENVER' ) ),
+				'tax_rate_priority' => '1',
+				'tax_rate_compound' => '0',
+				'tax_rate_shipping' => '1',
+				'tax_rate_order'    => '0',
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Tax::_update_tax_rate_cities( $rate_id, 'DENVER' );
+
+		return $rate_id;
 	}
 
 	/**
@@ -1309,7 +1380,10 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 	/**
 	 * The old setup wizard's choice on two requests that start together: both turn automated
-	 * taxes on, and the rates are backed up once, with their postcodes.
+	 * taxes on, and the rates are backed up once, with their postcodes. The request that lost
+	 * the lock leaves the note, so the next request backs up what a tax lookup saved in between.
+	 * Its CSV, written in the same second as the full one, gets a name of its own and does not
+	 * replace the full one.
 	 */
 	public function test_setup_wizard_choice_on_two_requests_together_leaves_one_full_backup() {
 		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
@@ -1328,11 +1402,22 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: the wizard choice must turn automated taxes on.' );
 		$this->assertSame( 0, $this->count_rates(), 'The manual rate must be cleared.' );
 		$this->assert_one_full_backup( 'Two requests together.' );
+		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'Precondition: the request that lost the lock must leave the note.' );
+		$this->add_lookup_rate();
 
 		$this->init_integration();
 
-		$this->assert_one_full_backup( 'The next request.' );
+		$this->assertSame( 0, $this->count_rates(), 'The next request must back up and clear the lookup rate.' );
 		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'No note must be left.' );
+		$csvs = array_map( 'file_get_contents', $this->backups() );
+		$full = array_filter(
+			$csvs,
+			function ( $csv ) {
+				return false !== strpos( $csv, 'Manual CA' ) && false !== strpos( $csv, '90210; 90211' );
+			}
+		);
+		$this->assertCount( 1, $full, 'The full backup must stay.' );
+		$this->assertCount( 2, $csvs, 'The lookup rate must get a backup of its own.' );
 	}
 
 	/**
@@ -1360,43 +1445,6 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->assertSame( 1, $this->count_rates(), 'The rate saved after the backup must stay.' );
 		$this->assert_one_full_backup( 'After the other request backed up.' );
 		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
-	}
-
-	/**
-	 * A request that turns automated taxes on while another one backs up leaves the note, so
-	 * the next request backs up what a tax lookup saved in between. Its CSV, written in the same
-	 * second as the full one, gets a name of its own and does not replace the full one.
-	 */
-	public function test_backup_after_a_request_that_lost_the_lock_keeps_the_full_backup() {
-		update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
-		$this->add_postcodes_to_the_manual_rate();
-
-		$this->run_requests_together(
-			function () {
-				$this->init_integration();
-			},
-			function () {
-				$this->init_integration();
-			},
-			"/location_type='postcode'/"
-		);
-		$this->assertSame( 0, $this->count_rates(), 'Precondition: one request must back up and clear the rates.' );
-		$this->assertNotFalse( get_option( self::BACKUP_PENDING ), 'Precondition: the request that lost the lock must leave the note.' );
-		$this->add_lookup_rate();
-
-		$this->init_integration();
-
-		$this->assertSame( 0, $this->count_rates(), 'The next request must back up and clear the lookup rate.' );
-		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped.' );
-		$csvs = array_map( 'file_get_contents', $this->backups() );
-		$full = array_filter(
-			$csvs,
-			function ( $csv ) {
-				return false !== strpos( $csv, 'Manual CA' ) && false !== strpos( $csv, '90210; 90211' );
-			}
-		);
-		$this->assertCount( 1, $full, 'The full backup must stay.' );
-		$this->assertCount( 2, $csvs, 'The lookup rate must get a backup of its own.' );
 	}
 
 	/**
@@ -1586,5 +1634,105 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 		$this->assertIsArray( $retry_note, 'The note must stay, so the backup is tried again.' );
 		$this->assertGreaterThan( time() - MINUTE_IN_SECONDS, $retry_note['failed_at'], 'The next try must wait an hour from this one.' );
 		$this->assertSame( $note['max_rate_id'], $retry_note['max_rate_id'], 'The note must keep the rates of the first failed try.' );
+	}
+
+	/**
+	 * How automated taxes are turned on once the terms are accepted.
+	 *
+	 * @return array
+	 */
+	public function provide_turning_on() {
+		return array(
+			'settings page'                => array( 'settings_page' ),
+			'REST settings API (tax task)' => array( 'rest' ),
+			'old setup wizard choice'      => array( 'setup_wizard' ),
+		);
+	}
+
+	/**
+	 * Turning automated taxes on when the backup cannot be written keeps the rates, logs the
+	 * failure and tries the backup again an hour later, as the note's backup does.
+	 *
+	 * @dataProvider provide_turning_on
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	public function test_failed_backup_on_turning_on_is_logged_and_tried_again_an_hour_later( $how ) {
+		wp_set_current_user( $this->owner );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$logger->expects( $this->once() )->method( 'log' )->with( $this->stringContains( 'could not be backed up' ), 'WCS Tax', true );
+
+		if ( 'setup_wizard' === $how ) {
+			update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+			$this->init_integration_without_writable_uploads( $logger );
+		} else {
+			$this->init_integration( $logger );
+			$this->without_writable_uploads(
+				function () use ( $how ) {
+					$this->save_choice( $how, 'yes' );
+				}
+			);
+		}
+
+		$this->assertSame( 'yes', get_option( self::AUTOMATED_TAXES ), 'Precondition: automated taxes must be on.' );
+		$this->assertSame( 1, $this->count_rates(), 'Without a backup the rates must stay.' );
+		$this->assertCount( 0, $this->backups() );
+		$note = get_option( self::BACKUP_PENDING );
+		$this->assertIsArray( $note, 'The failure must be noted, so the backup is tried again.' );
+		$this->assertGreaterThan( time() - MINUTE_IN_SECONDS, $note['failed_at'], 'The next try must wait an hour from this one.' );
+
+		$this->init_integration();
+		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again within the hour.' );
+		$this->assertCount( 0, $this->backups() );
+
+		$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		$this->init_integration();
+
+		$this->assertSame( 0, $this->count_rates(), 'An hour later the rates must be backed up and cleared.' );
+		$this->assertCount( 1, $this->backups() );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The note must be dropped after the backup.' );
+	}
+
+	/**
+	 * Record the queries of the backup's database lock and of a reload of the autoloaded options.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function record_lock_and_option_reload_queries( $query ) {
+		global $wpdb;
+
+		if ( preg_match( '/^\s*SELECT\s+GET_LOCK\s*\(/i', $query ) || preg_match( '/^\s*SELECT\s+option_name,\s*option_value\s+FROM\s+' . preg_quote( $wpdb->options, '/' ) . '\s+WHERE\s+autoload/i', $query ) ) {
+			$this->lock_queries[] = $query;
+		}
+
+		return $query;
+	}
+
+	/**
+	 * Within the hour after a failed backup, a request takes no lock and reloads no options: it
+	 * only reads the note and the automated taxes option it already loaded.
+	 */
+	public function test_request_within_the_hour_after_a_failed_backup_takes_no_lock() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option(
+			self::BACKUP_PENDING,
+			array(
+				'failed_at'   => time() - HOUR_IN_SECONDS + MINUTE_IN_SECONDS,
+				'max_rate_id' => PHP_INT_MAX,
+			)
+		);
+		wp_load_alloptions();
+
+		add_filter( 'query', array( $this, 'record_lock_and_option_reload_queries' ) );
+		try {
+			$this->init_integration();
+		} finally {
+			remove_filter( 'query', array( $this, 'record_lock_and_option_reload_queries' ) );
+		}
+
+		$this->assertSame( array(), $this->lock_queries, 'Within the hour no lock must be taken and no option reloaded.' );
+		$this->assertSame( 1, $this->count_rates(), 'The backup must not be tried again within the hour.' );
+		$this->assertIsArray( get_option( self::BACKUP_PENDING ), 'The note must stay.' );
 	}
 }

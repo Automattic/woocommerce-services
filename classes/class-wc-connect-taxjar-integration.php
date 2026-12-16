@@ -6665,6 +6665,9 @@ class WC_Connect_TaxJar_Integration {
 	 * accepted, backs them up and clears them: when two requests overlap as the terms get
 	 * accepted, the acceptance can be lost again, and then automated taxes do not run and the
 	 * rates must stay.
+	 *
+	 * When the backup cannot be written, the rates are kept, the failure is logged, and the
+	 * backup is tried again an hour later, as for the note's backup.
 	 */
 	private function back_up_rates_on_turning_on() {
 		if ( $this->defer_backup_turned_on_before_tos ) {
@@ -6682,10 +6685,33 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		try {
-			$this->backup_existing_tax_rates();
+			// Rates still there without a CSV mean the backup failed; an empty table had nothing
+			// to back up.
+			if ( ! $this->backup_existing_tax_rates() && $this->has_tax_rates() ) {
+				$this->note_backup_failed( null );
+			}
 		} finally {
 			$this->unlock_backup();
 		}
+	}
+
+	/**
+	 * Note that the backup of rates failed, so it is tried again an hour later, and log it.
+	 *
+	 * @param int|null $max_rate_id Highest ID of the rates an earlier failed try found, or null
+	 *                              to take the rates there now. The retry clears only those, so
+	 *                              rates the merchant adds after the failed try are kept, as a
+	 *                              save while automated taxes are already on keeps rates added since.
+	 */
+	private function note_backup_failed( $max_rate_id ) {
+		WC_Connect_Options::update_option(
+			self::BACKUP_PENDING_OPTION_NAME,
+			array(
+				'failed_at'   => time(),
+				'max_rate_id' => null === $max_rate_id ? $this->get_max_tax_rate_id() : $max_rate_id,
+			)
+		);
+		$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
 	}
 
 	/**
@@ -6792,6 +6818,15 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
+		// Within the hour after a failed backup, take no lock and reload no options: both options
+		// are autoloaded, so this reads nothing from the database. back_up_noted_rates() checks
+		// the hour again once it holds the lock. A note of a store that turned automated taxes
+		// off is still dropped there.
+		$note = WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 );
+		if ( is_array( $note ) && 'yes' === get_option( self::OPTION_NAME ) && time() - (int) ( $note['failed_at'] ?? 0 ) < HOUR_IN_SECONDS ) {
+			return;
+		}
+
 		if ( ! $this->lock_backup() ) {
 			return;
 		}
@@ -6837,16 +6872,7 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		if ( ! $backed_up && $this->has_tax_rates() ) {
-			WC_Connect_Options::update_option(
-				self::BACKUP_PENDING_OPTION_NAME,
-				array(
-					'failed_at'   => time(),
-					// Rates the merchant adds after this try are kept, as a save while automated
-					// taxes are already on keeps rates added since.
-					'max_rate_id' => null === $max_rate_id ? $this->get_max_tax_rate_id() : $max_rate_id,
-				)
-			);
-			$this->logger->log( 'Automated taxes are on, but the store\'s tax rates could not be backed up, so they were kept. The backup is tried again in an hour.', 'WCS Tax', true );
+			$this->note_backup_failed( $max_rate_id );
 			return;
 		}
 
@@ -6867,16 +6893,22 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
+		$clears_a_set = $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
+
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk clear of the rates backed up above, as backup_existing_tax_rates() does with TRUNCATE; the taxes cache group is invalidated below.
 		$locations_cleared = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id <= %d", $max_rate_id ) );
 		$rates_cleared     = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_id <= %d", $max_rate_id ) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
 
-		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), also when
-		// only the rates up to the failed try are cleared, and so does a merge stopped part way:
-		// rows it moved may be gone.
-		$this->get_tax_area_lookup()->forget_all();
+		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314) when rows of
+		// a set are cleared. Matches are forgotten all at once, so when the cleared rates are only
+		// the store's own, the matches stay: the rows of sets a lookup saved after the failed try
+		// are kept, and still tax their addresses when the tax service does not answer. A merge
+		// stopped part way is dropped: rows it moved may be gone.
+		if ( $clears_a_set ) {
+			$this->get_tax_area_lookup()->forget_all();
+		}
 		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
 
 		if ( false === $rates_cleared || false === $locations_cleared ) {
@@ -6884,6 +6916,43 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Whether the rates up to the given ID hold a row of a tax area's set (see
+	 * TaxAreaRates::set_of_row()).
+	 *
+	 * @param int $max_rate_id Highest tax rate ID to look at.
+	 * @return bool
+	 */
+	private function rates_up_to_hold_a_tax_area_set( $max_rate_id ) {
+		global $wpdb;
+
+		// A set's row is a US row named "<area> : <tax>", with one City location and no postcode.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read once, on the retry of a failed backup, right before those rows are cleared; a cached answer could be stale.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT rates.tax_rate_name, rates.tax_rate, cities.location_code
+				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
+				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS cities ON cities.tax_rate_id = rates.tax_rate_id AND cities.location_type = 'city'
+				WHERE rates.tax_rate_id <= %d AND rates.tax_rate_country = %s AND rates.tax_rate_name LIKE %s
+				AND 1 = ( SELECT COUNT(*) FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS all_cities WHERE all_cities.tax_rate_id = rates.tax_rate_id AND all_cities.location_type = 'city' )
+				AND NOT EXISTS ( SELECT 1 FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS postcodes WHERE postcodes.tax_rate_id = rates.tax_rate_id AND postcodes.location_type = 'postcode' )",
+				$max_rate_id,
+				'US',
+				'%' . $wpdb->esc_like( ' : ' ) . '%'
+			),
+			ARRAY_A
+		);
+
+		$sets = $this->get_tax_area_rates();
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			if ( null !== $sets->set_of_row( (string) $row['tax_rate_name'], (float) $row['tax_rate'], array(), array( (string) $row['location_code'] ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
