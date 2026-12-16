@@ -8,6 +8,8 @@ use Automattic\WCServices\Tax\StoreAddressNotice;
 use Automattic\WCServices\Tax\StoreAddressVerifier;
 use Automattic\WCServices\Tax\SubscriptionTaxLineCorrection;
 use Automattic\WCServices\Tax\ProductTaxCodeList;
+use Automattic\WCServices\Tax\TaxAreaLookup;
+use Automattic\WCServices\Tax\TaxAreaRates;
 use Automattic\WCServices\Tax\TaxClassCodeNotice;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Utilities\NumberUtil;
@@ -568,6 +570,27 @@ class WC_Connect_TaxJar_Integration {
 	private $unanswered_recalculations = array();
 
 	/**
+	 * The taxes of orders in $unanswered_recalculations as they were before Recalculate,
+	 * by order id. See note_recalculation().
+	 *
+	 * Taken before WooCommerce saves the posted items. 'address_before' is added then
+	 * (see find_recalculated_address_change()), and 'base_changes' once WooCommerce
+	 * starts calculating the taxes (see start_unanswered_recalculation()).
+	 *
+	 * @var array<int, array>
+	 */
+	private $unanswered_recalculation_snapshots = array();
+
+	/**
+	 * Lines the order screen's Add item(s) added in an earlier request, since the order's
+	 * tax was last calculated, by order id and item id, while a Recalculate whose lookup
+	 * got no answer works out what changed (see TAX_BASE_EDITS_META_KEY).
+	 *
+	 * @var array<int, array<int, true>>
+	 */
+	private $order_items_added_since_tax = array();
+
+	/**
 	 * Tax classes Recalculate moves an order's lines to, by order id, then line id: each
 	 * line's product's current class. Found before the lookup, which asks about the lines
 	 * in these classes, and applied once WooCommerce has saved the order screen's form.
@@ -688,6 +711,36 @@ class WC_Connect_TaxJar_Integration {
 	private const UNTAXED_ORDER_NOTED_META = '_wc_connect_untaxed_order_noted';
 
 	/**
+	 * Hidden order meta: what the order screen's Add item(s), Save and Update changed on an
+	 * order that is not locked since its tax was last calculated. Each of them is its own
+	 * request and recalculates nothing, so a later Recalculate cannot tell the change from
+	 * what it posts. A Recalculate whose lookup gets no answer reads it (see
+	 * keep_tax_after_unanswered_recalculation()). It is taken off once the order's tax
+	 * follows what the order holds: after that Recalculate (see
+	 * forget_order_tax_base_edits()), after any calculation the tax service answered (see
+	 * forget_answered_order_tax_base_edits()), and once the order is paid or shipped (see
+	 * forget_locked_order_tax_base_edits()).
+	 * A calculation that keeps the tax as it was, such as a REST edit that changes nothing
+	 * the tax is based on, or one whose lookup gets no answer, leaves it. Only kept for an
+	 * order with tax lines or the "no tax charged" record: other orders have no tax to keep.
+	 *
+	 * An array: 'order_id', so a copy on another order does not count; 'items', the tax
+	 * base each changed line was taxed on (see get_order_item_tax_base()), by item id;
+	 * 'added', the ids of lines added; 'address', the taxable address tuple the order was
+	 * taxed at, once Update changed the address or Save or Update changed the shipping
+	 * method to or from local pickup, which taxes the order at the store address.
+	 */
+	private const TAX_BASE_EDITS_META_KEY = '_wc_connect_taxjar_tax_base_edits';
+
+	/**
+	 * Hidden order meta: a Recalculate whose lookup got no answer kept the order's tax and
+	 * said so in a note. A later Recalculate in the same outage that changes nothing adds
+	 * no second note. Holds the order's id, so a copy on another order does not count.
+	 * Taken off with LOOKUP_UNANSWERED_META_KEY.
+	 */
+	private const KEPT_TAX_NOTED_META_KEY = '_wc_connect_taxjar_kept_tax_noted';
+
+	/**
 	 * Option that tells the rate rows saved before a 0% answer stopped changing a row
 	 * (WOOTAX-416) from the rows saved since, see get_old_rule_rows().
 	 *
@@ -725,6 +778,43 @@ class WC_Connect_TaxJar_Integration {
 	 * @var bool
 	 */
 	private $old_rule_line_taxed_by_state = false;
+
+	/**
+	 * Location key that carries the tax area label a lookup saves its rates at. Set by
+	 * with_tax_area() only, read by get_rate_table_address().
+	 */
+	private const TAX_AREA_LOCATION_KEY = 'tax_area';
+
+	/**
+	 * Where typed addresses are matched to their tax area. Built on first use.
+	 *
+	 * @var TaxAreaLookup|null
+	 */
+	private $tax_area_lookup = null;
+
+	/**
+	 * The store address and nexus the current lookup is made from, see get_lookup_origin().
+	 *
+	 * @var string
+	 */
+	private $lookup_origin = '';
+
+	/**
+	 * Whether add_tax_area_rates() is reading the rate table, so it does not run again
+	 * for its own reads.
+	 *
+	 * @var bool
+	 */
+	private $adding_tax_area_rates = false;
+
+	/**
+	 * The tax area set the current lookup saves its rows at, from with_tax_area() until
+	 * they are saved. Its own reads of the set keep the set's rows, see add_tax_area_rates().
+	 * Static: the instance hooked to woocommerce_find_rates need not be the one saving.
+	 *
+	 * @var string|null
+	 */
+	private static $saving_tax_area_set = null;
 
 	/**
 	 * WooCommerce's after-calculate-taxes hook for each order item type.
@@ -866,7 +956,7 @@ class WC_Connect_TaxJar_Integration {
 	 * Switching the locale reloads every loaded text domain, so it happens only when the
 	 * request is not in the site's language, and once per request.
 	 *
-	 * @return array{tax: string, nullified: string}
+	 * @return array{tax: string, nullified: string, alternate: string}
 	 */
 	private static function get_rate_name_words() {
 		$site_locale = get_locale();
@@ -882,6 +972,8 @@ class WC_Connect_TaxJar_Integration {
 			'tax'       => __( 'Tax', 'woocommerce-services' ),
 			/* translators: Name of a 0% tax rate added when automated taxes replace a store's manual rate for one town. */
 			'nullified' => __( 'Manual Rate Nullified (Automated Taxes)', 'woocommerce-services' ),
+			/* translators: Marks a second set of automated tax rates for one tax area, in the City column, as in "MONTEZUMA DOLORES (ALTERNATE: STATE SALES TAX + SPECIAL TAX)". */
+			'alternate' => __( 'Alternate', 'woocommerce-services' ),
 		);
 
 		if ( $switched ) {
@@ -979,6 +1071,12 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'start_unanswered_recalculation' ) ), 10, 2 );
 		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'remember_total_before_payment' ) ), 5, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'note_recalculation' ) ), 30, 2 );
+		add_action( 'woocommerce_order_before_calculate_taxes', Closure::fromCallable( array( $this, 'forget_order_tax_base_edits' ) ), 20, 2 );
+		add_action( 'woocommerce_order_after_calculate_totals', Closure::fromCallable( array( $this, 'forget_answered_order_tax_base_edits' ) ), 25, 2 );
+		add_action( 'woocommerce_before_order_object_save', Closure::fromCallable( array( $this, 'forget_locked_order_tax_base_edits' ) ), 10, 1 );
+		add_action( 'woocommerce_saved_order_items', Closure::fromCallable( array( $this, 'remember_order_tax_base_edits' ) ), 20, 1 );
+		add_action( 'woocommerce_ajax_order_items_added', Closure::fromCallable( array( $this, 'remember_order_items_added' ) ), 20, 2 );
+		add_action( 'woocommerce_process_shop_order_meta', Closure::fromCallable( array( $this, 'remember_order_screen_address_edit' ) ), 46, 1 );
 		// An order whose last lookup got no answer: say so on the order screen, and ask
 		// again before the customer pays through the order's payment link.
 		add_action( 'woocommerce_admin_order_totals_after_tax', Closure::fromCallable( array( $this, 'show_tax_not_calculated' ) ), 10, 1 );
@@ -1037,6 +1135,14 @@ class WC_Connect_TaxJar_Integration {
 		add_filter( 'woocommerce_customer_taxable_address', array( $this, 'append_base_address_to_customer_taxable_address' ), 10, 1 );
 
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
+		// Rates saved by tax area (off by default, see is_saving_rates_by_tax_area()): an
+		// address the table taxes gets the rows of the tax area it was matched to, and no
+		// other set's rows, also after the filter is turned off.
+		add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
+		add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
+		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+			WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+		}
 		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this, 'override_cart_item_tax_rates' ), 10, 3 );
 		add_action( 'woocommerce_checkout_create_order_line_item', array( $this, 'remember_order_item_cart_item_key' ), 10, 2 );
 		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'override_order_item_taxes' ), 10, 2 );
@@ -1826,11 +1932,18 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		// WooCommerce then taxes the order from the rate table. If the lookup got no answer
-		// and no saved rate applies, the order gets no tax, and a note (see
-		// note_recalculation()). A locked order keeps its tax and is not noted.
-		unset( $this->unanswered_recalculations[ (int) $order_id ] );
+		// and no saved rate applies, the order keeps the tax it had, or gets no tax and a
+		// note when it had none (see note_recalculation()). Its taxes are read now, before
+		// WooCommerce saves the posted items. A locked order keeps its tax and is not noted.
+		unset( $this->unanswered_recalculations[ (int) $order_id ], $this->unanswered_recalculation_snapshots[ (int) $order_id ] );
 		if ( $this->unanswered_lookups > $unanswered_before && doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) && ! $this->order_tax_is_locked( $order ) ) {
 			$this->unanswered_recalculations[ (int) $order_id ] = 'looked_up';
+
+			$snapshot                   = $this->snapshot_order_taxes( $order );
+			$snapshot['edits']          = $this->get_order_tax_base_edits( $order );
+			$snapshot['address_before'] = $this->find_recalculated_address_change( $order, $address, $snapshot['edits']['address'] );
+
+			$this->unanswered_recalculation_snapshots[ (int) $order_id ] = $snapshot;
 		}
 
 		/*
@@ -2629,10 +2742,10 @@ class WC_Connect_TaxJar_Integration {
 				// item is matched back to its line by that id. The class its answer is
 				// written to is the line's own, recorded below: a line keeps the class it
 				// was added in, which can differ from its product's class today.
-				$id             = $item->get_variation_id() ? $item->get_variation_id() : $item->get_product_id();
-				$quantity       = $item->get_quantity();
-				$unit_price     = empty( $quantity ) ? $item->get_subtotal() : wc_format_decimal( $item->get_subtotal() / $quantity );
-				$discount       = wc_format_decimal( $item->get_subtotal() - $item->get_total() );
+				$id         = $item->get_variation_id() ? $item->get_variation_id() : $item->get_product_id();
+				$quantity   = $item->get_quantity();
+				$unit_price = empty( $quantity ) ? $item->get_subtotal() : wc_format_decimal( $item->get_subtotal() / $quantity );
+				$discount   = wc_format_decimal( $item->get_subtotal() - $item->get_total() );
 				// Recalculate moves the line to its product's class first, see
 				// find_recalculate_tax_class_moves().
 				$tax_class_name = $this->recalculate_tax_class_moves[ (int) $order->get_id() ][ (int) $item_key ] ?? $item->get_tax_class();
@@ -3688,71 +3801,10 @@ class WC_Connect_TaxJar_Integration {
 			)
 		);
 
-		$nexus_address = $store_address->to_nexus_array();
+		$body = $this->apply_nexus_address( $body, $store_address );
 
-		/**
-		 * Filter to modify or disable the nexus address sent to TaxJar API.
-		 *
-		 * This filter allows modification of the nexus address that will be sent
-		 * in the TaxJar API request. The nexus address replaces the standard from_*
-		 * address fields when provided.
-		 *
-		 * Return false or an empty array to disable sending nexus addresses entirely,
-		 * which will cause the request to use the standard from_* address fields instead.
-		 *
-		 * The nexus address array may contain the following keys:
-		 * - country: Two-letter country code (required).
-		 * - state: State/province code (required for US nexus addresses).
-		 * - zip: Postal/ZIP code (optional).
-		 * - city: City name (optional).
-		 * - street: Street address (optional).
-		 *
-		 * The known keys are normalised before sending: case is folded, whitespace
-		 * trimmed, and only the first segment of a comma-separated postcode is kept.
-		 * Unknown keys pass through to the request body unchanged.
-		 *
-		 * @since 3.3.0
-		 *
-		 * @param array $nexus_address The nexus address array to be sent to TaxJar.
-		 * @param array $body          The complete TaxJar API request body, already normalised.
-		 *
-		 * @return array|false Modified nexus address array, or false to disable nexus addresses.
-		 *
-		 * @example
-		 * // Disable nexus addresses entirely.
-		 * add_filter( 'woocommerce_taxjar_nexus_address', '__return_false' );
-		 *
-		 * @example
-		 * // Modify the nexus address.
-		 * add_filter( 'woocommerce_taxjar_nexus_address', function( $nexus_address, $body ) {
-		 *     $nexus_address['street'] = '123 Custom Street';
-		 *     return $nexus_address;
-		 * }, 10, 2 );
-		 */
-		$nexus_address = apply_filters( 'woocommerce_taxjar_nexus_address', $nexus_address, $body );
-
-		if ( is_array( $nexus_address ) && ! empty( $nexus_address ) && $this->is_nexus_address_valid( $nexus_address ) ) {
-			$params_to_unset = array(
-				'from_country',
-				'from_state',
-				'from_zip',
-				'from_city',
-				'from_street',
-			);
-
-			foreach ( $params_to_unset as $param ) {
-				unset( $body[ $param ] );
-			}
-
-			// Send the address in the shape it was validated in. Only the fields the
-			// value object knows about are rewritten; any other key a filter added is
-			// passed through untouched, so the documented array-in / array-out contract
-			// does not become a whitelist.
-			$normalized    = Address::from_nexus( $nexus_address )->to_nexus_array();
-			$nexus_address = array_merge( $nexus_address, array_intersect_key( $normalized, $nexus_address ) );
-
-			$body['nexus_addresses'] = array( $nexus_address );
-		}
+		// What the saved tax areas depend on, see with_tax_area().
+		$this->lookup_origin = self::get_lookup_origin( $body );
 
 		$address_parts = $this->get_address_parts( $body );
 
@@ -3820,6 +3872,116 @@ class WC_Connect_TaxJar_Integration {
 		return $taxes;
 	} // End calculate_tax().
 
+
+	/**
+	 * Send the store's nexus address in a TaxJar request body, as the
+	 * woocommerce_taxjar_nexus_address filter returns it.
+	 *
+	 * @param array   $body          Request body with the store address in its `from_*` fields.
+	 * @param Address $store_address The store address.
+	 * @return array The body, with `nexus_addresses` in place of the `from_*` fields when the
+	 *               filter gives a valid nexus address.
+	 */
+	private function apply_nexus_address( array $body, Address $store_address ) {
+		$nexus_address = $store_address->to_nexus_array();
+
+		/**
+		 * Filter to modify or disable the nexus address sent to TaxJar API.
+		 *
+		 * This filter allows modification of the nexus address that will be sent
+		 * in the TaxJar API request. The nexus address replaces the standard from_*
+		 * address fields when provided.
+		 *
+		 * Return false or an empty array to disable sending nexus addresses entirely,
+		 * which will cause the request to use the standard from_* address fields instead.
+		 *
+		 * The nexus address array may contain the following keys:
+		 * - country: Two-letter country code (required).
+		 * - state: State/province code (required for US nexus addresses).
+		 * - zip: Postal/ZIP code (optional).
+		 * - city: City name (optional).
+		 * - street: Street address (optional).
+		 *
+		 * The known keys are normalised before sending: case is folded, whitespace
+		 * trimmed, and only the first segment of a comma-separated postcode is kept.
+		 * Unknown keys pass through to the request body unchanged.
+		 *
+		 * @since 3.3.0
+		 *
+		 * @param array $nexus_address The nexus address array to be sent to TaxJar.
+		 * @param array $body          The complete TaxJar API request body, already normalised.
+		 *
+		 * @return array|false Modified nexus address array, or false to disable nexus addresses.
+		 *
+		 * @example
+		 * // Disable nexus addresses entirely.
+		 * add_filter( 'woocommerce_taxjar_nexus_address', '__return_false' );
+		 *
+		 * @example
+		 * // Modify the nexus address.
+		 * add_filter( 'woocommerce_taxjar_nexus_address', function( $nexus_address, $body ) {
+		 *     $nexus_address['street'] = '123 Custom Street';
+		 *     return $nexus_address;
+		 * }, 10, 2 );
+		 */
+		$nexus_address = apply_filters( 'woocommerce_taxjar_nexus_address', $nexus_address, $body );
+
+		if ( is_array( $nexus_address ) && ! empty( $nexus_address ) && $this->is_nexus_address_valid( $nexus_address ) ) {
+			$params_to_unset = array(
+				'from_country',
+				'from_state',
+				'from_zip',
+				'from_city',
+				'from_street',
+			);
+
+			foreach ( $params_to_unset as $param ) {
+				unset( $body[ $param ] );
+			}
+
+			// Send the address in the shape it was validated in. Only the fields the
+			// value object knows about are rewritten; any other key a filter added is
+			// passed through untouched, so the documented array-in / array-out contract
+			// does not become a whitelist.
+			$normalized    = Address::from_nexus( $nexus_address )->to_nexus_array();
+			$nexus_address = array_merge( $nexus_address, array_intersect_key( $normalized, $nexus_address ) );
+
+			$body['nexus_addresses'] = array( $nexus_address );
+		}
+
+		return $body;
+	}
+
+	/**
+	 * What identifies the origin of a lookup: the store address and nexus sent to TaxJar.
+	 *
+	 * In states taxed at the store's location TaxJar answers with the store's tax area, so
+	 * a typed address's tax area holds only while this stays the same (see TaxAreaLookup).
+	 *
+	 * @param array $body Request body.
+	 * @return string
+	 */
+	private static function get_lookup_origin( array $body ) {
+		$origin = array();
+		foreach ( array( 'from_country', 'from_state', 'from_zip', 'from_city', 'from_street', 'nexus_addresses' ) as $key ) {
+			if ( isset( $body[ $key ] ) ) {
+				$origin[ $key ] = $body[ $key ];
+			}
+		}
+
+		return (string) wp_json_encode( $origin );
+	}
+
+	/**
+	 * The origin of a lookup made now, see get_lookup_origin().
+	 *
+	 * @return string
+	 */
+	private function get_current_lookup_origin() {
+		$store_address = Address::from_store_settings( $this->get_store_settings() );
+
+		return self::get_lookup_origin( $this->apply_nexus_address( $store_address->to_taxjar_body( 'from_' ), $store_address ) );
+	}
 
 	/**
 	 * Project the address out of a request body, for validation and the nexus gate.
@@ -3900,6 +4062,10 @@ class WC_Connect_TaxJar_Integration {
 				'to_zip'       => $to_zip,
 				'to_city'      => $to_city,
 			);
+
+			// Saved by tax area, when that is on: the rows are limited to the area's variant
+			// instead of the typed postcode and city.
+			$location = $this->with_tax_area( $location, (string) $to_country, $jurisdictions, $taxes, $taxjar_taxes );
 
 			// Priorities written per tax class, for shadow_unscoped_rates_above_components().
 			$written = array();
@@ -4028,6 +4194,12 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$taxes['shipping_answer'] = $this->get_shipping_answer( $taxes, $location, $taxjar_taxes->breakdown->shipping ?? null );
+
+			// The rows are saved: another lookup in the tax area can pick its set now.
+			self::$saving_tax_area_set = null;
+			if ( null !== $this->tax_area_lookup ) {
+				$this->tax_area_lookup->unlock();
+			}
 		}
 
 		return $taxes;
@@ -4068,7 +4240,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( 0.0 !== (float) $rate ) {
 			$rate_id = (int) $this->create_or_update_tax_rate( $location, $rate, $tax_class, $freight_taxable, $priority, $rate_name );
 
-			if ( $this->gets_old_rule( $rate_id, $rate_name ) ) {
+			if ( $this->gets_old_rule( $location, $rate_id, $rate_name ) ) {
 				$this->old_rows_rewritten[ $rate_id ] = true;
 			}
 
@@ -4097,7 +4269,7 @@ class WC_Connect_TaxJar_Integration {
 		// a line the state taxes: a product exemption (clothing under $110 in New York, a
 		// non-taxable product) is set by the state, so a 0% answer for a line the state taxes
 		// is the address's rate for that tax, and one for a line it exempts says nothing about it.
-		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $row_id, $rate_name ) ) {
+		if ( $this->old_rule_line_taxed_by_state && $row[ $row_id ]['label'] === $rate_name && $this->gets_old_rule( $location, $row_id, $rate_name ) ) {
 			$this->old_rows_answered_zero[ $row_id ] = true;
 
 			return array(
@@ -4221,15 +4393,20 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether a lookup gives a row the old rule, see get_old_rule_rows().
 	 *
-	 * Only a row saved before the rule and not rewritten since. VAT rows are shared by
-	 * the whole country, so they are left to the new rule.
+	 * Only a row saved before the rule and not rewritten since, written for a typed
+	 * address. Rows saved by tax area are shared by every address in the set, and VAT
+	 * rows by the whole country, so they are left to the new rule. The merge tool keeps
+	 * the oldest row of each tax in a set, so a merged set's rows count as saved before
+	 * the rule: without the tax area case, one order's 0% answer would delete a row the
+	 * whole set is taxed from.
 	 *
+	 * @param array  $location  Location in the `to_*` shape, as written.
 	 * @param int    $rate_id   Id of the row.
 	 * @param string $rate_name Name of the tax written to the row.
 	 * @return bool
 	 */
-	private function gets_old_rule( $rate_id, $rate_name ) {
-		if ( 'VAT' === $rate_name ) {
+	private function gets_old_rule( array $location, $rate_id, $rate_name ) {
+		if ( 'VAT' === $rate_name || isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
 			return false;
 		}
 
@@ -4490,7 +4667,8 @@ class WC_Connect_TaxJar_Integration {
 			return null;
 		}
 
-		$address = $this->get_rate_table_address( $location, false );
+		// The address the answer is about, as typed, also when its rows are the tax area's.
+		$address = $this->get_rate_table_address( self::without_tax_area( $location ), false );
 
 		return array(
 			'address' => array( $address->country(), $address->state(), $address->postcode(), $address->city() ),
@@ -4518,7 +4696,9 @@ class WC_Connect_TaxJar_Integration {
 	 * @return int[]
 	 */
 	private function get_priorities_unticked_for_shipping( array $location ) {
-		$address = $this->get_rate_table_address( $location, false );
+		// What the table uses for the typed address: with rates saved by tax area, the
+		// area's rows come in through add_tax_area_rates().
+		$address = $this->get_rate_table_address( self::without_tax_area( $location ), false );
 		$matched = WC_Tax::find_rates( $address->to_find_rates_args( '' ) );
 
 		$unticked = array();
@@ -4862,7 +5042,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param Address $address   Address, as written.
 	 * @param string  $tax_class Tax class.
 	 *
-	 * @return array[] Rows, oldest first, with `tax_rate_id`, `tax_rate_name`, `tax_rate_priority`, `tax_rate` and `tax_rate_shipping`.
+	 * @return array[] Rows, oldest first, with `tax_rate_id`, `tax_rate_name`, `tax_rate_priority`, `tax_rate`, `tax_rate_shipping` and `tax_rate_compound`.
 	 */
 	private function get_rates_scoped_to_address( Address $address, $tax_class ) {
 		global $wpdb;
@@ -4882,7 +5062,7 @@ class WC_Connect_TaxJar_Integration {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$results = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate_priority, rates.tax_rate, rates.tax_rate_shipping, locations.location_type, locations.location_code
+				"SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate_priority, rates.tax_rate, rates.tax_rate_shipping, rates.tax_rate_compound, locations.location_type, locations.location_code
 				FROM {$wpdb->prefix}woocommerce_tax_rates AS rates
 				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS anchor ON anchor.tax_rate_id = rates.tax_rate_id
 				INNER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON locations.tax_rate_id = rates.tax_rate_id
@@ -4909,6 +5089,7 @@ class WC_Connect_TaxJar_Integration {
 				'tax_rate_priority' => (int) $result['tax_rate_priority'],
 				'tax_rate'          => (string) $result['tax_rate'],
 				'tax_rate_shipping' => (int) $result['tax_rate_shipping'],
+				'tax_rate_compound' => (int) $result['tax_rate_compound'],
 			);
 
 			$locations[ $rate_id ][ $result['location_type'] ][] = (string) $result['location_code'];
@@ -5169,6 +5350,10 @@ class WC_Connect_TaxJar_Integration {
 	 * becoming the literal "Array": create_or_update_tax_rate() is public and takes
 	 * the location it is handed. VAT rows are country-wide, so they carry no state.
 	 *
+	 * A location a lookup saves by tax area (see with_tax_area()) gives the area's variant
+	 * as the city and no postcode, so every helper that finds an address's own rows finds
+	 * the area's.
+	 *
 	 * @param array $location Location in the `to_*` shape.
 	 * @param bool  $is_vat   Whether the row is a VAT row.
 	 *
@@ -5178,6 +5363,17 @@ class WC_Connect_TaxJar_Integration {
 		$field = static function ( $value ) {
 			return is_scalar( $value ) ? (string) $value : '';
 		};
+
+		// Saved by tax area (see with_tax_area()): the area's variant is the only location.
+		if ( ! $is_vat && isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) && '' !== $field( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
+			return Address::from_options(
+				array(
+					'to_country' => $field( $location['to_country'] ?? '' ),
+					'to_state'   => $field( $location['to_state'] ?? '' ),
+					'to_city'    => $field( $location[ self::TAX_AREA_LOCATION_KEY ] ),
+				)
+			);
+		}
 
 		return Address::from_options(
 			array(
@@ -5189,6 +5385,784 @@ class WC_Connect_TaxJar_Integration {
 				'to_city'    => $field( $location['to_city'] ?? '' ),
 			)
 		);
+	}
+
+	/**
+	 * Whether lookups save their rates by tax area (WOOTAX-314). Off by default.
+	 *
+	 * @return bool
+	 */
+	private function is_saving_rates_by_tax_area() {
+		/**
+		 * Filters whether automated taxes save the rates TaxJar answers by tax area.
+		 *
+		 * Off (the default): a lookup saves its rates in rows limited to the postcode (with
+		 * its +4 digits) and the city the customer typed, so every ZIP+4 and spelling in a
+		 * town gets its own set of rows, and WooCommerce Analytics shows the town once per
+		 * set.
+		 *
+		 * On: a lookup in the US saves its rates in one set of rows per tax area TaxJar
+		 * answers with (county and city, such as "MONTEZUMA DOLORES" in the rows' City
+		 * column, no postcode), and a second set for the area ("MONTEZUMA DOLORES
+		 * (ALTERNATE: STATE SALES TAX + SPECIAL TAX)", named after the taxes it was saved
+		 * with) only where TaxJar answers different City or Special taxes for some of its
+		 * addresses. Each
+		 * address a lookup answered is matched to its set, and the rate table taxes it
+		 * from that set when TaxJar does not answer. An address never looked up gets no
+		 * saved rate, as before. Rows saved before stay until they are merged with the
+		 * "Merge automated tax rates by tax area" tool in WooCommerce > Status > Tools or
+		 * `wp wc-services merge-tax-area-rates`. Run it at the start of a filing period, so
+		 * no report for the period shows a place on two lines. Its CSV backup restores the
+		 * rates with WooCommerce > Settings > Tax > Import CSV.
+		 *
+		 * What a successful lookup charges does not change.
+		 *
+		 * @since 3.7.9
+		 *
+		 * @param bool $by_tax_area Whether rates are saved by tax area. Default false.
+		 */
+		return true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+	}
+
+	/**
+	 * A location as typed, without the tax area with_tax_area() added.
+	 *
+	 * @param array $location Location in the `to_*` shape.
+	 * @return array
+	 */
+	private static function without_tax_area( array $location ) {
+		unset( $location[ self::TAX_AREA_LOCATION_KEY ] );
+
+		return $location;
+	}
+
+	/**
+	 * Save a lookup's rates at its tax area, when rates are saved by tax area.
+	 *
+	 * The area is the county and city TaxJar answered with, as in the rows' names. A tax
+	 * area can hold more than one set of taxes (Dolores, CO: in town the town's tax
+	 * applies, outside town it does not, both in ZIP 81323), so the rates go to the area's
+	 * variant with the same taxes, see TaxAreaRates::choose(). The typed address is
+	 * matched to that variant (see TaxAreaLookup), and the rate table taxes it from there
+	 * when TaxJar does not answer (see add_tax_area_rates()).
+	 *
+	 * Nothing changes outside the US, when the answer names no tax area, or when saving by
+	 * tax area is off: the rows stay limited to the typed postcode and city. The same when
+	 * another lookup holds the area's lock for longer than the lock timeout (see
+	 * TaxAreaLookup::lock()): the merge tool moves those rows to the area later.
+	 *
+	 * @param array  $location      Location in the `to_*` shape, as typed.
+	 * @param string $to_country    Destination country.
+	 * @param array  $jurisdictions County and city names from the answer.
+	 * @param array  $taxes         The lookup's result so far, with the answer's line items.
+	 * @param object $taxjar_taxes  TaxJar's answer.
+	 * @return array The location, with the tax area's variant to save at when there is one.
+	 */
+	private function with_tax_area( array $location, $to_country, array $jurisdictions, array $taxes, $taxjar_taxes ) {
+		self::$saving_tax_area_set = null;
+
+		if ( 'US' !== $to_country || ! $this->is_saving_rates_by_tax_area() ) {
+			return $location;
+		}
+
+		$area = trim( trim( (string) ( $jurisdictions['county'] ?? '' ) ) . ' ' . trim( (string) ( $jurisdictions['city'] ?? '' ) ) );
+		if ( '' === $area || '' === TaxAreaRates::location( $area ) ) {
+			return $location;
+		}
+
+		$typed  = $this->get_rate_table_address( $location, false );
+		$lookup = $this->get_tax_area_lookup();
+
+		// Held until this lookup's rows are saved (see calculate_tax()), so another lookup
+		// in the area does not pick a set from the rows as they were before.
+		if ( ! $lookup->lock( $typed->country(), $typed->state_compact(), $area ) ) {
+			$this->_log( ':: Another lookup is saving rates at tax area ' . $area . '. Saving at the typed address ::' );
+
+			return $location;
+		}
+
+		$lookup->sync_origin( $this->lookup_origin );
+
+		$current = $lookup->get( $typed );
+		$taxes   = $this->get_answered_taxes( $taxes, $taxjar_taxes );
+		$rates   = $this->get_tax_area_rates();
+		$label   = $rates->choose(
+			$rates->variants( $typed->country(), $typed->state_compact(), $area ),
+			$area,
+			$taxes,
+			null !== $current && $current['area'] === $area ? $current['label'] : null
+		);
+
+		// An answer with no tax above 0% saves nothing, so it does not move the address.
+		if ( array() !== $taxes ) {
+			$lookup->set( $typed, $area, $label );
+		}
+
+		$this->_log( ':: Saving Rates At Tax Area ' . $label . ' ::' );
+
+		$location[ self::TAX_AREA_LOCATION_KEY ] = $label;
+		self::$saving_tax_area_set               = $label;
+
+		return $location;
+	}
+
+	/**
+	 * The US taxes an answer has above 0%, on any line that is saved or on shipping.
+	 *
+	 * @param array  $taxes        The lookup's result so far, with the answer's line items.
+	 * @param object $taxjar_taxes TaxJar's answer.
+	 * @return string[] TaxJar keys, see TaxAreaRates::TAXES.
+	 */
+	private function get_answered_taxes( array $taxes, $taxjar_taxes ) {
+		$lines = array();
+		foreach ( $taxes['line_items'] ?? array() as $line_item_key => $line_item ) {
+			// Not saved, see get_itemized_tax_rates().
+			if ( ! isset( $this->non_taxable_line_items[ $line_item_key ] ) ) {
+				$lines[] = $line_item;
+			}
+		}
+		if ( isset( $taxjar_taxes->breakdown->shipping ) ) {
+			$lines[] = $taxjar_taxes->breakdown->shipping;
+		}
+
+		$answered = array();
+		foreach ( $lines as $line ) {
+			foreach ( self::get_answered_rates( $line ) as $key => $rate ) {
+				if ( in_array( $key, TaxAreaRates::TAXES, true ) && is_numeric( $rate ) && 0.0 < (float) $rate ) {
+					$answered[ $key ] = true;
+				}
+			}
+		}
+
+		return array_keys( $answered );
+	}
+
+	/**
+	 * Where typed addresses are matched to their tax area.
+	 *
+	 * @return TaxAreaLookup
+	 */
+	private function get_tax_area_lookup() {
+		if ( null === $this->tax_area_lookup ) {
+			$this->tax_area_lookup = new TaxAreaLookup();
+		}
+
+		return $this->tax_area_lookup;
+	}
+
+	/**
+	 * The tax areas' rows, with the names a lookup gives them.
+	 *
+	 * @return TaxAreaRates
+	 */
+	private function get_tax_area_rates() {
+		return new TaxAreaRates(
+			static function ( $key, $area ) {
+				return self::generate_itemized_tax_rate_name( (string) $key, 'US', array( 'county' => (string) $area ) );
+			},
+			static function ( $area ) {
+				return self::generate_nullified_rate_name( 'US', array( 'county' => (string) $area ) );
+			},
+			$this->get_tax_area_lookup(),
+			array( 'WC_Connect_Functions', 'backup_existing_tax_rates' ),
+			function () {
+				return $this->get_current_lookup_origin();
+			},
+			function ( $state, $area, $label, $tax_class, $priorities, $dry_run ) {
+				// It reads the set's own rows, as a lookup saving the set does.
+				$saving                    = self::$saving_tax_area_set;
+				self::$saving_tax_area_set = TaxAreaRates::location( (string) $label );
+				try {
+					return $this->shadow_unscoped_rates_above_components(
+						array(
+							'to_country'                => 'US',
+							'to_state'                  => (string) $state,
+							self::TAX_AREA_LOCATION_KEY => (string) $label,
+						),
+						(string) $tax_class,
+						array_map( 'intval', (array) $priorities ),
+						array( 'county' => (string) $area ),
+						(bool) $dry_run
+					);
+				} finally {
+					self::$saving_tax_area_set = $saving;
+				}
+			},
+			static function () {
+				return self::get_rate_name_words()['alternate'];
+			}
+		);
+	}
+
+	/**
+	 * Use the rows of an address's tax area where the rate table taxes it.
+	 *
+	 * With rates saved by tax area, the rows are limited to the area's variant, not to the
+	 * address the customer typed. So wherever WooCommerce reads the rate table for a typed
+	 * address (an order taxed when TaxJar does not answer, a REST or POS order, a fee,
+	 * shipping, price display and coupons), an address a lookup matched to a variant (see
+	 * TaxAreaLookup) gets that variant's rows. At each priority the variant has a row,
+	 * its row is used, as the row limited to the typed postcode and city was. Every other
+	 * row WooCommerce matched stays: a merchant's state-wide rate, or one limited to a ZIP
+	 * list, a wildcard or a city, at the other priorities.
+	 *
+	 * A set is limited to its label as a City, which a customer can type (a county alone,
+	 * MONTEZUMA, is also a town), so WooCommerce matches its rows for addresses it is not
+	 * theirs. Those rows are taken out for every address, also with the filter turned off
+	 * after it was on, and at their priorities the address gets the row WooCommerce
+	 * matches without them (see without_other_sets()). Only a lookup reading the set it
+	 * saves keeps them.
+	 *
+	 * The location is not changed: the address WooCommerce taxes, and the one sent to
+	 * TaxJar, stay as typed. An address no lookup matched keeps what WooCommerce matched
+	 * without the sets. From WooCommerce 11.3.1, which matches a ZIP+4 to rows limited to
+	 * its 5-digit ZIP, a ZIP+4 no lookup matched gets the set of its plain ZIP in the same
+	 * city, as the plain ZIP's rows taxed it before. With the filter off, no address gets
+	 * a set's rows.
+	 *
+	 * @internal Hooked to woocommerce_find_rates.
+	 *
+	 * @param mixed $matched_tax_rates Rates WooCommerce matched, by rate id.
+	 * @param mixed $args              The location and tax class they were matched for.
+	 * @return mixed
+	 */
+	public function add_tax_area_rates( $matched_tax_rates, $args = array() ) {
+		if ( $this->adding_tax_area_rates || ! is_array( $matched_tax_rates ) || ! is_array( $args ) ) {
+			return $matched_tax_rates;
+		}
+
+		$field   = static function ( $key ) use ( $args ) {
+			return isset( $args[ $key ] ) && is_scalar( $args[ $key ] ) ? (string) $args[ $key ] : '';
+		};
+		$address = Address::from_taxable_tuple( array( $field( 'country' ), $field( 'state' ), $field( 'postcode' ), $field( 'city' ) ) );
+
+		if ( 'US' !== $address->country() ) {
+			return $matched_tax_rates;
+		}
+
+		$by_tax_area = $this->is_saving_rates_by_tax_area();
+
+		$this->adding_tax_area_rates = true;
+		try {
+			// A lookup reads the set it saves with no postcode and the set's label as the city.
+			$own_set = $by_tax_area && null !== self::$saving_tax_area_set && '' === $address->postcode() && TaxAreaRates::location( $address->city() ) === self::$saving_tax_area_set ? self::$saving_tax_area_set : null;
+
+			$matched_tax_rates = $this->without_other_sets( $matched_tax_rates, $args, $address, $own_set );
+
+			if ( ! $by_tax_area ) {
+				return $matched_tax_rates;
+			}
+
+			$entry = $this->get_tax_area_lookup()->get( $address ) ?? $this->get_tax_area_of_plain_zip( $address );
+			if ( null === $entry ) {
+				return $matched_tax_rates;
+			}
+
+			$area_rows = $this->get_tax_area_rows( $address, $entry['label'], $field( 'tax_class' ) );
+			if ( empty( $area_rows ) ) {
+				return $matched_tax_rates;
+			}
+
+			$by_priority = array();
+			foreach ( $this->get_tax_rate_priorities( array_keys( $matched_tax_rates ) ) as $rate_id => $priority ) {
+				if ( ! isset( $area_rows[ $priority ] ) ) {
+					$by_priority[ $priority ] = array( $rate_id => $matched_tax_rates[ $rate_id ] );
+				}
+			}
+			foreach ( $area_rows as $priority => $row ) {
+				$by_priority[ $priority ] = $row;
+			}
+			ksort( $by_priority );
+
+			$rates = array();
+			foreach ( $by_priority as $row ) {
+				$rates += $row;
+			}
+
+			return $rates;
+		} finally {
+			$this->adding_tax_area_rates = false;
+		}
+	}
+
+	/**
+	 * The rates WooCommerce matched for an address, without the rows of tax area sets other than its own read.
+	 *
+	 * WooCommerce keeps one row per priority, the most specific, then the oldest. A set's
+	 * row, limited to a City only, ties with a row limited to the typed postcode and city,
+	 * so an older set row stands in front of the address's own row at its priority (State
+	 * Sales Tax for Montezuma, CO 80435 behind the rural MONTEZUMA set). Taking the set's
+	 * row out alone would leave the priority empty. So at each priority a set's row is
+	 * taken out at, the row WooCommerce matches without the sets' rows goes in (see
+	 * find_rates_without_sets()).
+	 *
+	 * Only a row named after a tax area that the typed city is one of the labels of can be
+	 * a set's, so the rate table is read only when one was matched: never for an address
+	 * whose city is not a set's label.
+	 *
+	 * @param array       $matched_tax_rates Rates WooCommerce matched, by rate id, lowest priority first.
+	 * @param array       $args              The location and tax class they were matched for, as WooCommerce got them.
+	 * @param Address     $address           The typed address.
+	 * @param string|null $own_set           The set a lookup reads its own rows of, if any.
+	 * @return array
+	 */
+	private function without_other_sets( array $matched_tax_rates, array $args, Address $address, $own_set ) {
+		$city = TaxAreaRates::location( $address->city() );
+		if ( '' === $city ) {
+			return $matched_tax_rates;
+		}
+
+		$candidates = array();
+		foreach ( $matched_tax_rates as $rate_id => $rate ) {
+			$name      = is_array( $rate ) && isset( $rate['label'] ) && is_scalar( $rate['label'] ) ? (string) $rate['label'] : '';
+			$separator = strpos( $name, ' : ' );
+			if ( false !== $separator && 0 < $separator && TaxAreaRates::is_label( substr( $name, 0, $separator ), $city ) ) {
+				$candidates[] = $rate_id;
+			}
+		}
+		if ( empty( $candidates ) ) {
+			return $matched_tax_rates;
+		}
+
+		$priorities = $this->get_tax_rate_priorities( array_keys( $matched_tax_rates ) );
+
+		$freed = array();
+		foreach ( $this->get_tax_area_sets_of_rows( $candidates ) as $rate_id => $label ) {
+			if ( $label !== $own_set && isset( $priorities[ $rate_id ] ) ) {
+				$freed[] = $priorities[ $rate_id ];
+				unset( $matched_tax_rates[ $rate_id ], $priorities[ $rate_id ] );
+			}
+		}
+		if ( empty( $freed ) ) {
+			return $matched_tax_rates;
+		}
+
+		$by_priority = array();
+		foreach ( $priorities as $rate_id => $priority ) {
+			$by_priority[ $priority ] = array( $rate_id => $matched_tax_rates[ $rate_id ] );
+		}
+		foreach ( $this->find_rates_without_sets( $args, $freed, $own_set ) as $priority => $row ) {
+			$by_priority[ $priority ] = $row;
+		}
+		ksort( $by_priority );
+
+		$rates = array();
+		foreach ( $by_priority as $row ) {
+			$rates += $row;
+		}
+
+		return $rates;
+	}
+
+	/**
+	 * The row WooCommerce matches for a location at each of some priorities when the rows
+	 * of tax area sets are left out, as `WC_Tax::find_rates()` gives it.
+	 *
+	 * The same match as WooCommerce's (`WC_Tax::get_matched_tax_rates()`, unchanged from
+	 * 9.x to 11.4): country and state, or blank; a postcode, ZIP wildcard or range with the
+	 * city or no city; the city with no postcode; or no location. Rows are ranked as
+	 * WooCommerce ranks them: country, then state, then the most postcodes, then the most
+	 * cities, then the oldest.
+	 *
+	 * @param array       $args       The location and tax class, as WooCommerce got them.
+	 * @param int[]       $priorities Priorities.
+	 * @param string|null $own_set    A set whose rows are not left out, if any.
+	 * @return array<int, array> Priority => array( rate id => rate ), for the priorities a row matches at.
+	 */
+	private function find_rates_without_sets( array $args, array $priorities, $own_set ) {
+		global $wpdb;
+
+		$field     = static function ( $key ) use ( $args ) {
+			return isset( $args[ $key ] ) && is_scalar( $args[ $key ] ) ? (string) $args[ $key ] : '';
+		};
+		$country   = strtoupper( $field( 'country' ) );
+		$state     = strtoupper( $field( 'state' ) );
+		$city      = strtoupper( $field( 'city' ) );
+		$postcode  = wc_normalize_postcode( wc_clean( $field( 'postcode' ) ) );
+		$tax_class = sanitize_title( $field( 'tax_class' ) );
+
+		$priorities = array_values( array_unique( array_map( 'intval', $priorities ) ) );
+		sort( $priorities );
+
+		$cache_key = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_rates_without_sets_' . md5( wp_json_encode( array( $country, $state, $city, $postcode, $tax_class, $priorities, $own_set ) ) );
+		$found     = wp_cache_get( $cache_key, 'taxes' );
+		if ( is_array( $found ) ) {
+			return $found;
+		}
+
+		// The postcodes a row can be limited to and match, as WooCommerce finds them.
+		$postcode_search = wc_get_wildcard_postcodes( $postcode, $country );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WooCommerce's own range lookup; cached above.
+		$postcode_ranges = $wpdb->get_results( "SELECT tax_rate_id, location_code FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE location_type = 'postcode' AND location_code LIKE '%...%'" );
+		if ( $postcode_ranges ) {
+			foreach ( wc_postcode_location_matcher( $postcode, $postcode_ranges, 'tax_rate_id', 'location_code', $country ) as $matched_postcodes ) {
+				$postcode_search = array_merge( $postcode_search, $matched_postcodes );
+			}
+		}
+		$postcode_search = array_values( array_unique( array_map( 'strval', $postcode_search ) ) );
+		if ( empty( $postcode_search ) ) {
+			$postcode_search = array( '' );
+		}
+
+		$postcode_placeholders = implode( ',', array_fill( 0, count( $postcode_search ), '%s' ) );
+		$priority_placeholders = implode( ',', array_fill( 0, count( $priorities ), '%d' ) );
+
+		// WooCommerce has no API for this. Cached above, by the taxes cache prefix. The
+		// interpolated parts are lists of placeholders.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT tax_rates.tax_rate_id, tax_rates.tax_rate_country, tax_rates.tax_rate_state, tax_rates.tax_rate_priority, tax_rates.tax_rate, tax_rates.tax_rate_name, tax_rates.tax_rate_shipping, tax_rates.tax_rate_compound,
+				COUNT( locations.location_id ) AS postcode_count, COUNT( locations2.location_id ) AS city_count
+				FROM {$wpdb->prefix}woocommerce_tax_rates AS tax_rates
+				LEFT OUTER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON tax_rates.tax_rate_id = locations.tax_rate_id
+				LEFT OUTER JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations2 ON tax_rates.tax_rate_id = locations2.tax_rate_id
+				WHERE tax_rates.tax_rate_country IN ( %s, '' ) AND tax_rates.tax_rate_state IN ( %s, '' ) AND tax_rates.tax_rate_class = %s
+				AND tax_rates.tax_rate_priority IN ( {$priority_placeholders} )
+				AND (
+					( locations.location_type IS NULL )
+					OR (
+						locations.location_type = 'postcode' AND locations.location_code IN ( {$postcode_placeholders} )
+						AND (
+							( locations2.location_type = 'city' AND locations2.location_code = %s )
+							OR NOT EXISTS ( SELECT sub.tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS sub WHERE sub.location_type = 'city' AND sub.tax_rate_id = tax_rates.tax_rate_id )
+						)
+					)
+					OR (
+						locations.location_type = 'city' AND locations.location_code = %s
+						AND NOT EXISTS ( SELECT sub.tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rate_locations AS sub WHERE sub.location_type = 'postcode' AND sub.tax_rate_id = tax_rates.tax_rate_id )
+					)
+				)
+				GROUP BY tax_rates.tax_rate_id",
+				array_merge( array( $country, $state, $tax_class ), $priorities, $postcode_search, array( $city, $city ) )
+			)
+		);
+		// phpcs:enable
+
+		$results = is_array( $results ) ? $results : array();
+		usort(
+			$results,
+			static function ( $first, $second ) {
+				$rank = static function ( $row ) {
+					return array(
+						(int) $row->tax_rate_priority,
+						'' === $row->tax_rate_country ? 1 : 0,
+						(string) $row->tax_rate_country,
+						'' === $row->tax_rate_state ? 1 : 0,
+						(string) $row->tax_rate_state,
+						0 - (int) $row->postcode_count,
+						0 - (int) $row->city_count,
+						(int) $row->tax_rate_id,
+					);
+				};
+
+				return $rank( $first ) <=> $rank( $second );
+			}
+		);
+
+		$sets  = $this->get_tax_area_sets_of_rows( wp_list_pluck( $results, 'tax_rate_id' ) );
+		$found = array();
+		foreach ( $results as $row ) {
+			$rate_id  = (int) $row->tax_rate_id;
+			$priority = (int) $row->tax_rate_priority;
+			if ( isset( $found[ $priority ] ) || ( isset( $sets[ $rate_id ] ) && $sets[ $rate_id ] !== $own_set ) ) {
+				continue;
+			}
+
+			$found[ $priority ] = array(
+				$rate_id => array(
+					'rate'     => (float) $row->tax_rate,
+					'label'    => $row->tax_rate_name,
+					'shipping' => $row->tax_rate_shipping ? 'yes' : 'no',
+					'compound' => $row->tax_rate_compound ? 'yes' : 'no',
+				),
+			);
+		}
+
+		wp_cache_set( $cache_key, $found, 'taxes' );
+
+		return $found;
+	}
+
+	/**
+	 * The set a ZIP+4 no lookup matched gets from its plain ZIP, see add_tax_area_rates().
+	 *
+	 * Only where WooCommerce matches a ZIP+4 to rows limited to its 5-digit ZIP (11.3.1 and
+	 * later), as the plain ZIP's rows tax it there when rates are saved per typed address.
+	 *
+	 * @param Address $address The typed address.
+	 * @return array{area: string, label: string}|null
+	 */
+	private function get_tax_area_of_plain_zip( Address $address ) {
+		$postcode = $address->to_find_rates_args()['postcode'];
+		if ( 9 !== strlen( $postcode ) || ! ctype_digit( $postcode ) ) {
+			return null;
+		}
+
+		$zip = substr( $postcode, 0, 5 );
+		if ( ! in_array( $zip, wc_get_wildcard_postcodes( $postcode, 'US' ), true ) ) {
+			return null;
+		}
+
+		return $this->get_tax_area_lookup()->get(
+			Address::from_options(
+				array(
+					'to_country' => $address->country(),
+					'to_state'   => $address->state(),
+					'to_zip'     => $zip,
+					'to_city'    => $address->city(),
+				)
+			)
+		);
+	}
+
+	/**
+	 * Which of the rows are a tax area's set, and its label (see TaxAreaRates::set_of_row()).
+	 *
+	 * @param int[] $rate_ids Rate ids.
+	 * @return array<int, string> Rate id => label, for the rows that are a set's.
+	 */
+	private function get_tax_area_sets_of_rows( array $rate_ids ) {
+		global $wpdb;
+
+		$rate_ids = array_values( array_filter( array_map( 'absint', $rate_ids ) ) );
+		if ( empty( $rate_ids ) ) {
+			return array();
+		}
+
+		$cache_key = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_tax_area_sets_of_rows_' . md5( implode( ',', $rate_ids ) );
+		$sets      = wp_cache_get( $cache_key, 'taxes' );
+
+		if ( ! is_array( $sets ) ) {
+			$placeholders = implode( ',', array_fill( 0, count( $rate_ids ), '%d' ) );
+
+			// WooCommerce has no API for several rows' locations. Cached above, by the taxes cache prefix.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+			$results = $wpdb->get_results( $wpdb->prepare( "SELECT rates.tax_rate_id, rates.tax_rate_name, rates.tax_rate, locations.location_type, locations.location_code FROM {$wpdb->prefix}woocommerce_tax_rates AS rates LEFT JOIN {$wpdb->prefix}woocommerce_tax_rate_locations AS locations ON locations.tax_rate_id = rates.tax_rate_id WHERE rates.tax_rate_id IN ( {$placeholders} ) ORDER BY locations.location_id", $rate_ids ), ARRAY_A );
+
+			$rows = array();
+			foreach ( is_array( $results ) ? $results : array() as $result ) {
+				$rate_id = (int) $result['tax_rate_id'];
+				if ( ! isset( $rows[ $rate_id ] ) ) {
+					$rows[ $rate_id ] = array(
+						'name'      => (string) $result['tax_rate_name'],
+						'rate'      => (float) $result['tax_rate'],
+						'postcodes' => array(),
+						'cities'    => array(),
+					);
+				}
+				if ( 'postcode' === $result['location_type'] ) {
+					$rows[ $rate_id ]['postcodes'][] = (string) $result['location_code'];
+				} elseif ( 'city' === $result['location_type'] ) {
+					$rows[ $rate_id ]['cities'][] = (string) $result['location_code'];
+				}
+			}
+
+			$rates = $this->get_tax_area_rates();
+			$sets  = array();
+			foreach ( $rows as $rate_id => $row ) {
+				$label = $rates->set_of_row( $row['name'], $row['rate'], $row['postcodes'], $row['cities'] );
+				if ( null !== $label ) {
+					$sets[ $rate_id ] = $label;
+				}
+			}
+
+			wp_cache_set( $cache_key, $sets, 'taxes' );
+		}
+
+		return $sets;
+	}
+
+	/**
+	 * A tax area variant's rows in a tax class, one per priority, as `WC_Tax::find_rates()` gives them.
+	 *
+	 * @param Address $address   The typed address, for its country and state.
+	 * @param string  $label     The variant's label.
+	 * @param string  $tax_class Tax class.
+	 * @return array<int, array> Priority => array( rate id => rate ).
+	 */
+	private function get_tax_area_rows( Address $address, $label, $tax_class ) {
+		$cache_key = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_tax_area_rows_' . md5( implode( '|', array( $address->country(), $address->state_compact(), $label, sanitize_title( $tax_class ) ) ) );
+		$rows      = wp_cache_get( $cache_key, 'taxes' );
+
+		if ( is_array( $rows ) ) {
+			return $rows;
+		}
+
+		$area = Address::from_options(
+			array(
+				'to_country' => $address->country(),
+				'to_state'   => $address->state(),
+				'to_city'    => $label,
+			)
+		);
+
+		$rows = array();
+		foreach ( $this->get_rates_scoped_to_address( $area, $tax_class ) as $row ) {
+			// The oldest row at a priority, as WooCommerce picks between equal rows.
+			if ( isset( $rows[ $row['tax_rate_priority'] ] ) ) {
+				continue;
+			}
+
+			$rows[ $row['tax_rate_priority'] ] = array(
+				$row['tax_rate_id'] => array(
+					'rate'     => (float) $row['tax_rate'],
+					'label'    => $row['tax_rate_name'],
+					'shipping' => $row['tax_rate_shipping'] ? 'yes' : 'no',
+					'compound' => ! empty( $row['tax_rate_compound'] ) ? 'yes' : 'no',
+				),
+			);
+		}
+
+		wp_cache_set( $cache_key, $rows, 'taxes' );
+
+		return $rows;
+	}
+
+	/**
+	 * The priorities of rate rows.
+	 *
+	 * @param int[] $rate_ids Rate ids.
+	 * @return array<int, int> Rate id => priority, in the order given.
+	 */
+	private function get_tax_rate_priorities( array $rate_ids ) {
+		global $wpdb;
+
+		$rate_ids = array_values( array_filter( array_map( 'absint', $rate_ids ) ) );
+		if ( empty( $rate_ids ) ) {
+			return array();
+		}
+
+		$cache_key  = WC_Cache_Helper::get_cache_prefix( 'taxes' ) . 'wc_connect_tax_rate_priorities_' . md5( implode( ',', $rate_ids ) );
+		$priorities = wp_cache_get( $cache_key, 'taxes' );
+
+		if ( ! is_array( $priorities ) ) {
+			$placeholders = implode( ',', array_fill( 0, count( $rate_ids ), '%d' ) );
+
+			// WooCommerce has no API for several rows' priorities. Cached above, by the taxes cache prefix.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+			$results = $wpdb->get_results( $wpdb->prepare( "SELECT tax_rate_id, tax_rate_priority FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_id IN ( {$placeholders} )", $rate_ids ), ARRAY_A );
+
+			$priorities = array();
+			foreach ( is_array( $results ) ? $results : array() as $result ) {
+				$priorities[ (int) $result['tax_rate_id'] ] = (int) $result['tax_rate_priority'];
+			}
+
+			wp_cache_set( $cache_key, $priorities, 'taxes' );
+		}
+
+		$ordered = array();
+		foreach ( $rate_ids as $rate_id ) {
+			if ( isset( $priorities[ $rate_id ] ) ) {
+				$ordered[ $rate_id ] = $priorities[ $rate_id ];
+			}
+		}
+
+		return $ordered;
+	}
+
+	/**
+	 * Add the tools that merge saved rates by tax area to WooCommerce > Status > Tools.
+	 *
+	 * Only while rates are saved by tax area: merged rows would otherwise be saved again
+	 * per typed address by the next lookups.
+	 *
+	 * @internal Hooked to woocommerce_debug_tools.
+	 *
+	 * @param mixed $tools Tools.
+	 * @return mixed
+	 */
+	public function add_tax_area_tools( $tools ) {
+		if ( ! is_array( $tools ) || ! $this->is_saving_rates_by_tax_area() ) {
+			return $tools;
+		}
+
+		$tools['wc_connect_preview_tax_area_merge'] = array(
+			'name'     => __( 'Preview merging automated tax rates by tax area', 'woocommerce-services' ),
+			'button'   => __( 'Preview merge', 'woocommerce-services' ),
+			'desc'     => __( 'Lists how the automated tax rates saved for each postcode and city would be merged into one set per tax area. Nothing is changed.', 'woocommerce-services' ),
+			'callback' => array( $this, 'preview_tax_area_merge' ),
+		);
+
+		$tools['wc_connect_merge_tax_area_rates'] = array(
+			'name'     => __( 'Merge automated tax rates by tax area', 'woocommerce-services' ),
+			'button'   => __( 'Merge tax rates', 'woocommerce-services' ),
+			'desc'     => sprintf(
+				'<strong class="red">%1$s</strong> %2$s',
+				__( 'Note:', 'woocommerce-services' ),
+				__( 'Merges the automated tax rates saved for each postcode and city into one set per tax area, and deletes the rest. Run it at the start of a filing period, so that no tax report for the period lists a place on two lines. A CSV backup of all tax rates is saved first. To undo the merge, delete all tax rates and import the backup with Import CSV in WooCommerce > Settings > Tax. Rates you renamed or limited to other places are left as they are. Orders keep the taxes they were charged. Run the preview first.', 'woocommerce-services' )
+			),
+			'callback' => array( $this, 'merge_tax_area_rates' ),
+		);
+
+		return $tools;
+	}
+
+	/**
+	 * What merging saved rates by tax area would do. Changes nothing.
+	 *
+	 * @internal Callback of the WooCommerce > Status > Tools tool.
+	 *
+	 * @return string
+	 */
+	public function preview_tax_area_merge() {
+		return TaxAreaRates::format_report( $this->get_tax_area_rates()->merge( true ), 20, ' | ' );
+	}
+
+	/**
+	 * Merge saved rates by tax area.
+	 *
+	 * @internal Callback of the WooCommerce > Status > Tools tool.
+	 *
+	 * @return string
+	 */
+	public function merge_tax_area_rates() {
+		if ( ! $this->is_saving_rates_by_tax_area() ) {
+			return __( 'Nothing was changed: automated tax rates are not saved by tax area.', 'woocommerce-services' );
+		}
+
+		return TaxAreaRates::format_report( $this->get_tax_area_rates()->merge( false ), 20, ' | ' );
+	}
+
+	/**
+	 * Merge the automated tax rates saved for each postcode and city into one set per tax area.
+	 *
+	 * Run it at the start of a filing period, so that no tax report for the period lists a
+	 * place on two lines. Writes a CSV backup of all tax rates first, and changes nothing if
+	 * that fails. To undo the merge, delete all tax rates and import the backup with Import
+	 * CSV in WooCommerce > Settings > Tax. Rates renamed or limited to other places are left
+	 * as they are. Orders keep the taxes they were charged. Works only while the
+	 * wc_services_save_tax_rates_by_tax_area filter is on.
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--dry-run]
+	 * : List what would be merged, and change nothing.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp wc-services merge-tax-area-rates --dry-run
+	 *     wp wc-services merge-tax-area-rates
+	 *
+	 * @internal WP-CLI command.
+	 *
+	 * @param array $args       Positional arguments, none.
+	 * @param array $assoc_args Options.
+	 */
+	public function run_tax_area_merge_command( $args, $assoc_args ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- WP-CLI passes both.
+		if ( ! $this->is_saving_rates_by_tax_area() ) {
+			WP_CLI::error( 'Automated tax rates are not saved by tax area. Turn on the wc_services_save_tax_rates_by_tax_area filter first.' );
+		}
+
+		$report = $this->get_tax_area_rates()->merge( ! empty( $assoc_args['dry-run'] ) );
+
+		WP_CLI::log( TaxAreaRates::format_report( $report ) );
+
+		if ( false === $report['backed_up'] || ! empty( $report['running'] ) ) {
+			WP_CLI::error( 'Nothing was changed.' );
+		}
+
+		WP_CLI::success( $report['dry_run'] ? 'Dry run done.' : 'Merged.' );
 	}
 
 	/**
@@ -5221,17 +6195,23 @@ class WC_Connect_TaxJar_Integration {
 	 * which would update a row at that priority limited to exactly the address, such as
 	 * a merchant's own.
 	 *
+	 * The merge tool runs this for each set it merged (see TaxAreaRates::merge()), with the
+	 * set's priorities as the components.
+	 *
 	 * @param array  $location      Location in the `to_*` shape, as written.
 	 * @param string $tax_class     Tax class the components were written in.
 	 * @param int[]  $priorities    Priorities the components were written at.
 	 * @param array  $jurisdictions County and city names, for the row name.
+	 * @param bool   $dry_run       Only find the priorities, add nothing.
+	 * @return int[] The priorities a 0% row was added at, or would be in a dry run.
 	 */
-	private function shadow_unscoped_rates_above_components( $location, $tax_class, array $priorities, array $jurisdictions ) {
+	private function shadow_unscoped_rates_above_components( $location, $tax_class, array $priorities, array $jurisdictions, $dry_run = false ) {
 		$address   = $this->get_rate_table_address( $location, false );
 		$locations = $address->to_rate_table_locations();
+		$added     = array();
 
 		if ( '' === $locations['postcode'] && '' === $locations['city'] ) {
-			return;
+			return $added;
 		}
 
 		$matched = WC_Tax::find_rates( $address->to_find_rates_args( $tax_class ) );
@@ -5240,6 +6220,11 @@ class WC_Connect_TaxJar_Integration {
 			$row = WC_Tax::_get_tax_rate( $rate_id );
 
 			if ( ! $row || in_array( (int) $row['tax_rate_priority'], $priorities, true ) || $this->tax_rate_has_locations( $rate_id ) ) {
+				continue;
+			}
+
+			$added[] = (int) $row['tax_rate_priority'];
+			if ( $dry_run ) {
 				continue;
 			}
 
@@ -5261,6 +6246,8 @@ class WC_Connect_TaxJar_Integration {
 			WC_Tax::_update_tax_rate_postcodes( $shadow_id, $locations['postcode'] );
 			WC_Tax::_update_tax_rate_cities( $shadow_id, $locations['city'] );
 		}
+
+		return $added;
 	}
 
 	/**
@@ -5603,6 +6590,11 @@ class WC_Connect_TaxJar_Integration {
 		// Delete all tax rates
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
+
+		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
+		// so does a merge stopped part way: its rows are gone.
+		$this->get_tax_area_lookup()->forget_all();
+		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
 	}
 
 	/**
@@ -5944,6 +6936,11 @@ class WC_Connect_TaxJar_Integration {
 		$snapshot['no_tax_charged'] = empty( $snapshot['tax_lines'] ) && $this->order_records_no_tax_charged( $order );
 		$snapshot['unrated_lines']  = $this->find_unrated_lines( $order, $snapshot );
 
+		// What the order screen's Add item(s), Save and Update changed in earlier requests
+		// and was not taken back since, which base_changes can't see here. See
+		// keeps_answered_no_tax().
+		$snapshot['unseen_edits'] = $this->has_order_tax_base_edits( $order );
+
 		$snapshot['lookup_unanswered'] = $this->order_records_unanswered_lookup( $order );
 
 		// A locked order is not looked up again: its tax stays at what was charged. An order
@@ -6219,7 +7216,10 @@ class WC_Connect_TaxJar_Integration {
 			// Whether the tax service did not answer and no saved rate applied is read
 			// first: restoring no tax would also take off a saved rate's tax.
 			$unanswered = false === $lookup && $this->unanswered_lookups > $unanswered_before;
-			$untaxed    = $unanswered && $this->order_got_no_tax( $order );
+			// An order TaxJar answered with no tax, unchanged since, is not one: its $0 is
+			// TaxJar's answer (decision D-6 on services#3083). The note below says the
+			// lookup failed.
+			$untaxed = $unanswered && ! $this->keeps_answered_no_tax( $order, $snapshot ) && $this->order_got_no_tax( $order );
 			if ( ! empty( $snapshot['keeps_no_tax'] ) ) {
 				$this->restore_order_taxes( $order, $snapshot );
 			}
@@ -6645,6 +7645,20 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Whether a line was added with the order screen's Add item(s) in an earlier request
+	 * and no recalculation has taxed it since: on a locked order (see
+	 * remember_items_added_after_tax_charged()), or on one that is not, while a
+	 * Recalculate whose lookup got no answer works out what changed (see
+	 * remember_order_items_added()).
+	 *
+	 * @param WC_Order_Item $item An order item.
+	 * @return bool
+	 */
+	private function is_added_from_order_screen_since_tax( WC_Order_Item $item ) {
+		return $this->is_marked_added_after_tax_charged( $item ) || isset( $this->order_items_added_since_tax[ (int) $item->get_order_id() ][ (int) $item->get_id() ] );
+	}
+
+	/**
 	 * Keep the mark of remember_items_added_after_tax_charged() off the order screen.
 	 *
 	 * The screen lists every meta key of a line that is not in this list, even one that
@@ -6934,8 +7948,9 @@ class WC_Connect_TaxJar_Integration {
 			$item_id = (int) $item->get_id();
 			$is_new  = ! $item_id || isset( $this->order_items_created_in_request['ids'][ $item_id ] );
 
-			// Added from the order screen in an earlier request, see remember_items_added_after_tax_charged().
-			$is_marked = ! $is_new && $this->is_marked_added_after_tax_charged( $item );
+			// Added from the order screen in an earlier request, see remember_items_added_after_tax_charged()
+			// and remember_order_items_added().
+			$is_marked = ! $is_new && $this->is_added_from_order_screen_since_tax( $item );
 			if ( $is_marked ) {
 				$is_new       = true;
 				$marked_ids[] = $item_id;
@@ -6992,7 +8007,7 @@ class WC_Connect_TaxJar_Integration {
 		$removed = array_filter(
 			$removed,
 			function ( $item_id ) use ( $saved_items ) {
-				return ! ( $saved_items[ $item_id ] instanceof WC_Order_Item && $this->is_marked_added_after_tax_charged( $saved_items[ $item_id ] ) );
+				return ! ( $saved_items[ $item_id ] instanceof WC_Order_Item && $this->is_added_from_order_screen_since_tax( $saved_items[ $item_id ] ) );
 			}
 		);
 
@@ -7571,9 +8586,17 @@ class WC_Connect_TaxJar_Integration {
 			}
 		}
 
-		$before = $this->get_order_item_saved_base( $item );
+		return self::diff_order_item_tax_base( $this->get_order_item_saved_base( $item ), self::get_order_item_current_base( $item ) );
+	}
 
-		$after = self::get_order_item_tax_base(
+	/**
+	 * What an order item's tax is calculated from now, its unsaved changes included.
+	 *
+	 * @param WC_Order_Item $item A line item, fee or shipping item.
+	 * @return array What get_order_item_tax_base() gives.
+	 */
+	private static function get_order_item_current_base( $item ) {
+		return self::get_order_item_tax_base(
 			array_merge(
 				$item->get_data(),
 				$item->get_changes(),
@@ -7583,6 +8606,17 @@ class WC_Connect_TaxJar_Integration {
 				)
 			)
 		);
+	}
+
+	/**
+	 * Which tax inputs differ between what an order item was taxed on and what it holds
+	 * now. Amounts are compared as numbers.
+	 *
+	 * @param array $before What get_order_item_tax_base() gave for the item it was taxed as.
+	 * @param array $after  What get_order_item_tax_base() gives for the item now.
+	 * @return array The props that moved (see ORDER_ITEM_TAX_BASE_PROPS), with the value each was taxed with.
+	 */
+	private static function diff_order_item_tax_base( array $before, array $after ) {
 		$moved = array();
 
 		foreach ( array( 'total', 'subtotal' ) as $key ) {
@@ -8545,6 +9579,7 @@ class WC_Connect_TaxJar_Integration {
 	private function unmark_unanswered_lookup( WC_Order $order ) {
 		$order->delete_meta_data( self::LOOKUP_UNANSWERED_META_KEY );
 		$order->delete_meta_data( self::TAX_BEFORE_SAVED_RATES_META_KEY );
+		$order->delete_meta_data( self::KEPT_TAX_NOTED_META_KEY );
 	}
 
 	/**
@@ -8773,12 +9808,12 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
+		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax is the tax the order already had, or comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
 		// An order with refunded tax is not looked up again on an edit or before payment
 		// (decision D-7 on WOOTAX-470). Recalculate asks TaxJar for every order that is not
 		// locked (see calculate_backend_totals()), this one too.
 		if ( $this->order_has_refunded_tax( $order ) ) {
-			$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax comes from the store\'s saved tax rates, or is $0 where none applied. Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays: the refunds are recorded against the tax rates the order has now. Recalculate still looks it up, and can change those rates, so check the tax and the refunds after it.', 'woocommerce-services' );
+			$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax is the tax the order already had, or comes from the store\'s saved tax rates, or is $0 where none applied. Because this order has refunded tax, the tax is not looked up again when the order is edited through the REST API or the WooCommerce app, or before the customer pays: the refunds are recorded against the tax rates the order has now. Recalculate still looks it up, and can change those rates, so check the tax and the refunds after it.', 'woocommerce-services' );
 		}
 
 		printf(
@@ -8802,13 +9837,266 @@ class WC_Connect_TaxJar_Integration {
 	private function start_unanswered_recalculation( $args, $order ) {
 		if ( $order instanceof WC_Order && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) ) {
 			$this->unanswered_recalculations[ (int) $order->get_id() ] = 'calculating';
+
+			// WooCommerce has saved the posted items: what they changed is known now. So is
+			// what Add item(s), Save and Update changed in earlier requests, since the tax
+			// was last calculated: each line is compared with what it was taxed on.
+			if ( isset( $this->unanswered_recalculation_snapshots[ (int) $order->get_id() ] ) ) {
+				$edits = $this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['edits'] ?? array();
+				foreach ( $edits['items'] ?? array() as $item_id => $base ) {
+					$this->order_item_base_before_save[ (int) $item_id ] = self::get_order_item_tax_base( (array) $base );
+				}
+				$this->order_items_added_since_tax[ (int) $order->get_id() ] = array_fill_keys( $edits['added'] ?? array(), true );
+
+				$this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['base_changes'] = $this->find_order_tax_base_changes( $order );
+			}
 		}
 	}
 
 	/**
-	 * Write Recalculate's note: the lines it moved to their product's tax class (see
-	 * move_recalculated_lines_to_product_tax_class()), and whether it left the order, or
-	 * a moved line, with no tax because its lookup got no answer. One note for all.
+	 * The order screen's edits of an order since its tax was last calculated. See
+	 * TAX_BASE_EDITS_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return array{items: array<int, array>, added: int[], address: array|null}
+	 */
+	private function get_order_tax_base_edits( WC_Order $order ) {
+		$edits = $order->get_meta( self::TAX_BASE_EDITS_META_KEY );
+
+		if ( ! is_array( $edits ) || ! $order->get_id() || (int) ( $edits['order_id'] ?? 0 ) !== (int) $order->get_id() ) {
+			return array(
+				'items'   => array(),
+				'added'   => array(),
+				'address' => null,
+			);
+		}
+
+		return array(
+			'items'   => array_filter( is_array( $edits['items'] ?? null ) ? $edits['items'] : array(), 'is_array' ),
+			'added'   => array_values( array_map( 'intval', is_array( $edits['added'] ?? null ) ? $edits['added'] : array() ) ),
+			'address' => is_array( $edits['address'] ?? null ) ? array_values( array_map( 'strval', $edits['address'] ) ) : null,
+		);
+	}
+
+	/**
+	 * Save the order screen's edits of an order. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * @param WC_Order $order The order.
+	 * @param array    $edits What get_order_tax_base_edits() gives, with the new edits.
+	 */
+	private function save_order_tax_base_edits( WC_Order $order, array $edits ) {
+		$edits['order_id'] = (int) $order->get_id();
+		$order->update_meta_data( self::TAX_BASE_EDITS_META_KEY, $edits );
+		$order->save_meta_data();
+	}
+
+	/**
+	 * Whether the order screen's edits of an order are remembered until its next
+	 * recalculation: an order that is not locked and has tax to keep, or TaxJar's answer
+	 * of no tax. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * @param mixed $order The order.
+	 * @return bool
+	 */
+	private function remembers_order_tax_base_edits( $order ) {
+		return $order instanceof WC_Order
+			&& $order->get_id()
+			&& $this->is_enabled()
+			&& ! $this->order_tax_is_locked( $order )
+			&& ( $order->get_taxes() || $this->order_records_no_tax_charged( $order ) );
+	}
+
+	/**
+	 * Remember the lines whose amount, quantity, tax class or tax status the order
+	 * screen's Save or Update changed, with what each was taxed on. Neither recalculates
+	 * the tax. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Also the address the order was taxed at, when a shipping method they changed moved
+	 * it: a switch to or from local pickup taxes the order at the store address instead
+	 * of the customer's (see get_order_tax_location_type()). Update's own address change
+	 * is saved after the lines (see remember_order_screen_address_edit()).
+	 *
+	 * Not for Recalculate or a line's delete icon: they save the lines and recalculate
+	 * the order in the same request.
+	 *
+	 * Hooked to woocommerce_saved_order_items by init().
+	 *
+	 * @param mixed $order_id The order whose items were saved.
+	 */
+	private function remember_order_tax_base_edits( $order_id ) {
+		if ( doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) || doing_action( 'wp_ajax_woocommerce_remove_order_item' ) ) {
+			return;
+		}
+
+		$order = wc_get_order( absint( $order_id ) );
+		if ( ! $this->remembers_order_tax_base_edits( $order ) ) {
+			return;
+		}
+
+		$edits   = $this->get_order_tax_base_edits( $order );
+		$changed = false;
+		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
+			$item_id = (int) $item_id;
+			// Kept: what the line was taxed on before the first edit.
+			if ( isset( $edits['items'][ $item_id ] ) || in_array( $item_id, $edits['added'], true ) || ! isset( $this->order_item_base_before_save[ $item_id ] ) ) {
+				continue;
+			}
+
+			if ( $this->order_item_tax_base_moved( $item ) ) {
+				$edits['items'][ $item_id ] = $this->order_item_base_before_save[ $item_id ];
+				$changed                    = true;
+			}
+		}
+
+		// Kept: the address the tax was calculated at, before the first edit.
+		if ( null === $edits['address'] ) {
+			$address_before = $this->find_order_tax_address_change( $order );
+			if ( null !== $address_before ) {
+				$edits['address'] = $address_before->to_taxable_tuple();
+				$changed          = true;
+			}
+		}
+
+		if ( $changed ) {
+			$this->save_order_tax_base_edits( $order, $edits );
+		}
+	}
+
+	/**
+	 * Remember the lines the order screen's Add item(s) added to an order that is not
+	 * locked. It recalculates nothing. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * The order is read again: WooCommerce read the one it passes before it saved the
+	 * line edits the form sent with Add item(s) (see remember_order_tax_base_edits()), so
+	 * its record is out of date, and saving it would drop those edits.
+	 *
+	 * Hooked to woocommerce_ajax_order_items_added by init().
+	 *
+	 * @param mixed $added_items The added items, keyed by item id.
+	 * @param mixed $order       The order they were added to.
+	 */
+	private function remember_order_items_added( $added_items, $order = null ) {
+		$order = $order instanceof WC_Order && $order->get_id() ? wc_get_order( $order->get_id() ) : null;
+		if ( ! is_array( $added_items ) || ! $this->remembers_order_tax_base_edits( $order ) ) {
+			return;
+		}
+
+		$edits = $this->get_order_tax_base_edits( $order );
+		foreach ( $added_items as $item ) {
+			if ( $item instanceof WC_Order_Item && $item->get_id() && (int) $item->get_order_id() === (int) $order->get_id() ) {
+				$edits['added'][] = (int) $item->get_id();
+			}
+		}
+
+		$edits['added'] = array_values( array_unique( $edits['added'] ) );
+		$this->save_order_tax_base_edits( $order, $edits );
+	}
+
+	/**
+	 * Remember the address an order was taxed at when the order screen's Update saved
+	 * another one. Update recalculates nothing. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Hooked to woocommerce_process_shop_order_meta by init(), after WooCommerce's order
+	 * data box has saved the address.
+	 *
+	 * @param mixed $order_id The saved order.
+	 */
+	private function remember_order_screen_address_edit( $order_id ) {
+		$order = wc_get_order( absint( $order_id ) );
+		if ( ! $this->remembers_order_tax_base_edits( $order ) ) {
+			return;
+		}
+
+		$edits = $this->get_order_tax_base_edits( $order );
+		// Kept: the address the tax was calculated at, before the first edit.
+		if ( null !== $edits['address'] ) {
+			return;
+		}
+
+		$address_before = $this->find_order_tax_address_change( $order );
+		if ( null === $address_before ) {
+			return;
+		}
+
+		$edits['address'] = $address_before->to_taxable_tuple();
+		$this->save_order_tax_base_edits( $order, $edits );
+	}
+
+	/**
+	 * Forget the order screen's edits of an order once a Recalculate whose lookup got no
+	 * answer has read them (see start_unanswered_recalculation()): it taxes what the order
+	 * holds now. Saved with the order, which WooCommerce saves once it has totalled it.
+	 * See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Other calculations keep them unless the tax service answered (see
+	 * forget_answered_order_tax_base_edits()): one that asks nothing keeps the tax as it
+	 * was, and one whose lookup gets no answer can't see edits made in earlier requests.
+	 *
+	 * Hooked to woocommerce_order_before_calculate_taxes by init(), after
+	 * start_unanswered_recalculation().
+	 *
+	 * @param array                   $args  Args passed to calculate_taxes(). Unused.
+	 * @param WC_Abstract_Order|mixed $order The order whose taxes are calculated.
+	 */
+	private function forget_order_tax_base_edits( $args, $order ) {
+		if ( $order instanceof WC_Order && $order->get_id() && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+		}
+	}
+
+	/**
+	 * Forget the order screen's edits of an order once the tax service answered for it:
+	 * every line is taxed from the answer. Saved with the order, which WooCommerce saves
+	 * once it has totalled it. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Hooked to woocommerce_order_after_calculate_totals by init(), after
+	 * restore_order_taxes_after_recalculation(), which looks up a REST or app edit.
+	 *
+	 * @param bool                    $and_taxes Whether taxes were recalculated. Unused.
+	 * @param WC_Abstract_Order|mixed $order     The order whose totals were recalculated.
+	 */
+	private function forget_answered_order_tax_base_edits( $and_taxes, $order ) {
+		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) && $this->order_was_answered( $order ) && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) ) {
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+		}
+	}
+
+	/**
+	 * Forget the order screen's edits of an order once it is paid or shipped: its tax is
+	 * what was charged and is not calculated again (see order_tax_is_locked()).
+	 *
+	 * Hooked to woocommerce_before_order_object_save by init(), so the save that records
+	 * the payment takes them off.
+	 *
+	 * @param WC_Order|mixed $order The order about to be saved.
+	 */
+	private function forget_locked_order_tax_base_edits( $order ) {
+		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) && $this->order_tax_is_locked( $order ) ) {
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+		}
+	}
+
+	/**
+	 * Finish a Recalculate, with one note: the lines it moved to their product's tax
+	 * class (see move_recalculated_lines_to_product_tax_class()), then, when its lookup
+	 * got no answer, what that did to the tax.
+	 *
+	 * After a lookup that got no answer the order is marked, so its next recalculation
+	 * asks again. When WooCommerce left it with no tax because no saved rate applied (see
+	 * order_got_no_tax()):
+	 *
+	 * - An order that had tax keeps it, as a REST or app edit does (see
+	 *   restore_order_taxes_after_recalculation()), and a note says the tax could not be
+	 *   looked up (decision D-1 on WOOTAX-436). See keep_tax_after_unanswered_recalculation().
+	 *   A moved line is taxed at the order's recorded rates of its new class, or gets none
+	 *   and the note names it: the rates of its old class are not lent to it.
+	 * - An order TaxJar answered with no tax, unchanged since (see keeps_answered_no_tax()),
+	 *   stays at no tax with no note: the $0 is TaxJar's answer, not the outage's
+	 *   (decision D-6 on services#3083).
+	 * - Any other order gets no tax and a note that says why (see get_untaxed_order_note()).
+	 *
+	 * When the order still has tax, the note says which moved line got none, because no
+	 * saved rate applies in its new class.
 	 *
 	 * See calculate_backend_totals().
 	 *
@@ -8828,14 +10116,16 @@ class WC_Connect_TaxJar_Integration {
 		unset( $this->recalculate_tax_class_notes[ $order_id ] );
 
 		if ( 'calculating' === ( $this->unanswered_recalculations[ $order_id ] ?? null ) ) {
-			unset( $this->unanswered_recalculations[ $order_id ] );
+			$snapshot = $this->unanswered_recalculation_snapshots[ $order_id ] ?? null;
+			unset( $this->unanswered_recalculations[ $order_id ], $this->unanswered_recalculation_snapshots[ $order_id ], $this->order_items_added_since_tax[ $order_id ] );
 
-			// Its tax came from the saved rates, or is none: the next recalculation asks again.
+			// Read before the mark below: a kept tax is noted once per outage.
+			$was_unanswered = $this->order_records_unanswered_lookup( $order );
+
+			// Its tax came from the saved rates, was kept, or is none: the next recalculation asks again.
 			$this->mark_unanswered_lookup( $order );
 
-			if ( $this->order_got_no_tax( $order ) ) {
-				$untaxed = ! $this->untaxed_order_is_noted( $order );
-			} else {
+			if ( ! $this->order_got_no_tax( $order ) ) {
 				// The order still has tax, so it gets no untaxed-order note: say which moved
 				// line got none, because no saved rate applies in its new class.
 				foreach ( array_keys( $notes ) as $item_id ) {
@@ -8849,6 +10139,12 @@ class WC_Connect_TaxJar_Integration {
 						);
 					}
 				}
+			} elseif ( ! empty( $snapshot['tax_lines'] ) && isset( $snapshot['base_changes'] ) ) {
+				// The order had tax and keeps it. Its note starts with the moved lines.
+				$this->keep_tax_after_unanswered_recalculation( $order, $snapshot, $was_unanswered, $notes );
+				return;
+			} elseif ( ! $this->keeps_answered_no_tax( $order, (array) $snapshot ) ) {
+				$untaxed = ! $this->untaxed_order_is_noted( $order );
 			}
 			if ( $untaxed ) {
 				$notes[] = $this->get_untaxed_order_note();
@@ -8862,6 +10158,187 @@ class WC_Connect_TaxJar_Integration {
 		if ( $untaxed ) {
 			$this->record_untaxed_order( $order );
 		}
+	}
+
+	/**
+	 * Whether an order's $0 tax after a lookup that got no answer is still TaxJar's own
+	 * answer: TaxJar answered the order with no tax (see order_records_no_tax_charged()),
+	 * and the edit changed nothing its tax is based on, not an item or amount (see
+	 * find_order_tax_base_changes()) nor the address. Such an order is not one that got
+	 * no tax because the tax service did not answer (decision D-6 on services#3083). An
+	 * item added or changed since did get no tax because of it.
+	 *
+	 * A REST or app edit can't see what the order screen's Add item(s), Save and Update
+	 * changed in earlier requests (Recalculate adds it to base_changes): an order with
+	 * such changes still in place (the snapshot's unseen_edits, see
+	 * has_order_tax_base_edits()) is not unchanged.
+	 *
+	 * @param WC_Order $order    The order.
+	 * @param array    $snapshot Its snapshot, with base_changes and address_before.
+	 * @return bool
+	 */
+	private function keeps_answered_no_tax( WC_Order $order, array $snapshot ) {
+		return $this->order_records_no_tax_charged( $order )
+			&& isset( $snapshot['base_changes'] )
+			&& empty( $snapshot['base_changes']['has_changes'] )
+			&& null === ( $snapshot['address_before'] ?? null )
+			&& empty( $snapshot['unseen_edits'] );
+	}
+
+	/**
+	 * Whether the order screen's Add item(s), Save or Update left an order different from
+	 * what its tax was last calculated on. See TAX_BASE_EDITS_META_KEY.
+	 *
+	 * Counted as Recalculate counts them (see start_unanswered_recalculation()): a line
+	 * Add item(s) added while it is still on the order, a line Save or Update changed
+	 * while its amount, tax class or tax status differs from what it was taxed on, and
+	 * the address while the order's differs from the one it was taxed at. An edit taken
+	 * back since, such as a line saved at another amount and then back, a line added and
+	 * deleted, or the address changed and changed back, changed nothing.
+	 *
+	 * @param WC_Order $order The order, with the changes of this request.
+	 * @return bool
+	 */
+	private function has_order_tax_base_edits( WC_Order $order ) {
+		$edits = $this->get_order_tax_base_edits( $order );
+		if ( ! $edits['items'] && ! $edits['added'] && null === $edits['address'] ) {
+			return false;
+		}
+
+		$items = $order->get_items( array( 'line_item', 'fee', 'shipping' ) );
+		foreach ( $edits['added'] as $item_id ) {
+			if ( isset( $items[ $item_id ] ) ) {
+				return true;
+			}
+		}
+
+		foreach ( $edits['items'] as $item_id => $base ) {
+			if ( isset( $items[ (int) $item_id ] ) && self::diff_order_item_tax_base( self::get_order_item_tax_base( $base ), self::get_order_item_current_base( $items[ (int) $item_id ] ) ) ) {
+				return true;
+			}
+		}
+
+		if ( null !== $edits['address'] ) {
+			$address = $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $this->get_order_tax_location_type( $order ) ), $order );
+
+			return array_map( 'strval', array_values( $address->to_taxable_tuple() ) ) !== $edits['address'];
+		}
+
+		return false;
+	}
+
+	/**
+	 * Keep the tax an unpaid order had when Recalculate's lookup got no answer and no
+	 * saved rate applied, and write one note about it.
+	 *
+	 * The same as a REST or app edit whose lookup got no answer (see
+	 * restore_order_taxes_after_recalculation()): with nothing taxable changed, the tax is
+	 * put back exactly; with an amount, line or tax class changed, the order's recorded
+	 * rates are applied to the changes (see reapply_order_tax_rates()); an order that does
+	 * not record its rates gets its tax back and a note that it was not updated. The note
+	 * says the tax could not be looked up, and that it was kept or what the recorded rates
+	 * moved it to, or, for a new address, that it could not be updated for that address.
+	 *
+	 * Changes include those Add item(s), Save and Update made in earlier requests since
+	 * the tax was last calculated (see TAX_BASE_EDITS_META_KEY), so the kept tax follows
+	 * what the order holds now. A line Recalculate moved to its product's tax class is
+	 * one of them: it is taxed at the order's recorded rates of its new class, or gets
+	 * none and the note names it (see plan_reapplied_order_taxes()). A Recalculate that
+	 * changes nothing while the order is still marked from an earlier one that kept its
+	 * tax adds no second note.
+	 *
+	 * @param WC_Order $order          The recalculated order.
+	 * @param array    $snapshot       Its taxes before Recalculate, with address_before and base_changes.
+	 * @param bool     $was_unanswered Whether the order's last lookup before this Recalculate got no answer too.
+	 * @param string[] $notes          What the note says first: the lines Recalculate moved to their
+	 *                                 product's tax class (see note_recalculation()).
+	 */
+	private function keep_tax_after_unanswered_recalculation( WC_Order $order, array $snapshot, $was_unanswered = false, array $notes = array() ) {
+		$reapplied = null;
+		$notes     = array_values( $notes );
+		$moved     = (bool) $notes;
+		$changed   = ! empty( $snapshot['base_changes']['has_changes'] ) || null !== $snapshot['address_before'];
+
+		if ( empty( $snapshot['base_changes']['has_changes'] ) ) {
+			$this->restore_order_taxes( $order, $snapshot );
+		} elseif ( ! $this->snapshot_records_tax_rates( $snapshot ) ) {
+			$this->restore_order_taxes( $order, $snapshot );
+			$notes[] = __( 'Tax was not updated after this order changed, because the order does not record the tax rates it was placed with. Check the tax on this order.', 'woocommerce-services' );
+		} else {
+			$reapplied = $this->reapply_order_tax_rates( $order, $snapshot );
+		}
+
+		if ( null !== $snapshot['address_before'] ) {
+			$notes[] = $this->get_failed_order_tax_update_note( $order, false, $reapplied );
+		} elseif ( null === $reapplied ? ! $changed : ! $reapplied['moved'] ) {
+			$notes[] = __( 'Tax could not be calculated for this order, because the tax service did not answer or did not accept the order\'s address. The tax this order already had was kept. Check the order\'s address and its tax.', 'woocommerce-services' );
+		} else {
+			$notes[] = $this->get_failed_order_tax_lookup_note( false );
+			if ( null !== $reapplied && $reapplied['moved'] ) {
+				$notes[] = sprintf(
+					/* translators: 1: tax before the order changed, 2: tax after. */
+					__( 'Tax updated from %1$s to %2$s because the order changed. The tax rates already saved on the order were used.', 'woocommerce-services' ),
+					wc_price( $reapplied['old_tax'], array( 'currency' => $order->get_currency() ) ),
+					wc_price( $reapplied['new_tax'], array( 'currency' => $order->get_currency() ) )
+				);
+			}
+		}
+
+		if ( ! empty( $reapplied['untaxed'] ) ) {
+			$notes[] = sprintf(
+				/* translators: %s: comma-separated names of order items. */
+				__( 'No tax was added for %s, because the order has no recorded tax rate for it. Check the tax on this order.', 'woocommerce-services' ),
+				implode( ', ', array_map( 'wp_strip_all_tags', $reapplied['untaxed'] ) )
+			);
+		}
+
+		// Nothing changed since an earlier Recalculate in this outage noted the kept tax.
+		$noted = (string) $order->get_id() === (string) $order->get_meta( self::KEPT_TAX_NOTED_META_KEY );
+		if ( $moved || ! ( $was_unanswered && $noted && ! $changed ) ) {
+			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
+			// Saved with the order, which WooCommerce saves once it has totalled it.
+			$order->update_meta_data( self::KEPT_TAX_NOTED_META_KEY, (string) $order->get_id() );
+		}
+
+		// The note says what the recorded rates moved the tax to: a later "Tax
+		// recalculated" note starts from it.
+		if ( null !== $reapplied && $reapplied['moved'] ) {
+			$this->restart_tax_before_saved_rates( $order );
+		}
+	}
+
+	/**
+	 * The address an order was taxed at, when Recalculate taxes it at another one.
+	 *
+	 * Recalculate taxes the order at the address in the form, which the merchant may
+	 * have changed without saving the order, or saved with Update after the order was
+	 * taxed (see remember_order_screen_address_edit()). Save or Update can also have
+	 * moved the order to or from the store address by switching it to or from local
+	 * pickup (see remember_order_tax_base_edits()). Compared on country, state, ZIP code
+	 * and city, as WooCommerce's rate table reads them; the street is not compared.
+	 *
+	 * @param WC_Order   $order    The order, as saved.
+	 * @param array      $address  The address Recalculate asked TaxJar about, in the `to_*` shape.
+	 * @param array|null $taxed_at The taxable address tuple the order was taxed at, when Save or
+	 *                             Update moved it since. Default: the order's saved address.
+	 * @return Address|null The address the order was taxed at, or null when Recalculate taxes the order there.
+	 */
+	private function find_recalculated_address_change( WC_Order $order, $address, $taxed_at = null ) {
+		$saved  = is_array( $taxed_at )
+			? Address::from_taxable_tuple( $taxed_at )
+			: $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $this->get_order_tax_location_type( $order ) ), $order );
+		$posted = $this->filter_order_tax_address( Address::from_options( is_array( $address ) ? $address : array() ), $order );
+
+		$fields = static function ( Address $taxed ) {
+			return array(
+				wc_strtoupper( $taxed->country() ),
+				wc_strtoupper( $taxed->state() ),
+				wc_normalize_postcode( $taxed->postcode() ),
+				wc_strtoupper( trim( $taxed->city() ) ),
+			);
+		};
+
+		return $fields( $saved ) === $fields( $posted ) ? null : $saved;
 	}
 
 	/**
