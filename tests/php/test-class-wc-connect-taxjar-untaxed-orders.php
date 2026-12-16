@@ -2135,6 +2135,345 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assert_untaxed_and_told( $order );
 	}
 
+	// Save or Update switches the shipping method to or from local pickup, which moves
+	// the address the order is taxed at to or from the store's, then Recalculate or a
+	// REST edit in an outage (review of services#3133).
+
+	/**
+	 * Customer addresses away from the Denver store, in the order's field shape: Portland,
+	 * Oregon, which has no sales tax, so its orders are not looked up, and Boulder,
+	 * Colorado, which is.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return array
+	 */
+	private static function customer_address( $where ) {
+		$address = 'portland' === $where
+			? array(
+				'state'    => 'OR',
+				'postcode' => '97201',
+				'city'     => 'Portland',
+			)
+			: array(
+				'state'    => 'CO',
+				'postcode' => '80302',
+				'city'     => 'Boulder',
+			);
+
+		return array_merge(
+			array(
+				'country'   => 'US',
+				'address_1' => '1 Test Ave',
+				'email'     => 'shopper@example.com',
+			),
+			$address
+		);
+	}
+
+	/**
+	 * A customer address as the order screen's Recalculate posts it.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return array Address fields for press_recalculate().
+	 */
+	private static function form_address( $where ) {
+		$address = self::customer_address( $where );
+
+		return array(
+			'state'    => $address['state'],
+			'postcode' => $address['postcode'],
+			'city'     => $address['city'],
+			'street'   => $address['address_1'],
+		);
+	}
+
+	/**
+	 * An unpaid order made in the admin for a customer away from the store: the $100
+	 * product and a $10 shipping line, no tax yet.
+	 *
+	 * @param string $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @param string $where     'portland' or 'boulder'.
+	 * @return WC_Order
+	 */
+	private function order_shipped_by( $method_id, $where ) {
+		$order = wc_create_order();
+		$order->set_address( self::customer_address( $where ), 'billing' );
+		$order->set_address( self::customer_address( $where ), 'shipping' );
+		$order->add_product( $this->create_product(), 1 );
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_props(
+			array(
+				'method_id'    => $method_id,
+				'method_title' => 'local_pickup' === $method_id ? 'Local pickup' : 'Flat rate',
+				'total'        => '10',
+			)
+		);
+		$order->add_item( $shipping );
+		$order->calculate_totals( false );
+		$order->save();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * The order items form with the order's shipping lines set to a method, at the same
+	 * cost, as the order screen's script posts them (html-order-shipping.php).
+	 *
+	 * @param WC_Order $order     Order.
+	 * @param string   $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @return array
+	 */
+	private function shipping_method_form( WC_Order $order, $method_id ) {
+		$form     = $this->order_screen_form( $order );
+		$rate_ids = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$rate_ids[] = (int) $tax_line->get_rate_id();
+		}
+
+		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
+			$taxes = $item->get_taxes();
+
+			$form['shipping_method_id'][]              = $item_id;
+			$form['shipping_method'][ $item_id ]       = $method_id;
+			$form['shipping_method_title'][ $item_id ] = 'local_pickup' === $method_id ? 'Local pickup' : 'Flat rate';
+			$form['shipping_cost'][ $item_id ]         = (string) $item->get_total();
+			$form['shipping_taxes'][ $item_id ]        = array();
+			foreach ( $rate_ids as $rate_id ) {
+				$form['shipping_taxes'][ $item_id ][ $rate_id ] = (string) ( $taxes['total'][ $rate_id ] ?? '' );
+			}
+		}
+
+		return $form;
+	}
+
+	/**
+	 * The order's shipping method ids.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private static function shipping_method_ids( WC_Order $order ) {
+		$method_ids = array();
+		foreach ( $order->get_shipping_methods() as $item ) {
+			$method_ids[] = $item->get_method_id();
+		}
+
+		return $method_ids;
+	}
+
+	/**
+	 * An order shipped by flat rate to a customer away from the store, with TaxJar's
+	 * answer of no tax, then the tax service stops answering. A Portland order is not
+	 * looked up: it records no tax charged all the same.
+	 *
+	 * @param string $where 'portland' or 'boulder'.
+	 * @return WC_Order
+	 */
+	private function shipped_order_answered_with_no_tax_in_an_outage( $where ) {
+		$this->taxjar = 'no_tax';
+		$order        = $this->order_shipped_by( 'flat_rate', $where );
+		$order        = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( $where ) );
+
+		return $this->answered_with_no_tax_in_an_outage( $order );
+	}
+
+	/**
+	 * Press Save with the order's shipping switched to another method.
+	 *
+	 * @param WC_Order $order     Order.
+	 * @param string   $method_id The shipping method: 'flat_rate' or 'local_pickup'.
+	 * @return WC_Order The order read back.
+	 */
+	private function save_shipping_method( WC_Order $order, $method_id ) {
+		$order = $this->press_save( $order, $this->shipping_method_form( $order, $method_id ) );
+		$this->assertSame( array( $method_id ), self::shipping_method_ids( $order ), 'Save switched the shipping method.' );
+		$this->assertEqualsWithDelta( 10.0, (float) $order->get_shipping_total(), 0.001, 'At the same cost.' );
+
+		return $order;
+	}
+
+	/**
+	 * The country, state and ZIP code of the address the order's edits record it was
+	 * taxed at.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array|null
+	 */
+	private static function recorded_taxed_at( WC_Order $order ) {
+		$edits = $order->get_meta( '_wc_connect_taxjar_tax_base_edits' );
+
+		return is_array( $edits['address'] ?? null ) ? array_slice( $edits['address'], 0, 3 ) : null;
+	}
+
+	/**
+	 * Where the order is shipped to.
+	 *
+	 * @return array
+	 */
+	public function provide_portland_or_boulder() {
+		return array(
+			'Portland, Oregon'  => array( 'portland' ),
+			'Boulder, Colorado' => array( 'boulder' ),
+		);
+	}
+
+	/**
+	 * Where orders are stored, and where the order is shipped to.
+	 *
+	 * @return array
+	 */
+	public function provide_order_storage_and_destination() {
+		$cases = array();
+		foreach ( $this->provide_order_storage() as $storage => list( $hpos ) ) {
+			foreach ( $this->provide_portland_or_boulder() as $destination => list( $where ) ) {
+				$cases[ $storage . ', ' . $destination ] = array( $hpos, $where );
+			}
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order TaxJar answered with no tax to local pickup: the order is taxed at the store now, and the $0 is not TaxJar's answer for it, so it is noted untaxed.
+	 *
+	 * @dataProvider provide_order_storage_and_destination
+	 *
+	 * @param bool   $hpos  Whether orders are stored in the HPOS tables.
+	 * @param string $where Where the order is shipped to.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_to_local_pickup_is_noted_untaxed( $hpos, $where ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( $where );
+		$order = $this->save_shipping_method( $order, 'local_pickup' );
+		$this->assertSame( array( 'US', self::customer_address( $where )['state'], self::customer_address( $where )['postcode'] ), self::recorded_taxed_at( $order ), 'Save remembers the address the order was taxed at.' );
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), self::form_address( $where ) );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked about the store address.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order TaxJar answered with no tax to local pickup and back keeps $0 with no untaxed note: the order is taxed where TaxJar answered for it.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_to_local_pickup_and_back_is_not_noted_untaxed( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'boulder' );
+		$order = $this->save_shipping_method( $order, 'local_pickup' );
+		$order = $this->save_shipping_method( $order, 'flat_rate' );
+		$this->assertCount( 1, $order->get_meta( '_wc_connect_taxjar_tax_base_edits', false ), 'One record of the edits.' );
+		$lookups = $this->lookups;
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+
+		$this->assertGreaterThan( $lookups, $this->lookups, 'Recalculate asked.' );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'Still no tax.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No note says the store has no saved rates. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Update switched an order TaxJar answered with no tax to local pickup and saved a new ZIP code: the address it was taxed at is remembered, not the new one, and it is noted untaxed.
+	 */
+	public function test_recalculate_without_an_answer_after_update_switched_to_local_pickup_with_a_new_address_is_noted_untaxed() {
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'portland' );
+		$order = $this->press_update(
+			$order,
+			$this->shipping_method_form( $order, 'local_pickup' ),
+			array(
+				'billing_postcode'  => '97204',
+				'shipping_postcode' => '97204',
+			)
+		);
+		$this->assertSame( array( 'local_pickup' ), self::shipping_method_ids( $order ) );
+		$this->assertSame( '97204', $order->get_shipping_postcode() );
+		$this->assertSame( array( 'US', 'OR', '97201' ), self::recorded_taxed_at( $order ), 'Update remembers the address the order was taxed at.' );
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), array_merge( self::form_address( 'portland' ), array( 'postcode' => '97204' ) ) );
+
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox Recalculate with no answer after Save switched an order taxed at the store for local pickup to flat rate shipping to Boulder keeps the tax and says it was not updated for the new address.
+	 *
+	 * @dataProvider provide_order_storage
+	 *
+	 * @param bool $hpos Whether orders are stored in the HPOS tables.
+	 */
+	public function test_recalculate_without_an_answer_after_save_switched_from_local_pickup_says_the_address_is_new( $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->order_shipped_by( 'local_pickup', 'boulder' );
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'local_pickup' ), self::form_address( 'boulder' ) );
+		$tax   = (float) $order->get_total_tax();
+		$this->assertGreaterThan( 0.0, $tax, 'Taxed at the store first.' );
+
+		$this->start_new_request();
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$order        = $this->save_shipping_method( $order, 'flat_rate' );
+		$this->assertSame( array( 'US', 'CO', '80202' ), self::recorded_taxed_at( $order ), 'Save remembers the store address the order was taxed at.' );
+
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The tax the order had is kept.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ) );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing.' );
+		$this->assertSame(
+			'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address. The tax this order already had was kept. Check the order\'s address and its tax.',
+			$this->notes( $order )[0]
+		);
+	}
+
+	/**
+	 * A Boulder order shipped by flat rate that TaxJar answered with no tax, then marked
+	 * by a Recalculate in the outage, so the next REST edit asks again.
+	 *
+	 * @return WC_Order
+	 */
+	private function shipped_order_answered_with_no_tax_marked_in_an_outage() {
+		$order = $this->shipped_order_answered_with_no_tax_in_an_outage( 'boulder' );
+		$order = $this->press_recalculate( $order, $this->shipping_method_form( $order, 'flat_rate' ), self::form_address( 'boulder' ) );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked.' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Unchanged: TaxJar\'s $0 stands.' );
+
+		return $order;
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Save switched an order TaxJar answered with no tax to local pickup is noted untaxed, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_save_switched_to_local_pickup_is_noted_untaxed() {
+		$order   = $this->shipped_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->save_shipping_method( $order, 'local_pickup' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'The edit asked again.' );
+		$this->assert_untaxed_and_told( $order );
+	}
+
+	/**
+	 * @testdox A REST edit with no answer after Save switched an order TaxJar answered with no tax to local pickup and back keeps $0 with no untaxed note, as on Recalculate.
+	 */
+	public function test_rest_edit_without_an_answer_after_save_switched_to_local_pickup_and_back_is_not_noted_untaxed() {
+		$order   = $this->shipped_order_answered_with_no_tax_marked_in_an_outage();
+		$order   = $this->save_shipping_method( $order, 'local_pickup' );
+		$order   = $this->save_shipping_method( $order, 'flat_rate' );
+		$lookups = $this->lookups;
+
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assert_rest_edit_keeps_answered_no_tax( $order, $lookups );
+	}
+
 	/**
 	 * @testdox Recalculate with an answer after Save taxes the order from the answer and forgets the saved edit, so a later outage keeps that tax as it is.
 	 */

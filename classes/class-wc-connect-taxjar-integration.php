@@ -727,7 +727,8 @@ class WC_Connect_TaxJar_Integration {
 	 * An array: 'order_id', so a copy on another order does not count; 'items', the tax
 	 * base each changed line was taxed on (see get_order_item_tax_base()), by item id;
 	 * 'added', the ids of lines added; 'address', the taxable address tuple the order was
-	 * taxed at, once Update changed it.
+	 * taxed at, once Update changed the address or Save or Update changed the shipping
+	 * method to or from local pickup, which taxes the order at the store address.
 	 */
 	private const TAX_BASE_EDITS_META_KEY = '_wc_connect_taxjar_tax_base_edits';
 
@@ -9910,6 +9911,11 @@ class WC_Connect_TaxJar_Integration {
 	 * screen's Save or Update changed, with what each was taxed on. Neither recalculates
 	 * the tax. See TAX_BASE_EDITS_META_KEY.
 	 *
+	 * Also the address the order was taxed at, when a shipping method they changed moved
+	 * it: a switch to or from local pickup taxes the order at the store address instead
+	 * of the customer's (see get_order_tax_location_type()). Update's own address change
+	 * is saved after the lines (see remember_order_screen_address_edit()).
+	 *
 	 * Not for Recalculate or a line's delete icon: they save the lines and recalculate
 	 * the order in the same request.
 	 *
@@ -9939,6 +9945,15 @@ class WC_Connect_TaxJar_Integration {
 			if ( $this->order_item_tax_base_moved( $item ) ) {
 				$edits['items'][ $item_id ] = $this->order_item_base_before_save[ $item_id ];
 				$changed                    = true;
+			}
+		}
+
+		// Kept: the address the tax was calculated at, before the first edit.
+		if ( null === $edits['address'] ) {
+			$address_before = $this->find_order_tax_address_change( $order );
+			if ( null !== $address_before ) {
+				$edits['address'] = $address_before->to_taxable_tuple();
+				$changed          = true;
 			}
 		}
 
@@ -10297,13 +10312,15 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Recalculate taxes the order at the address in the form, which the merchant may
 	 * have changed without saving the order, or saved with Update after the order was
-	 * taxed (see remember_order_screen_address_edit()). Compared on country, state, ZIP
-	 * code and city, as WooCommerce's rate table reads them; the street is not compared.
+	 * taxed (see remember_order_screen_address_edit()). Save or Update can also have
+	 * moved the order to or from the store address by switching it to or from local
+	 * pickup (see remember_order_tax_base_edits()). Compared on country, state, ZIP code
+	 * and city, as WooCommerce's rate table reads them; the street is not compared.
 	 *
 	 * @param WC_Order   $order    The order, as saved.
 	 * @param array      $address  The address Recalculate asked TaxJar about, in the `to_*` shape.
-	 * @param array|null $taxed_at The taxable address tuple the order was taxed at, when Update
-	 *                             saved another one since. Default: the order's saved address.
+	 * @param array|null $taxed_at The taxable address tuple the order was taxed at, when Save or
+	 *                             Update moved it since. Default: the order's saved address.
 	 * @return Address|null The address the order was taxed at, or null when Recalculate taxes the order there.
 	 */
 	private function find_recalculated_address_change( WC_Order $order, $address, $taxed_at = null ) {
