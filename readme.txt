@@ -115,13 +115,13 @@ This plugin relies on the following external services:
 * Fix   - Show an error when activating a WooCommerce.com subscription fails, instead of reporting success.
 * Fix   - Log the error message when the Store API schema cannot be loaded, instead of an empty value.
 * Fix   - Write each WooCommerce Tax log entry on one line and shorten very long ones.
+* Fix   - Try to connect to WordPress.com again each time Connect is clicked, instead of repeating an old error.
+* Fix   - Use the store's street for the tax estimate WooCommerce 11.4 shows before the shopper enters an address.
 * Tweak - WordPress 7.2 Compatibility.
 * Tweak - WooCommerce 11.4 Compatibility.
 * Tweak - Say that WooCommerce Tax is designed for US stores, with a note for stores outside the US.
-* Dev   - Update JavaScript dependencies and build tooling to address security advisories.
-* Fix   - Try to connect to WordPress.com again each time Connect is clicked, instead of repeating an old error.
 * Tweak - Update the Jetpack Connection package to 9.19.0.
-* Fix   - Use the store's street for the tax estimate WooCommerce 11.4 shows before the shopper enters an address.
+* Dev   - Update JavaScript dependencies and build tooling to address security advisories.
 
 = 3.7.7 - 2026-11-17 =
 * Add   - wc_services_cart_tax_lookup_timeout filter to change how long cart and checkout steps wait for a tax lookup.
