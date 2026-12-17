@@ -1807,6 +1807,114 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
+	 * Leave the note of a backup that failed an hour ago, then turn core taxes off, so the next
+	 * save of automated taxes counts as turning them on.
+	 *
+	 * @return int Highest rate ID the note holds.
+	 */
+	private function failed_backup_then_core_taxes_off() {
+		update_option( self::AUTOMATED_TAXES, 'yes' );
+		update_option( self::BACKUP_PENDING, 0 );
+		$this->init_integration_without_writable_uploads();
+		$note = get_option( self::BACKUP_PENDING );
+		$this->assertIsArray( $note, 'Precondition: the first try must fail.' );
+		$this->assertArrayHasKey( 'max_rate_id', $note, 'Precondition: the note must hold the rates of the failed try.' );
+		$this->assertSame( 1, $this->count_rates(), 'Precondition: the failed try must keep the rate.' );
+
+		update_option( 'woocommerce_calc_taxes', 'no' );
+
+		return (int) $note['max_rate_id'];
+	}
+
+	/**
+	 * Turn automated taxes on while core taxes are off, so is_enabled() is false and the rates
+	 * are backed up again.
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	private function turn_on_while_core_taxes_are_off( $how ) {
+		wp_set_current_user( $this->owner );
+		if ( 'setup_wizard' === $how ) {
+			update_option( WC_Connect_TaxJar_Integration::SETUP_WIZARD_OPTION_NAME, true );
+			$this->init_integration();
+		} else {
+			$this->init_integration();
+			$this->save_choice( $how, 'yes' );
+		}
+	}
+
+	/**
+	 * Add a rate under the given ID, as a rate added after a TRUNCATE gets the IDs from 1 again.
+	 * The tests empty the tables with DELETE, which keeps counting, so the ID is set here.
+	 *
+	 * @param int $rate_id Rate ID.
+	 */
+	private function add_rate_with_id( $rate_id ) {
+		global $wpdb;
+
+		$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$wpdb->prefix . 'woocommerce_tax_rates',
+			array(
+				'tax_rate_id'       => $rate_id,
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'NY',
+				'tax_rate'          => '8.8750',
+				'tax_rate_name'     => 'Manual NY',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+	}
+
+	/**
+	 * A backup that is written on turning on drops the note of an earlier failed try. Its retry
+	 * would clear the rates up to the noted ID, and after the TRUNCATE the rates added since get
+	 * those IDs again (WOOTAX-523).
+	 *
+	 * @dataProvider provide_turning_on
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	public function test_backup_on_turning_on_drops_the_note_of_an_earlier_failed_backup( $how ) {
+		$max_rate_id = $this->failed_backup_then_core_taxes_off();
+
+		$this->turn_on_while_core_taxes_are_off( $how );
+
+		$this->assertSame( 0, $this->count_rates(), 'Precondition: turning on must clear the rates.' );
+		$this->assertCount( 1, $this->backups(), 'Precondition: turning on must back up the rates.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The backup must drop the note of the earlier failed try.' );
+
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		$this->add_rate_with_id( $max_rate_id );
+		$this->init_integration();
+
+		$this->assertSame( 1, $this->count_rates(), 'A rate added after the backup must stay.' );
+		$this->assertCount( 1, $this->backups(), 'Nothing must be backed up again.' );
+	}
+
+	/**
+	 * Turning on with no rates left drops the note of an earlier failed try too: there is
+	 * nothing to back up, and its retry would clear rates added later under the noted IDs.
+	 *
+	 * @dataProvider provide_turning_on
+	 *
+	 * @param string $how rest, settings_page or setup_wizard.
+	 */
+	public function test_turning_on_without_rates_drops_the_note_of_an_earlier_failed_backup( $how ) {
+		$this->failed_backup_then_core_taxes_off();
+		$this->clear_rates();
+
+		$this->turn_on_while_core_taxes_are_off( $how );
+
+		$this->assertCount( 0, $this->backups(), 'There are no rates to back up.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'Turning on must drop the note of the earlier failed try.' );
+	}
+
+	/**
 	 * Clearing the rates on turning on invalidates WooCommerce's taxes cache group, so a rate
 	 * cached for an address before the clear is not charged after it, also from a persistent
 	 * object cache when the tax service does not answer.
