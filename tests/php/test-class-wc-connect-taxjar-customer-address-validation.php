@@ -811,6 +811,61 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertSame( $body, $sent_bodies[1], 'the direct call does not get the body the lookup sent' );
 	}
 
+	/**
+	 * @testdox A direct call to maybe_override_taxjar_tax() from inside an override filter callback gives the filter its own body as the fourth argument, not the body the outer lookup sent (WOOTAX-532).
+	 */
+	public function test_override_filter_nested_direct_call_gets_its_own_body() {
+		$nested_body = array( 'to_zip' => '80202' );
+		$calls       = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls, $nested_body ) {
+				$calls[] = array( $body, $sent_body );
+				if ( 1 === count( $calls ) ) {
+					$this->integration->maybe_override_taxjar_tax( (object) array( 'rate' => 0.05 ), $nested_body );
+				}
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '81323', $calls[0][0]['to_zip'], 'the outer lookup passes the ZIP as typed' );
+		$this->assertSame( '81323-9733', $calls[0][1]['to_zip'], 'the outer lookup passes the body it sent' );
+		$this->assertSame( array( $nested_body, $nested_body ), $calls[1], 'the nested direct call gets its own body as both the third and the fourth argument' );
+	}
+
+	/**
+	 * @testdox A tax lookup run from inside an override filter callback passes its own sent body, and the outer lookup's filter call is not changed by it (WOOTAX-532).
+	 */
+	public function test_override_filter_nested_lookup_gets_its_own_sent_body() {
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				if ( 1 === count( $calls ) ) {
+					add_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+					$this->look_up( array( 'to_zip' => '80202' ) );
+					remove_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+				}
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '81323-9733', $calls[0][1]['to_zip'], 'the outer lookup passes the body it sent' );
+		$this->assertSame( '80202', $calls[1][0]['to_zip'], 'the nested lookup passes its own typed ZIP' );
+		$this->assertSame( $calls[1][0], $calls[1][1], 'the nested lookup, with no check, passes its own body as the fourth argument' );
+	}
+
 	// -------------------------------------------------------------------------
 	// Orders
 	// -------------------------------------------------------------------------
