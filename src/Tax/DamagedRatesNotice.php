@@ -23,6 +23,9 @@
  * The result is stored, and checked again when a rate row changes, when the rate table is
  * emptied, or after a day. The check reads the rate table only: it makes no tax lookups.
  *
+ * Dismissing hides the notice for the rows it showed, each known by its ID, name, place,
+ * class and priority, so a new row that takes a deleted row's ID is listed.
+ *
  * @internal Not part of the public API; may change without notice.
  *
  * @package Automattic/WCServices
@@ -48,6 +51,11 @@ final class DamagedRatesNotice {
 	 * Admin-post action that dismisses the notice for the rows it lists.
 	 */
 	const DISMISS_ACTION = 'wc_connect_dismiss_damaged_rates';
+
+	/**
+	 * The dismiss link's argument that names the rows the notice showed, see rows_key().
+	 */
+	const SHOWN_ARG = 'shown';
 
 	/**
 	 * How long a stored result is used before the rows are checked again, in seconds.
@@ -285,7 +293,8 @@ final class DamagedRatesNotice {
 	 * Drop the stored result and the dismissed rows, after the rate table was emptied.
 	 *
 	 * Turning automated taxes on empties the table with TRUNCATE, which fires no tax rate
-	 * hook and starts the row IDs again from 1, so a dismissed ID could name a new row.
+	 * hook and starts the row IDs again from 1. Call it only when the TRUNCATE succeeded:
+	 * when it failed the rows are still there, so call forget() and keep the dismissed rows.
 	 */
 	public function reset() {
 		delete_option( self::OPTION_NAME );
@@ -293,13 +302,47 @@ final class DamagedRatesNotice {
 
 	/**
 	 * Hide the notice for the rows it lists now. A row flagged later shows it again.
+	 *
+	 * @param string|null $shown The rows the notice showed, from rows_key(). When the rows
+	 *                           changed since, nothing is dismissed: the notice then shows
+	 *                           them as they are now. Null dismisses the rows there are now.
+	 * @return bool Whether the rows were dismissed.
 	 */
-	public function dismiss() {
-		$ids                 = array_map( 'intval', wp_list_pluck( $this->get_damaged_rows(), 'id' ) );
+	public function dismiss( $shown = null ) {
+		$rows = $this->get_damaged_rows();
+
+		if ( null !== $shown && ! hash_equals( self::rows_key( $rows ), (string) $shown ) ) {
+			return false;
+		}
+
 		$stored              = $this->get_stored(); // After the check, which can store a new result.
-		$stored['dismissed'] = array_values( array_unique( array_merge( $stored['dismissed'], $ids ) ) );
+		$stored['dismissed'] = array_values( array_unique( array_merge( $stored['dismissed'], array_map( array( self::class, 'row_key' ), $rows ) ) ) );
 
 		update_option( self::OPTION_NAME, $stored, false );
+
+		return true;
+	}
+
+	/**
+	 * What a dismissed row is known by: its ID, name, place, class and priority. A new row
+	 * that takes a deleted row's ID differs in at least one of these, unless it is the same
+	 * row again. The rate is left out: the notice does not show it.
+	 *
+	 * @param array $row A row from get_damaged_rows().
+	 * @return string
+	 */
+	private static function row_key( array $row ) {
+		return md5( (string) wp_json_encode( array( (int) $row['id'], $row['name'], $row['country'], $row['state'], $row['class'], (int) $row['priority'] ) ) );
+	}
+
+	/**
+	 * One key for all the rows the notice lists or counts, for its dismiss link.
+	 *
+	 * @param array[] $rows Rows from get_damaged_rows().
+	 * @return string
+	 */
+	private static function rows_key( array $rows ) {
+		return md5( implode( ',', array_map( array( self::class, 'row_key' ), $rows ) ) );
 	}
 
 	/**
@@ -315,7 +358,7 @@ final class DamagedRatesNotice {
 		$new_rows  = array_filter(
 			$rows,
 			function ( $row ) use ( $dismissed ) {
-				return ! in_array( $row['id'], $dismissed, true );
+				return ! in_array( self::row_key( $row ), $dismissed, true );
 			}
 		);
 
@@ -327,7 +370,17 @@ final class DamagedRatesNotice {
 		$listed = array_slice( $new_rows + $rows, 0, self::LISTED_ROWS );
 		$more   = count( $rows ) - count( $listed );
 
-		$dismiss_url = wp_nonce_url( add_query_arg( 'action', self::DISMISS_ACTION, admin_url( 'admin-post.php' ) ), self::DISMISS_ACTION );
+		// The link names every row, also those past the ones listed: the notice counts them.
+		$dismiss_url = wp_nonce_url(
+			add_query_arg(
+				array(
+					'action'        => self::DISMISS_ACTION,
+					self::SHOWN_ARG => self::rows_key( $rows ),
+				),
+				admin_url( 'admin-post.php' )
+			),
+			self::DISMISS_ACTION
+		);
 		?>
 		<div class="notice notice-warning wc-connect-damaged-rates-notice" style="position: relative; padding-right: 48px;">
 			<a href="<?php echo esc_url( $dismiss_url ); ?>" style="text-decoration: none;" class="notice-dismiss" title="<?php esc_attr_e( 'Dismiss this notice', 'woocommerce-services' ); ?>"><span class="screen-reader-text"><?php esc_html_e( 'Dismiss this notice.', 'woocommerce-services' ); ?></span></a>
@@ -363,13 +416,14 @@ final class DamagedRatesNotice {
 	}
 
 	/**
-	 * Dismiss the notice, then return to the page the store manager came from.
+	 * Dismiss the notice for the rows it showed, then return to the page the store manager came from.
 	 */
 	public function handle_dismiss() {
 		$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+		$shown = isset( $_GET[ self::SHOWN_ARG ] ) ? sanitize_key( wp_unslash( $_GET[ self::SHOWN_ARG ] ) ) : '';
 
 		if ( wp_verify_nonce( $nonce, self::DISMISS_ACTION ) && current_user_can( 'manage_woocommerce' ) ) {
-			$this->dismiss();
+			$this->dismiss( $shown );
 		}
 
 		wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url( 'admin.php?page=wc-settings&tab=tax' ) );
@@ -428,7 +482,7 @@ final class DamagedRatesNotice {
 	/**
 	 * The stored result and dismissed rows.
 	 *
-	 * @return array{rows: array[]|null, checked_at: int, dismissed: int[]} Rows null when there is no result.
+	 * @return array{rows: array[]|null, checked_at: int, dismissed: string[]} Rows null when there is no result; dismissed rows by row_key().
 	 */
 	private function get_stored() {
 		$stored = get_option( self::OPTION_NAME, array() );
@@ -437,7 +491,7 @@ final class DamagedRatesNotice {
 		return array(
 			'rows'       => isset( $stored['rows'] ) && is_array( $stored['rows'] ) ? $stored['rows'] : null,
 			'checked_at' => isset( $stored['checked_at'] ) ? (int) $stored['checked_at'] : 0,
-			'dismissed'  => isset( $stored['dismissed'] ) && is_array( $stored['dismissed'] ) ? array_values( array_map( 'intval', $stored['dismissed'] ) ) : array(),
+			'dismissed'  => isset( $stored['dismissed'] ) && is_array( $stored['dismissed'] ) ? array_values( array_filter( $stored['dismissed'], 'is_string' ) ) : array(),
 		);
 	}
 

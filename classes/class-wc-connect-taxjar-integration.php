@@ -6941,10 +6941,16 @@ class WC_Connect_TaxJar_Integration {
 		}
 		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
-		// TRUNCATE fires no tax rate hook: drop the damaged rows notice's stored result and
-		// dismissed rows, so it lists no deleted row.
+		// TRUNCATE fires no tax rate hook: drop the damaged rows notice's stored result, so it
+		// lists no deleted row. Drop its dismissed rows too once the rate table was emptied, as
+		// the row IDs start again from 1. When that TRUNCATE failed the rows are still there:
+		// keep the dismissed rows, and only check again.
 		if ( class_exists( DamagedRatesNotice::class ) ) {
-			( new DamagedRatesNotice() )->reset();
+			if ( false === $rates_cleared ) {
+				( new DamagedRatesNotice() )->forget();
+			} else {
+				( new DamagedRatesNotice() )->reset();
+			}
 		}
 
 		if ( false === $rates_cleared || false === $locations_cleared ) {
@@ -7284,7 +7290,8 @@ class WC_Connect_TaxJar_Integration {
 		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
 		// DELETE fires no tax rate hook either: drop the damaged rows notice's stored result, so
-		// it lists no deleted row. Dismissed rows can stay, as DELETE does not reuse row IDs.
+		// it lists no deleted row. Dismissed rows can stay: DELETE does not start the row IDs
+		// again, and the notice knows a dismissed row by its name and place too.
 		if ( class_exists( DamagedRatesNotice::class ) ) {
 			( new DamagedRatesNotice() )->forget();
 		}
