@@ -8,8 +8,8 @@
 /**
  * Class WP_Test_WC_Connect_TaxJar_Locked_Order_Tax_Hint
  *
- * The rule: with automated taxes on, an order whose tax is locked (it has a payment date
- * or a shipment marked fulfilled) keeps its charged tax when Recalculate is pressed, so the
+ * The rule: with automated taxes on, an order whose tax is locked (it has a payment date,
+ * a shipment marked fulfilled or a refund) keeps its charged tax when Recalculate is pressed, so the
  * order items box says so next to the button. WooCommerce shows Recalculate only while the
  * order can be edited (pending, on hold), so the hint shows only then. Nothing is shown for
  * an order that isn't locked, for a subscription (never locked), or when automated taxes
@@ -223,6 +223,35 @@ class WP_Test_WC_Connect_TaxJar_Locked_Order_Tax_Hint extends WC_Unit_Test_Case 
 		}
 
 		$this->assertStringContainsString( self::HINT, $html );
+	}
+
+	/**
+	 * @testdox An unpaid order on hold that has a refund shows a hint that does not say it was paid, and none once the refund is deleted (WOOTAX-413).
+	 */
+	public function test_unpaid_order_with_refund_shows_hint_without_paid() {
+		$this->make_integration( true );
+		$order = $this->create_order( 'on-hold', false );
+		$order->add_product( WC_Helper_Product::create_simple_product(), 1 );
+		$order->calculate_totals( false );
+		$order->save();
+		$refund = wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => 1.00,
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $order->is_editable(), 'Precondition: WooCommerce shows Recalculate for this order.' );
+		$html = $this->render_buttons_action( $order );
+
+		$this->assertStringContainsString( 'The tax on an order that has a refund stays at the amount charged.', $html );
+		$this->assertStringContainsString( 'the order notes say what changed and what to do next.', $html );
+		$this->assertStringNotContainsString( 'paid', $html );
+
+		$refund->delete( true );
+		$this->assertSame( '', $this->render_buttons_action( wc_get_order( $order->get_id() ) ), 'No refund: not locked' );
 	}
 
 	/**

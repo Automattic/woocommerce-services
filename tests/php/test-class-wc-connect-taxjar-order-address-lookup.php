@@ -1237,7 +1237,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	// -------------------------------------------------------------------------
-	// Refunded tax keeps the order's rates.
+	// An order that has a refund is locked (WOOTAX-413).
 	// -------------------------------------------------------------------------
 
 	/**
@@ -1247,7 +1247,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	 * @param bool  $refund_tax Whether the refund includes A's tax.
 	 */
 	private function refund_item_a( array $fixture, $refund_tax = true ) {
-		wc_create_refund(
+		$refund = wc_create_refund(
 			array(
 				'order_id'   => $fixture['order']->get_id(),
 				'amount'     => $refund_tax ? 10.60 : 10.00,
@@ -1260,7 +1260,47 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 				),
 			)
 		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
 		$this->forget_created_in_request();
+	}
+
+	/**
+	 * Refund an amount of the fixture order with no lines, as "Refund manually" with only
+	 * an amount does.
+	 *
+	 * @param array $fixture Result of create_placed_order().
+	 * @return WC_Order_Refund
+	 */
+	private function refund_amount_only( array $fixture ) {
+		$refund = wc_create_refund(
+			array(
+				'order_id' => $fixture['order']->get_id(),
+				'amount'   => 5.00,
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+		$this->forget_created_in_request();
+
+		return $refund;
+	}
+
+	/**
+	 * Assert that an order that has a refund got one locked-order note, and that the note
+	 * does not say the order was paid: it has no payment date.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param string   $first The note's first line.
+	 */
+	private function assert_one_unpaid_locked_note( WC_Order $order, $first ) {
+		$this->assertNull( $order->get_date_paid( 'edit' ), 'Precondition: no payment date' );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes, 'Notes: ' . wp_json_encode( $notes ) );
+		$locked = $this->locked_order_notes( $order );
+		$this->assertCount( 1, $locked, 'The locked-order note' );
+		$this->assertStringStartsWith( $first, $locked[0] );
+		$this->assertStringContainsString( 'The tax stays at', $locked[0] );
+		$this->assertDoesNotMatchRegularExpression( '/\bpaid\b/i', $locked[0], 'The order has no payment date' );
+		$this->assertStringNotContainsString( 'refunded tax', $notes[0], 'No refunded-tax note' );
 	}
 
 	/**
@@ -1292,9 +1332,63 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An address change on an order with refunded tax keeps its rates, so the refund still matches them.
+	 * @testdox WOOTAX-413: on an order with no payment date whose $10 line was refunded in full with its tax, changing that line's amount to $5 keeps its $0.60 tax, asks nothing, and gets the locked-order note.
 	 */
-	public function test_address_change_with_refunded_tax_keeps_rates() {
+	public function test_amount_change_of_a_refunded_line_keeps_its_tax() {
+		$fixture = $this->create_placed_order();
+		$this->refund_item_a( $fixture );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 1,
+						'subtotal' => '5.00',
+						'total'    => '5.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 0.60, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A keeps the tax it was charged' );
+		$this->assertEqualsWithDelta( 0.60, $order->get_tax_refunded_for_item( $fixture['a'], $this->rate_id ), 0.001, 'the refund still matches it' );
+		// Charged: A 0.60 + B 1.20 = 1.80, shipping 0.60. Total 5 + 20 + 10 + 2.40.
+		$this->assert_order_tax( $order, 1.80, 0.60, 37.40 );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
+	}
+
+	/**
+	 * @testdox WOOTAX-413: on the same order, changing the refunded line's tax class keeps its $0.60 tax and the order total, and gets the locked-order note.
+	 */
+	public function test_class_change_of_a_refunded_line_keeps_its_tax() {
+		$fixture = $this->create_placed_order();
+		$this->refund_item_a( $fixture );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'        => $fixture['a'],
+						'tax_class' => 'reduced-rate',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 0.60, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A keeps the tax it was charged' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
+	}
+
+	/**
+	 * @testdox An address change on an order with refunded tax keeps the tax charged without a lookup, with the locked-order address note instead of a refunded-tax note.
+	 */
+	public function test_address_change_with_refunded_tax_keeps_charged_tax() {
 		$fixture = $this->create_placed_order();
 		$this->refund_item_a( $fixture );
 
@@ -1304,24 +1398,20 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
 		$this->assertSame( array( $this->rate_id ), array_map( fn( $line ) => (int) $line->get_rate_id(), array_values( $order->get_taxes() ) ), 'the tax line keeps its rate id' );
 		$this->assertEqualsWithDelta( 0.60, $order->get_tax_refunded_for_item( $fixture['a'], $this->rate_id ), 0.001, 'the refund still matches a rate on the order' );
-
-		$notes = $this->tax_notes( $order );
-		$this->assertCount( 1, $notes );
-		$this->assertStringContainsString( 'refunded tax', $notes[0] );
-		$this->assertStringContainsString( 'already had was kept', $notes[0] );
+		$this->assert_one_unpaid_locked_note( $order, "This order's shipping address changed after its tax was charged." );
 	}
 
 	/**
-	 * @testdox An address and quantity change on an order with refunded tax re-apply the recorded rate.
+	 * @testdox A refund with no tax on a line charged no tax locks the order too: a later edit does not add tax to that line (George on WOOTAX-413, case 1).
 	 */
-	public function test_address_and_amount_change_with_refunded_tax_reapplies_recorded_rate() {
-		$fixture = $this->create_placed_order();
-		$this->refund_item_a( $fixture );
+	public function test_refund_of_a_line_charged_no_tax_locks_the_order() {
+		$fixture = $this->create_placed_order( array( 'a_tax' => '0' ) );
+		$this->refund_item_a( $fixture, false );
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $fixture['order']->get_id() )->get_total_tax_refunded(), 0.001, 'Precondition: no tax refunded' );
 
 		$order = $this->rest_update(
 			$fixture['order']->get_id(),
 			array(
-				'shipping'   => self::address( '80301', 'Boulder' ),
 				'line_items' => array(
 					array(
 						'id'       => $fixture['a'],
@@ -1334,33 +1424,132 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		);
 
 		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
-		// 6% recorded: A $20 1.20, B 1.20, shipping 0.60.
-		$this->assert_order_tax( $order, 2.40, 0.60, 53.00 );
-		$this->assertEqualsWithDelta( 0.60, $order->get_tax_refunded_for_item( $fixture['a'], $this->rate_id ), 0.001 );
-
-		$notes = $this->tax_notes( $order );
-		$this->assertCount( 1, $notes, 'one note for one update' );
-		$this->assertStringContainsString( 'refunded tax', $notes[0] );
-		$this->assertStringContainsString( 'already saved on the order were used instead', $notes[0] );
-		$this->assertStringContainsString( '2.40', $notes[0], 'old tax: 1.80 + 0.60' );
-		$this->assertStringContainsString( '3.00', $notes[0], 'new tax: 2.40 + 0.60' );
-		$this->assertStringNotContainsString( 'when the order was placed', $notes[0] );
-		$this->assertStringNotContainsString( 'was kept', $notes[0], 'The tax changed, so the note must not say it was kept.' );
-		$this->assertStringNotContainsString( 'because the order changed', $notes[0], 'the change is told once' );
+		$this->assertEqualsWithDelta( 0.0, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A stays at no tax' );
+		// Charged: B 1.20, shipping 0.60. Total 20 + 20 + 10 + 1.80.
+		$this->assert_order_tax( $order, 1.20, 0.60, 51.80 );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
 	}
 
 	/**
-	 * @testdox A refund without tax does not stop the lookup: nothing refunded is tied to a rate.
+	 * @testdox A refund of an amount with no lines records no refunded tax, and still locks the order (George on WOOTAX-413, case 2).
 	 */
-	public function test_address_change_with_untaxed_refund_asks_taxjar() {
+	public function test_amount_only_refund_locks_the_order() {
 		$fixture = $this->create_placed_order();
-		$this->refund_item_a( $fixture, false );
+		$this->refund_amount_only( $fixture );
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $fixture['order']->get_id() )->get_total_tax_refunded(), 0.001, 'An amount-only refund records no refunded tax' );
 
 		$order = $this->rest_update( $fixture['order']->get_id(), array( 'shipping' => self::address( '80301', 'Boulder' ) ) );
 
-		$this->assertCount( 1, $this->requests );
-		$this->assert_order_tax( $order, 2.40, 0.80, 43.20 );
-		$this->assertCount( 0, preg_grep( '/refunded tax/', $this->tax_notes( $order ) ) );
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assert_order_tax( $order, 1.80, 0.60, 42.40 );
+		$this->assert_one_unpaid_locked_note( $order, "This order's shipping address changed after its tax was charged." );
+	}
+
+	/**
+	 * @testdox A refund of $0 that only returns a line locks the order too: any refund counts (WOOTAX-413).
+	 */
+	public function test_zero_refund_locks_the_order() {
+		$fixture = $this->create_placed_order();
+		$refund  = wc_create_refund(
+			array(
+				'order_id'   => $fixture['order']->get_id(),
+				'amount'     => 0,
+				'line_items' => array(
+					$fixture['a'] => array(
+						'qty'          => 1,
+						'refund_total' => 0,
+						'refund_tax'   => array(),
+					),
+				),
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, 'Refunded: ' . ( is_wp_error( $refund ) ? $refund->get_error_message() : '' ) );
+		$this->forget_created_in_request();
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $fixture['order']->get_id() )->get_total_refunded(), 0.001, 'Precondition: nothing refunded' );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['b'],
+						'quantity' => 1,
+						'subtotal' => '5.00',
+						'total'    => '5.00',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 1.20, $this->item_tax( $order, $fixture['b'] ), 0.001, 'B keeps the tax it was charged' );
+		// Charged: A 0.60 + B 1.20, shipping 0.60. Total 10 + 5 + 10 + 2.40.
+		$this->assert_order_tax( $order, 1.80, 0.60, 27.40 );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
+	}
+
+	/**
+	 * @testdox Deleting an order's only refund unlocks it again: its next edit asks TaxJar and follows it (George on WOOTAX-413).
+	 */
+	public function test_deleting_the_only_refund_unlocks_the_order() {
+		$fixture = $this->create_placed_order();
+		$refund  = $this->refund_amount_only( $fixture );
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 2,
+						'subtotal' => '20.00',
+						'total'    => '20.00',
+					),
+				),
+			)
+		);
+		$this->assertCount( 0, $this->requests, 'Locked while it has the refund' );
+		// Charged: 1.80 + 0.60. Total 20 + 20 + 10 + 2.40.
+		$this->assert_order_tax( $order, 1.80, 0.60, 52.40 );
+
+		// The merchant deletes the refund on the order screen, as WC_AJAX::delete_refund() does.
+		$refund_id = $refund->get_id();
+		$refund->delete( true );
+		do_action( 'woocommerce_refund_deleted', $refund_id, $order->get_id() );
+		$this->assertSame( array(), wc_get_order( $order->get_id() )->get_refunds(), 'The refund is gone' );
+
+		$order = $this->rest_update( $order->get_id(), array( 'shipping' => self::address( '80301', 'Boulder' ) ) );
+
+		$this->assertCount( 1, $this->requests, 'Not locked: the edit asks TaxJar' );
+		// Boulder 8%: A $20 1.60, B $20 1.60, shipping $10 0.80. Total 20 + 20 + 10 + 4.00.
+		$this->assert_order_tax( $order, 3.20, 0.80, 54.00 );
+	}
+
+	/**
+	 * @testdox An order with no refund and no payment date still follows its edits: changing a line's amount re-taxes it (WOOTAX-413).
+	 */
+	public function test_order_without_refund_or_payment_follows_its_edits() {
+		$fixture           = $this->create_placed_order();
+		$this->taxjar_down = true;
+
+		$order = $this->rest_update(
+			$fixture['order']->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $fixture['a'],
+						'quantity' => 1,
+						'subtotal' => '5.00',
+						'total'    => '5.00',
+					),
+				),
+			)
+		);
+
+		// The tax service does not answer, so the recorded 6% is re-applied: A $5 0.30.
+		$this->assertEqualsWithDelta( 0.30, $this->item_tax( $order, $fixture['a'] ), 0.001, 'A is re-taxed' );
+		$this->assert_order_tax( $order, 1.50, 0.60, 37.10 );
+		$this->assertSame( array(), $this->locked_order_notes( $order ), 'Not locked' );
 	}
 
 	// -------------------------------------------------------------------------
@@ -4293,7 +4482,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A line discounted to $0, alone in its tax class, set back on an order with refunded tax does not ask TaxJar: the refunds are recorded against the order's rates.
+	 * @testdox A line discounted to $0, alone in its tax class, set back on an order with refunded tax does not ask TaxJar: the order has a refund, so it is locked and keeps the tax it was charged (WOOTAX-413).
 	 */
 	public function test_line_alone_in_its_class_set_back_on_an_order_with_refunded_tax_is_not_looked_up() {
 		$fixture  = $this->rest_create_with_a_reduced_line_at_zero();
@@ -4319,9 +4508,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$this->assertCount( 0, $this->requests, 'TaxJar is not asked' );
 		$this->assertSame( array(), $order->get_item( $fixture['reduced'] )->get_taxes()['total'], 'The line set back' );
 		$this->assert_order_tax( $order, 8.00, 0.80, 218.80 );
-		$notes = $this->tax_notes( $order );
-		$this->assertStringContainsString( 'No tax was added for Reduced Product', $notes[0] );
-		$this->assertStringNotContainsString( 'new address', $notes[0] );
+		$this->assert_one_unpaid_locked_note( $order, 'This order changed after its tax was charged.' );
 	}
 
 	/**

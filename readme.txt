@@ -88,6 +88,7 @@ This plugin relies on the following external services:
 * Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
 * Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped, unless the line was given another class on purpose.
 * Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
+* Fix   - Keep the tax an order was charged when it is edited after a refund, also when it has no payment date.
 * Fix   - Back up and clear the store's tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does.
 * Fix   - Keep your own state-wide tax rates from adding to an address's saved rates after the one-time correction of rates saved before 3.7.8 deletes one in an order with an exempt item.
 * Fix   - Only reuse a shipping service the same carrier offers for the current package, and clear the old error when retrying a label purchase.
