@@ -443,9 +443,26 @@ class WC_Connect_TaxJar_Integration {
 	 * look_up_order_before_payment()). A locked order keeps the tax it was charged. Holds
 	 * the order's id, so a copy on another order, as Subscriptions makes on a renewal,
 	 * does not count. Removed once a lookup for the order is answered, or refuses the
-	 * order's address (see restore_order_taxes_after_recalculation()).
+	 * order's address (see restore_order_taxes_after_recalculation()). Also set when an
+	 * order locked only by a refund kept its tax through an edit (see
+	 * TAX_KEPT_FOR_REFUND_META_KEY).
 	 */
 	private const LOOKUP_UNANSWERED_META_KEY = '_wc_connect_taxjar_lookup_unanswered';
+
+	/**
+	 * Order meta set, with LOOKUP_UNANSWERED_META_KEY, when an order that is locked only
+	 * because it has a refund (no payment date, no fulfilled shipment) kept the tax it
+	 * was charged through an edit that changed something its tax is based on. Its tax
+	 * may no longer match its items. While the refund stays, the order is locked and
+	 * nothing is asked. If the merchant deletes the order's only refund, the order is not
+	 * locked, and like an order whose lookup got no answer it is looked up again on its
+	 * next recalculation and before its customer pays through its payment link. The
+	 * order screen then shows "Tax not calculated" with a tip that says why (see
+	 * show_tax_not_calculated()). Holds the order's id. Removed with
+	 * LOOKUP_UNANSWERED_META_KEY, and when a lookup of the order gets no answer: the tip
+	 * then says that (see mark_unanswered_lookup()). See mark_tax_kept_for_refund().
+	 */
+	private const TAX_KEPT_FOR_REFUND_META_KEY = '_wc_connect_taxjar_tax_kept_for_refund';
 
 	/**
 	 * Order meta that keeps the tax an order whose last lookup got no answer had before
@@ -7870,6 +7887,7 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		if ( $this->locked_order_edit_needs_note( $snapshot ) ) {
+			$this->mark_tax_kept_for_refund( $order );
 			$this->add_order_tax_note( $order, $this->get_locked_order_tax_note( $order, $snapshot, $now ) );
 		}
 
@@ -9999,6 +10017,10 @@ class WC_Connect_TaxJar_Integration {
 		$this->restore_order_taxes( $order, $snapshot );
 		$this->forget_items_added_after_tax_charged( $order );
 
+		if ( $this->locked_order_edit_needs_note( $snapshot ) ) {
+			$this->mark_tax_kept_for_refund( $order );
+		}
+
 		if ( $defer_note ) {
 			$this->order_screen_tax_edits[ (int) $order->get_id() ] = array(
 				'snapshot' => $snapshot,
@@ -10116,6 +10138,35 @@ class WC_Connect_TaxJar_Integration {
 	private function mark_unanswered_lookup( WC_Order $order ) {
 		$this->orders_unanswered_in_request[ (int) $order->get_id() ] = true;
 		$order->update_meta_data( self::LOOKUP_UNANSWERED_META_KEY, (string) $order->get_id() );
+		// The tax service did not answer: that is what the order screen's tip says now.
+		$order->delete_meta_data( self::TAX_KEPT_FOR_REFUND_META_KEY );
+	}
+
+	/**
+	 * Mark an order that is locked only because it has a refund, and kept the tax it was
+	 * charged through an edit that changed something, to be looked up again if it is
+	 * unlocked. See TAX_KEPT_FOR_REFUND_META_KEY.
+	 *
+	 * Without this, deleting the order's only refund would leave the kept tax on the
+	 * edited order, and its customer would pay that total through the payment link. The
+	 * mark asks TaxJar nothing while the refund stays. Once the order is unlocked, it adds
+	 * what a failed lookup adds: one TaxJar request on the order's next recalculation, and
+	 * one before its customer pays (the payment page, at most once a minute while the tax
+	 * service does not answer, and the payment itself), until a lookup is answered. Not
+	 * an order with a payment date or a fulfilled shipment: it stays locked whatever
+	 * happens to its refunds. An order already marked because its lookup got no answer
+	 * keeps that mark and its tip.
+	 *
+	 * @param WC_Order $order The locked order, edited.
+	 */
+	private function mark_tax_kept_for_refund( WC_Order $order ) {
+		if ( ! $order->get_id() || null !== $order->get_date_paid( 'edit' ) || $this->order_has_fulfilled_shipment( $order ) || ! $this->order_has_refund( $order ) || $this->order_records_unanswered_lookup( $order ) ) {
+			return;
+		}
+
+		$order->update_meta_data( self::LOOKUP_UNANSWERED_META_KEY, (string) $order->get_id() );
+		$order->update_meta_data( self::TAX_KEPT_FOR_REFUND_META_KEY, (string) $order->get_id() );
+		$order->save_meta_data();
 	}
 
 	/**
@@ -10165,26 +10216,16 @@ class WC_Connect_TaxJar_Integration {
 	 * Whether an order is to be looked up before its customer pays for it.
 	 *
 	 * An order that is not locked (see order_tax_is_locked()), still waits for payment,
-	 * and whose last lookup got no answer in an earlier request. Not one already asked
-	 * about in this request: WooCommerce shows the payment form again after a payment it
-	 * did not take. An order that has a refund is locked, so it is not looked up either.
+	 * and whose last lookup got no answer in an earlier request, or that kept its tax
+	 * through an edit while a refund locked it (see TAX_KEPT_FOR_REFUND_META_KEY). Not one
+	 * already asked about in this request: WooCommerce shows the payment form again after
+	 * a payment it did not take. An order that has a refund is locked, so it is not looked
+	 * up either.
 	 *
 	 * @param mixed $order The order.
 	 * @return bool
 	 */
 	private function order_awaits_lookup_before_payment( $order ) {
-		return $this->order_is_marked_before_payment( $order );
-	}
-
-	/**
-	 * Whether an order whose last lookup got no answer in an earlier request is about to
-	 * be paid while it is not locked, whether or not it can be looked up. See
-	 * order_awaits_lookup_before_payment().
-	 *
-	 * @param mixed $order The order.
-	 * @return bool
-	 */
-	private function order_is_marked_before_payment( $order ) {
 		return $order instanceof WC_Order
 			&& ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] )
 			&& $this->order_records_unanswered_lookup( $order )
@@ -10320,6 +10361,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function unmark_unanswered_lookup( WC_Order $order ) {
 		$order->delete_meta_data( self::LOOKUP_UNANSWERED_META_KEY );
+		$order->delete_meta_data( self::TAX_KEPT_FOR_REFUND_META_KEY );
 		$order->delete_meta_data( self::TAX_BEFORE_SAVED_RATES_META_KEY );
 		$order->delete_meta_data( self::KEPT_TAX_NOTED_META_KEY );
 	}
@@ -10543,7 +10585,9 @@ class WC_Connect_TaxJar_Integration {
 	 * The tax the order has came from the store's saved rates, or is $0 when none applied,
 	 * and may be wrong. Shown only while the order is not locked (see
 	 * order_tax_is_locked()): its next recalculation, and its payment page, ask TaxJar
-	 * again. A locked order keeps the tax it was charged, and its notes say so.
+	 * again. A locked order keeps the tax it was charged, and its notes say so. Also shown,
+	 * with its own tip, for an order that kept its tax through an edit while a refund
+	 * locked it, once that refund is deleted (see TAX_KEPT_FOR_REFUND_META_KEY).
 	 *
 	 * The order items box is printed on the order screen and again by the AJAX requests
 	 * that reload it, which both check the user can edit orders before printing it.
@@ -10559,6 +10603,9 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		$explanation = __( 'The sales tax service did not answer the last tax lookup for this order, so its tax is the tax the order already had, or comes from the store\'s saved tax rates, or is $0 where none applied. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
+		if ( (string) $order->get_id() === (string) $order->get_meta( self::TAX_KEPT_FOR_REFUND_META_KEY ) ) {
+			$explanation = __( 'This order was changed while it had a refund, so it kept the tax it was charged, which may not match the order as it is now. The tax is looked up again when you press Recalculate, when the order is edited through the REST API or the WooCommerce app, and before the customer pays through the order\'s payment link.', 'woocommerce-services' );
+		}
 
 		printf(
 			'<tr class="wc-connect-tax-not-calculated"><td class="label">%1$s</td><td width="1%%"></td><td class="total">%2$s</td></tr>',

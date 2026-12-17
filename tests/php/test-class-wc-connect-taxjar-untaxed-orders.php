@@ -4437,6 +4437,142 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * An order placed while TaxJar answered, in a later request: $100 at 6%, waiting for
+	 * payment, not marked.
+	 *
+	 * @return WC_Order
+	 */
+	private function answered_order_waiting_for_payment() {
+		$this->taxjar = 'answer';
+		$this->fill_cart_at_checkout();
+		$order = $this->checkout_order();
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'Checkout tax' );
+		$this->assertTrue( $order->needs_payment(), 'The order waits for payment' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: not marked' );
+
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Change the quantity of the order's line to 2 ($200) through the REST API.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function rest_double_the_line( WC_Order $order ) {
+		return $this->rest_update(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => key( $order->get_items() ),
+						'quantity' => 2,
+						'subtotal' => '200.00',
+						'total'    => '200.00',
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Delete the order's only refund, as WC_AJAX::delete_refund() does on the order screen.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function delete_the_only_refund( WC_Order $order ) {
+		$refunds = wc_get_order( $order->get_id() )->get_refunds();
+		$this->assertCount( 1, $refunds, 'One refund' );
+		$refund_id = $refunds[0]->get_id();
+		$refunds[0]->delete( true );
+		do_action( 'woocommerce_refund_deleted', $refund_id, $order->get_id() );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( array(), $order->get_refunds(), 'The refund is gone' );
+
+		return $order;
+	}
+
+	/**
+	 * @testdox An unpaid order edited while a refund locked it keeps its tax and asks nothing; once its only refund is deleted, the order screen shows "Tax not calculated" with a tip that says why, and its payment page asks TaxJar once and shows the new tax (iyut on #3141).
+	 */
+	public function test_order_edited_while_a_refund_locked_it_is_looked_up_before_payment_once_the_refund_is_deleted() {
+		$order = $this->answered_order_waiting_for_payment();
+		$this->refund_some_tax( $order );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = $this->rest_double_the_line( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups, $this->lookups, 'Locked by the refund: TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertEqualsWithDelta( 206.0, (float) $order->get_total(), 0.001, '$200 with the tax it was charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Locked: no mark shown' );
+
+		$order = $this->delete_the_only_refund( $order );
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$shown = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES );
+		$this->assertStringContainsString( 'Tax not calculated:', $shown );
+		$this->assertStringContainsString( 'This order was changed while it had a refund, so it kept the tax it was charged', $shown );
+		$this->assertStringNotContainsString( 'did not answer', $shown );
+
+		$lookups = $this->lookups;
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request before the customer pays' );
+		$this->assertEqualsWithDelta( 12.0, (float) $order->get_total_tax(), 0.001, 'The page shows the tax for $200' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 212.0, (float) $order->get_total(), 0.001, 'Saved' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'Answered: the reason goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: nothing shown' );
+	}
+
+	/**
+	 * @testdox When the lookup of an order unlocked by deleting its refund gets no answer, the "Tax not calculated" tip says the tax service did not answer.
+	 */
+	public function test_failed_lookup_after_a_deleted_refund_says_the_service_did_not_answer() {
+		$order = $this->answered_order_waiting_for_payment();
+		$this->refund_some_tax( $order );
+		$this->start_new_request();
+		$order = $this->rest_double_the_line( wc_get_order( $order->get_id() ) );
+		$order = $this->delete_the_only_refund( $order );
+
+		$this->start_new_request();
+		$this->taxjar = 503;
+		$order        = $this->rest_rename_customer( $order );
+
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'The reason is now the outage' );
+		$this->assertStringContainsString( 'did not answer the last tax lookup', html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
+	}
+
+	/**
+	 * @testdox A paid order edited while it has a refund is not marked: it stays locked when the refund is deleted, and is not looked up.
+	 */
+	public function test_paid_order_edited_while_it_has_a_refund_is_not_marked() {
+		$order = $this->answered_order_waiting_for_payment();
+		$order->payment_complete();
+		$this->refund_some_tax( wc_get_order( $order->get_id() ) );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = $this->rest_double_the_line( wc_get_order( $order->get_id() ) );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked' );
+
+		$order = $this->delete_the_only_refund( $order );
+		$this->start_new_request();
+		$order = $this->rest_rename_customer( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Paid: locked, TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark' );
+	}
+
+	/**
 	 * @testdox An order shipped before payment (on account, cash on delivery) is locked: it keeps its tax, is not looked up on its payment page, at payment or on an edit, and shows no mark (George's ask 2).
 	 */
 	public function test_order_shipped_before_payment_is_locked_and_not_looked_up() {
