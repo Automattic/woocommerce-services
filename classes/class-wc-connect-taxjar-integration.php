@@ -838,6 +838,14 @@ class WC_Connect_TaxJar_Integration {
 	private const TAX_AREA_LOCATION_KEY = 'tax_area';
 
 	/**
+	 * Option that records a tax area merge stopped part way: TaxAreaRates::MERGE_RUN_OPTION.
+	 * Named here too, so clearing the rates drops it also on a request served mid-update that
+	 * does not load TaxAreaRates (see has_tax_area_classes()). The run lists rate IDs, and the
+	 * IDs start over after the table is emptied.
+	 */
+	private const TAX_AREA_MERGE_RUN_OPTION = 'wc_connect_tax_area_merge_run';
+
+	/**
 	 * Where typed addresses are matched to their tax area. Built on first use.
 	 *
 	 * @var TaxAreaLookup|null
@@ -1202,11 +1210,14 @@ class WC_Connect_TaxJar_Integration {
 		add_filter( 'woocommerce_matched_rates', array( $this, 'allow_street_address_for_matched_rates' ), 10, 2 );
 		// Rates saved by tax area (off by default, see is_saving_rates_by_tax_area()): an
 		// address the table taxes gets the rows of the tax area it was matched to, and no
-		// other set's rows, also after the filter is turned off.
-		add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
-		add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
-		if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
-			WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+		// other set's rows, also after the filter is turned off. Guarded like the store
+		// address check above: the callback reads these classes for every US address.
+		if ( self::has_tax_area_classes() ) {
+			add_filter( 'woocommerce_find_rates', array( $this, 'add_tax_area_rates' ), 10, 2 );
+			add_filter( 'woocommerce_debug_tools', array( $this, 'add_tax_area_tools' ) );
+			if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+				WP_CLI::add_command( 'wc-services merge-tax-area-rates', array( $this, 'run_tax_area_merge_command' ) );
+			}
 		}
 		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this, 'override_cart_item_tax_rates' ), 10, 3 );
 		add_action( 'woocommerce_checkout_create_order_line_item', array( $this, 'remember_order_item_cart_item_key' ), 10, 2 );
@@ -5709,7 +5720,24 @@ class WC_Connect_TaxJar_Integration {
 		 *
 		 * @param bool $by_tax_area Whether rates are saved by tax area. Default false.
 		 */
-		return true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+		$by_tax_area = true === apply_filters( 'wc_services_save_tax_rates_by_tax_area', false );
+
+		// A request served mid-update may not load the classes that save by tax area: it
+		// saves at the typed address, as with the filter off (see has_tax_area_classes()).
+		return $by_tax_area && self::has_tax_area_classes();
+	}
+
+	/**
+	 * Whether the classes that save and read rates by tax area can be loaded.
+	 *
+	 * Plugin updates are not atomic: a request served mid-update can run this file against
+	 * the previous version's autoloader manifest, which does not know classes that are new
+	 * in this release. Skipping the tax area steps there beats fataling every US lookup.
+	 *
+	 * @return bool
+	 */
+	private static function has_tax_area_classes() {
+		return class_exists( TaxAreaRates::class ) && class_exists( TaxAreaLookup::class );
 	}
 
 	/**
@@ -6888,9 +6916,13 @@ class WC_Connect_TaxJar_Integration {
 		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
 
 		// The addresses matched to the tax areas' sets go with the sets (WOOTAX-314), and
-		// so does a merge stopped part way: its rows are gone.
-		$this->get_tax_area_lookup()->forget_all();
-		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+		// so does a merge stopped part way: its rows are gone. A request served mid-update
+		// may not load the tax area classes (see has_tax_area_classes()): it still drops the
+		// stopped merge, and keeps the matches. A match to a set with no rows changes nothing.
+		if ( self::has_tax_area_classes() ) {
+			$this->get_tax_area_lookup()->forget_all();
+		}
+		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
 		// TRUNCATE fires no tax rate hook: drop the damaged rows notice's stored result and
 		// dismissed rows, so it lists no deleted row.
@@ -7214,7 +7246,9 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$clears_a_set = $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
+		// A request served mid-update may not load the tax area classes (see
+		// has_tax_area_classes()): it keeps the matches, as backup_existing_tax_rates() does.
+		$clears_a_set = self::has_tax_area_classes() && $this->rates_up_to_hold_a_tax_area_set( $max_rate_id );
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk clear of the rates backed up above, as backup_existing_tax_rates() does with TRUNCATE; the taxes cache group is invalidated below.
 		$locations_cleared = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations WHERE tax_rate_id <= %d", $max_rate_id ) );
@@ -7230,7 +7264,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( $clears_a_set ) {
 			$this->get_tax_area_lookup()->forget_all();
 		}
-		delete_option( TaxAreaRates::MERGE_RUN_OPTION );
+		delete_option( self::TAX_AREA_MERGE_RUN_OPTION );
 
 		// DELETE fires no tax rate hook either: drop the damaged rows notice's stored result, so
 		// it lists no deleted row. Dismissed rows can stay, as DELETE does not reuse row IDs.
