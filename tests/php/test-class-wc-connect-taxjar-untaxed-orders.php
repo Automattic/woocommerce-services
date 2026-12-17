@@ -4532,6 +4532,87 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An unpaid order whose address is changed with the order screen's Update while a refund locks it keeps its tax and asks nothing, and is marked; once its only refund is deleted, the order screen shows "Tax not calculated" with the refund tip, and its payment page asks TaxJar once.
+	 */
+	public function test_address_saved_with_update_while_a_refund_locked_the_order_is_looked_up_once_the_refund_is_deleted() {
+		$order = $this->answered_order_waiting_for_payment();
+		$this->refund_some_tax( $order );
+
+		$lookups = $this->lookups;
+		$order   = $this->press_update( wc_get_order( $order->get_id() ), $this->order_screen_form( wc_get_order( $order->get_id() ) ), self::new_postcode_props() );
+
+		$this->assertSame( '80203', $order->get_shipping_postcode(), 'The address was saved' );
+		$this->assertSame( $lookups, $this->lookups, 'Locked by the refund: TaxJar is not asked' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_tax_kept_for_refund' ), 'Marked for the refund' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Locked: no mark shown' );
+
+		$order = $this->delete_the_only_refund( $order );
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$shown = html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES );
+		$this->assertStringContainsString( 'Tax not calculated:', $shown );
+		$this->assertStringContainsString( 'This order was changed while it had a refund, so it kept the tax it was charged', $shown );
+
+		$lookups = $this->lookups;
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'One TaxJar request before the customer pays' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered: the mark goes' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'Answered: the reason goes' );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'Answered: nothing shown' );
+	}
+
+	/**
+	 * @testdox An unpaid order edited while a refund locks it, with a change that its tax is not based on, is not marked: once its only refund is deleted, it shows no mark and its payment page asks nothing.
+	 */
+	public function test_order_edited_while_a_refund_locked_it_with_no_tax_change_is_not_marked() {
+		$order = $this->answered_order_waiting_for_payment();
+		$this->refund_some_tax( $order );
+
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$order   = $this->rest_rename_customer( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $lookups, $this->lookups, 'Locked by the refund: TaxJar is not asked' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'Not marked for the refund' );
+
+		$order = $this->delete_the_only_refund( $order );
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( '', $this->order_totals_after_tax( $order ), 'No mark shown' );
+
+		$this->show_pay_page( $order );
+
+		$this->assertSame( $lookups, $this->lookups, 'Not marked: TaxJar is not asked before the customer pays' );
+		$this->assertEqualsWithDelta( 6.0, (float) $order->get_total_tax(), 0.001, 'The tax it was charged' );
+	}
+
+	/**
+	 * @testdox An order whose lookup got no answer, edited while a refund locks it, keeps only that mark: once its only refund is deleted, the "Tax not calculated" tip says the tax service did not answer.
+	 */
+	public function test_order_marked_in_an_outage_and_edited_while_refunded_keeps_the_outage_tip() {
+		$order = $this->order_placed_during_an_outage( true );
+		$this->refund_some_tax( $order );
+		$this->taxjar = 'answer';
+
+		$this->start_new_request();
+		$order = $this->rest_double_the_line( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'Not marked for the refund' );
+
+		$order = $this->delete_the_only_refund( $order );
+		$this->start_new_request();
+		$shown = html_entity_decode( $this->order_totals_after_tax( wc_get_order( $order->get_id() ) ), ENT_QUOTES );
+		$this->assertStringContainsString( 'did not answer the last tax lookup', $shown );
+		$this->assertStringNotContainsString( 'changed while it had a refund', $shown );
+	}
+
+	/**
 	 * @testdox When the lookup of an order unlocked by deleting its refund gets no answer, the "Tax not calculated" tip says the tax service did not answer.
 	 */
 	public function test_failed_lookup_after_a_deleted_refund_says_the_service_did_not_answer() {
