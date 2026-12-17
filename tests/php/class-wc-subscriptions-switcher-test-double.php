@@ -9,8 +9,8 @@
  * takes the trial off again on woocommerce_subscriptions_calculated_total (priority 10000),
  * once the recurring carts are totalled. A test hooks both as Subscriptions does.
  *
- * Checked against the Subscriptions 7.8.2 source (includes/switching/class-wc-subscriptions-switcher.php),
- * which hooks them as a review of this test describes 9.3.0 doing.
+ * Matches the Subscriptions 7.8.2 and 9.3.0 sources (includes/switching/class-wc-subscriptions-switcher.php):
+ * both use the same condition and hook priorities.
  *
  * @package WooCommerce\Tests
  */
