@@ -89,11 +89,13 @@ final class ProductTaxCodeList {
 	/**
 	 * TaxJar's product tax codes, in upper case.
 	 *
-	 * @return string[]
+	 * @return string[] Empty when neither TaxJar's list nor the shipped copy could be read.
 	 */
 	public function get_codes() {
 		$cached = get_transient( self::TRANSIENT );
-		if ( is_array( $cached ) && array() !== $cached ) {
+		// An empty list counts too: it is what a failed fetch saves when the shipped copy
+		// can't be read, and it must wait for the next try like any other failed fetch.
+		if ( is_array( $cached ) ) {
 			return array_values( array_map( 'strval', $cached ) );
 		}
 

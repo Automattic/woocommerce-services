@@ -422,6 +422,19 @@ class WP_Test_WCServices_Tax_Class_Code_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox When neither TaxJar's list nor the shipped copy can be read, the fetch waits an hour too instead of running on every Tax settings load.
+	 */
+	public function test_an_empty_list_waits_for_the_next_try() {
+		// What a failed fetch saves for an hour when the shipped copy can't be read.
+		set_transient( ProductTaxCodeList::TRANSIENT, array(), ProductTaxCodeList::RETRY_AFTER );
+		$this->add_classes( 'Gadgets 12345' );
+		$this->api_client->expects( $this->never() )->method( 'proxy_request' );
+
+		$this->assertSame( '', $this->render(), 'No list to compare with, so no warning' );
+		$this->assertSame( array(), ( new ProductTaxCodeList( $this->api_client, $this->logger ) )->get_codes() );
+	}
+
+	/**
 	 * Answers that are not a usable list.
 	 *
 	 * @return array
