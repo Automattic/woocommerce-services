@@ -556,7 +556,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * The override filter's third argument holds the address as typed; this is its fourth.
 	 * It is passed this way so calculate_tax() still calls the public method, which
-	 * subclasses can override, with its two arguments.
+	 * subclasses can override, with its two arguments. maybe_override_taxjar_tax() clears it
+	 * before the filter runs, so a direct call from a filter callback uses its own body.
 	 *
 	 * @var array|null
 	 */
@@ -3727,6 +3728,11 @@ class WC_Connect_TaxJar_Integration {
 
 		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
 		$sent_body     = is_array( $this->override_sent_body ) ? $this->override_sent_body : $body;
+
+		// The stashed body belongs to this call only. Clear it before the filter runs, so a
+		// callback that calls this method again directly gets its own body as the fourth
+		// argument. calculate_tax() puts the outer value back once this call returns.
+		$this->override_sent_body = null;
 
 		/**
 		 * Filter the tax rate TaxJar answered for a lookup.
