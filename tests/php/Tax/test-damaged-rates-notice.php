@@ -984,7 +984,7 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The dismiss link dismisses nothing when a row it was shown with was deleted or changed since.
+	 * @testdox The dismiss link dismisses nothing when a row it was shown with was renamed since.
 	 */
 	public function test_dismiss_link_dismisses_nothing_when_a_shown_row_changed() {
 		$first  = $this->add_rate();
@@ -1054,6 +1054,38 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		$this->sut->dismiss();
 
 		WC_Tax::_update_tax_rate( $id, array( 'tax_rate' => '2.5000' ) );
+
+		$this->assertSame( '', $this->render() );
+	}
+
+	/**
+	 * @testdox A dismissed row stays dismissed when only its priority changes, which the notice does not show.
+	 */
+	public function test_dismissed_row_stays_dismissed_when_its_priority_changes() {
+		$id = $this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+
+		WC_Tax::_update_tax_rate( $id, array( 'tax_rate_priority' => 2 ) );
+
+		$this->assertSame( '', $this->render() );
+	}
+
+	/**
+	 * @testdox The dismiss link dismisses every row the notice counts, also those past the first 10.
+	 */
+	public function test_dismiss_link_dismisses_the_rows_past_the_first_ten() {
+		for ( $i = 0; $i < 12; $i++ ) {
+			$this->add_rate();
+		}
+		$this->sut->dismiss();
+		$this->add_rate( array( 'tax_rate_state' => 'OH' ) );
+
+		$html = $this->render();
+		$this->assertStringContainsString( 'And 3 more.', wp_strip_all_tags( $html ) );
+
+		$this->use_dismiss_link( $html );
+		$this->handle_dismiss();
 
 		$this->assertSame( '', $this->render() );
 	}

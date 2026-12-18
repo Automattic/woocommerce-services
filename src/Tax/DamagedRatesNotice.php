@@ -23,8 +23,8 @@
  * The result is stored, and checked again when a rate row changes, when the rate table is
  * emptied, or after a day. The check reads the rate table only: it makes no tax lookups.
  *
- * Dismissing hides the notice for the rows it showed, each known by its ID, name, place,
- * class and priority, so a new row that takes a deleted row's ID is listed.
+ * Dismissing hides the notice for the rows it showed, each known by its ID, name, place and
+ * class, so a new row that takes a deleted row's ID is listed.
  *
  * @internal Not part of the public API; may change without notice.
  *
@@ -324,15 +324,15 @@ final class DamagedRatesNotice {
 	}
 
 	/**
-	 * What a dismissed row is known by: its ID, name, place, class and priority. A new row
-	 * that takes a deleted row's ID differs in at least one of these, unless it is the same
-	 * row again. The rate is left out: the notice does not show it.
+	 * What a dismissed row is known by: its ID, name, place and class, as the notice shows
+	 * them. A new row that takes a deleted row's ID is listed when it differs in one of these.
+	 * The rate and the priority are left out: the notice does not show them.
 	 *
 	 * @param array $row A row from get_damaged_rows().
 	 * @return string
 	 */
 	private static function row_key( array $row ) {
-		return md5( (string) wp_json_encode( array( (int) $row['id'], $row['name'], $row['country'], $row['state'], $row['class'], (int) $row['priority'] ) ) );
+		return md5( (string) wp_json_encode( array( (int) $row['id'], $row['name'], $row['country'], $row['state'], $row['class'] ) ) );
 	}
 
 	/**
