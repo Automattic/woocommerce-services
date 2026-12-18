@@ -7049,7 +7049,9 @@ class WC_Connect_TaxJar_Integration {
 	 * rates must stay.
 	 *
 	 * When the backup cannot be written, the rates are kept, the failure is logged, and the
-	 * backup is tried again an hour later, as for the note's backup.
+	 * backup is tried again an hour later, as for the note's backup. A backup that is written, or
+	 * a table with nothing to back up, drops the note of an earlier failed try, see
+	 * drop_failed_backup_note().
 	 */
 	private function back_up_rates_on_turning_on() {
 		if ( $this->defer_backup_turned_on_before_tos ) {
@@ -7071,9 +7073,32 @@ class WC_Connect_TaxJar_Integration {
 			// to back up.
 			if ( ! $this->backup_existing_tax_rates() && $this->has_tax_rates() ) {
 				$this->note_backup_failed( null );
+			} else {
+				$this->drop_failed_backup_note();
 			}
 		} finally {
 			$this->unlock_backup();
+		}
+	}
+
+	/**
+	 * Drop the note of an earlier failed backup, once turning automated taxes on has backed up the
+	 * rates or found none.
+	 *
+	 * Its retry would clear the rates up to the ID it holds. The TRUNCATE gives those IDs back, so
+	 * it would delete rates added after this backup (WOOTAX-523). A note without that ID stays: a
+	 * request that found this one backing up left it, so the next request backs up what is left.
+	 */
+	private function drop_failed_backup_note() {
+		// This request's options may be older than a note another request wrote.
+		wp_cache_delete( 'alloptions', 'options' );
+		$alloptions = wp_load_alloptions();
+		if ( ! isset( $alloptions[ 'wc_connect_' . self::BACKUP_PENDING_OPTION_NAME ] ) ) {
+			return;
+		}
+
+		if ( is_array( WC_Connect_Options::get_option( self::BACKUP_PENDING_OPTION_NAME, 0 ) ) ) {
+			WC_Connect_Options::delete_option( self::BACKUP_PENDING_OPTION_NAME );
 		}
 	}
 
