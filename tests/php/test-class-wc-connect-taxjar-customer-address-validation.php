@@ -866,6 +866,64 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertSame( $calls[1][0], $calls[1][1], 'the nested lookup, with no check, passes its own body as the fourth argument' );
 	}
 
+	/**
+	 * @testdox A subclass whose maybe_override_taxjar_tax() runs a tax lookup before it calls the parent still gives the outer filter call the body the outer lookup sent (WOOTAX-532).
+	 */
+	public function test_override_filter_subclass_lookup_before_parent_keeps_outer_sent_body() {
+		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
+		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_proxy' ) );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$tracks = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
+
+		$this->integration = new class( $api_client, $logger, 'https://example.com', $tracks ) extends WC_Connect_TaxJar_Integration {
+			/**
+			 * Runs once, before the first call reaches the parent.
+			 *
+			 * @var callable|null
+			 */
+			public $before_parent = null;
+
+			/**
+			 * Run $before_parent, then the parent method.
+			 *
+			 * @param mixed $taxjar_resp_tax TaxJar response tax node.
+			 * @param array $body            Body of the TaxJar request.
+			 * @return mixed
+			 */
+			public function maybe_override_taxjar_tax( $taxjar_resp_tax, $body ) {
+				if ( $this->before_parent ) {
+					$before_parent       = $this->before_parent;
+					$this->before_parent = null;
+					$before_parent();
+				}
+				return parent::maybe_override_taxjar_tax( $taxjar_resp_tax, $body );
+			}
+		};
+		$this->integration->before_parent = function () {
+			add_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+			$this->look_up( array( 'to_zip' => '80202' ) );
+			remove_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+		};
+
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '80202', $calls[0][1]['to_zip'], 'the nested lookup passes its own body' );
+		$this->assertSame( '81323', $calls[1][0]['to_zip'], 'the outer lookup passes the ZIP as typed' );
+		$this->assertSame( '81323-9733', $calls[1][1]['to_zip'], 'the outer lookup still passes the body it sent after the nested lookup' );
+	}
+
 	// -------------------------------------------------------------------------
 	// Orders
 	// -------------------------------------------------------------------------
