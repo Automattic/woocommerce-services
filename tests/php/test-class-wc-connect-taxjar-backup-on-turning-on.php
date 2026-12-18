@@ -1807,8 +1807,8 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 	}
 
 	/**
-	 * Leave the note of a backup that failed an hour ago, then turn core taxes off, so the next
-	 * save of automated taxes counts as turning them on.
+	 * Leave the note of a backup that just failed, then turn core taxes off, so the next save of
+	 * automated taxes counts as turning them on.
 	 *
 	 * @return int Highest rate ID the note holds.
 	 */
@@ -1886,14 +1886,18 @@ class WP_Test_WC_Connect_TaxJar_Backup_On_Turning_On extends WC_REST_Unit_Test_C
 
 		$this->assertSame( 0, $this->count_rates(), 'Precondition: turning on must clear the rates.' );
 		$this->assertCount( 1, $this->backups(), 'Precondition: turning on must back up the rates.' );
-		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The backup must drop the note of the earlier failed try.' );
 
+		// An hour after the failed try, a note left behind is tried again.
+		if ( false !== get_option( self::BACKUP_PENDING ) ) {
+			$this->backup_failed_ago( HOUR_IN_SECONDS + 1 );
+		}
 		update_option( 'woocommerce_calc_taxes', 'yes' );
 		$this->add_rate_with_id( $max_rate_id );
 		$this->init_integration();
 
 		$this->assertSame( 1, $this->count_rates(), 'A rate added after the backup must stay.' );
 		$this->assertCount( 1, $this->backups(), 'Nothing must be backed up again.' );
+		$this->assertFalse( get_option( self::BACKUP_PENDING ), 'The backup must drop the note of the earlier failed try.' );
 	}
 
 	/**
