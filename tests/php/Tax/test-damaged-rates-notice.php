@@ -69,7 +69,7 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		delete_option( DamagedRatesNotice::OPTION_NAME );
 		delete_option( WC_Connect_TaxJar_Integration::OPTION_NAME );
 
-		unset( $_GET['tab'], $_GET['_wpnonce'] );
+		unset( $_GET['tab'], $_GET['_wpnonce'], $_GET['action'], $_GET['shown'] );
 		wp_set_current_user( 0 );
 		set_current_screen( 'front' );
 
@@ -666,6 +666,40 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox When the rate table could not be emptied, the dismissed rows are kept: the rows and their IDs are unchanged.
+	 */
+	public function test_failed_emptying_keeps_the_dismissed_rows() {
+		global $wpdb;
+
+		$this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+
+		// The rate table's TRUNCATE fails, as it does without the DROP privilege. The locations'
+		// runs as DELETE: TRUNCATE commits the test's transaction.
+		$rates_table = $wpdb->prefix . 'woocommerce_tax_rates';
+		add_filter(
+			'query',
+			function ( $query ) use ( $rates_table, $wpdb ) {
+				if ( 'TRUNCATE ' . $rates_table === $query ) {
+					return "SELECT * FROM {$wpdb->prefix}wcs_no_such_table";
+				}
+				return preg_replace( '/^TRUNCATE /', 'DELETE FROM ', $query );
+			}
+		);
+		$suppress = $wpdb->suppress_errors( true );
+		$backups  = $this->backup_files();
+		$this->new_integration()->backup_existing_tax_rates();
+		foreach ( array_diff( $this->backup_files(), $backups ) as $file ) {
+			unlink( $file ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+		}
+		$wpdb->suppress_errors( $suppress );
+
+		$this->assertSame( '1', $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}woocommerce_tax_rates" ), 'Precondition: the rate row must stay.' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$this->assertSame( '', $this->render(), 'The dismissed row stays dismissed.' );
+	}
+
+	/**
 	 * The tax rate backup files on disk.
 	 *
 	 * @return string[]
@@ -869,12 +903,7 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	 */
 	public function test_dismiss_link_needs_its_nonce_and_a_store_manager() {
 		$this->add_rate();
-		add_filter(
-			'wp_redirect',
-			function ( $location ) {
-				throw new RuntimeException( 'redirect:' . $location ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Test only, never shown.
-			}
-		);
+		$this->use_dismiss_link( $this->render() );
 
 		$_GET['_wpnonce'] = 'wrong';
 		$this->handle_dismiss();
@@ -894,11 +923,28 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Set the request's arguments to those of the dismiss link in the notice's HTML.
+	 *
+	 * @param string $html The notice, from render().
+	 */
+	private function use_dismiss_link( $html ) {
+		$this->assertSame( 1, preg_match( '/<a href="([^"]+)"[^>]*class="notice-dismiss"/', $html, $match ), 'The notice must have a dismiss link.' );
+
+		$args = array();
+		parse_str( (string) wp_parse_url( html_entity_decode( $match[1] ), PHP_URL_QUERY ), $args );
+		foreach ( $args as $name => $value ) {
+			$_GET[ $name ] = $value;
+		}
+	}
+
+	/**
 	 * Run the dismiss link's handler and return where it redirects.
 	 *
 	 * @return string
 	 */
 	private function handle_dismiss() {
+		add_filter( 'wp_redirect', array( $this, 'stop_at_redirect' ) );
+
 		try {
 			$this->sut->handle_dismiss();
 		} catch ( RuntimeException $e ) {
@@ -906,6 +952,142 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 		}
 
 		$this->fail( 'The handler did not redirect.' );
+	}
+
+	/**
+	 * Stop the dismiss link's handler where it redirects, before it exits.
+	 *
+	 * @param string $location Where it redirects.
+	 * @throws RuntimeException Always, with the location.
+	 */
+	public function stop_at_redirect( $location ) {
+		throw new RuntimeException( 'redirect:' . $location ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Test only, never shown.
+	}
+
+	/**
+	 * @testdox The dismiss link dismisses nothing when a row was flagged after the page was shown: the notice then lists it.
+	 */
+	public function test_dismiss_link_keeps_a_row_flagged_after_the_page_was_shown() {
+		$this->add_rate();
+		$html  = $this->render();
+		$later = $this->add_rate( array( 'tax_rate_state' => 'OH' ) );
+
+		$this->use_dismiss_link( $html );
+		$this->handle_dismiss();
+
+		$this->assertStringContainsString( 'Rate ID ' . $later . ':', wp_strip_all_tags( $this->render() ), 'A row the merchant was not shown is not dismissed.' );
+
+		$this->use_dismiss_link( $this->render() );
+		$this->handle_dismiss();
+
+		$this->assertSame( '', $this->render(), 'The link on the page as it is now dismisses both rows.' );
+	}
+
+	/**
+	 * @testdox The dismiss link dismisses nothing when a row it was shown with was renamed since.
+	 */
+	public function test_dismiss_link_dismisses_nothing_when_a_shown_row_changed() {
+		$first  = $this->add_rate();
+		$second = $this->add_rate( array( 'tax_rate_state' => 'OH' ) );
+		$html   = $this->render();
+		WC_Tax::_update_tax_rate( $second, array( 'tax_rate_name' => 'FRANKLIN COLUMBUS : Special Tax' ) );
+
+		$this->use_dismiss_link( $html );
+		$this->handle_dismiss();
+
+		$text = wp_strip_all_tags( $this->render() );
+		$this->assertStringContainsString( 'Rate ID ' . $first . ':', $text );
+		$this->assertStringContainsString( 'Rate ID ' . $second . ': FRANKLIN COLUMBUS : Special Tax', $text );
+	}
+
+	/**
+	 * @testdox A dismiss link without the rows the notice showed dismisses nothing: it cannot tell which rows the store manager saw.
+	 */
+	public function test_dismiss_link_without_the_shown_rows_dismisses_nothing() {
+		$this->add_rate();
+		$this->use_dismiss_link( $this->render() );
+		unset( $_GET[ DamagedRatesNotice::SHOWN_ARG ] );
+
+		$this->handle_dismiss();
+
+		$this->assertNotSame( '', $this->render() );
+	}
+
+	/**
+	 * @testdox A new row that takes a dismissed row's ID is listed: MySQL before 8.0 can reuse a deleted row's ID after a restart.
+	 */
+	public function test_new_row_with_a_dismissed_rows_id_is_listed() {
+		global $wpdb;
+
+		$id = $this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+		WC_Tax::_delete_tax_rate( $id );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->insert(
+			"{$wpdb->prefix}woocommerce_tax_rates",
+			array(
+				'tax_rate_id'       => $id,
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'OH',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'FRANKLIN COLUMBUS : Special Tax',
+				'tax_rate_priority' => 3,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => '',
+			)
+		);
+		$this->sut->forget(); // A raw insert fires no tax rate hook.
+
+		$this->assertStringContainsString( 'Rate ID ' . $id . ': FRANKLIN COLUMBUS : Special Tax', wp_strip_all_tags( $this->render() ) );
+	}
+
+	/**
+	 * @testdox A dismissed row stays dismissed when only its rate changes, which the notice does not show.
+	 */
+	public function test_dismissed_row_stays_dismissed_when_its_rate_changes() {
+		$id = $this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+
+		WC_Tax::_update_tax_rate( $id, array( 'tax_rate' => '2.5000' ) );
+
+		$this->assertSame( '', $this->render() );
+	}
+
+	/**
+	 * @testdox A dismissed row stays dismissed when only its priority changes, which the notice does not show.
+	 */
+	public function test_dismissed_row_stays_dismissed_when_its_priority_changes() {
+		$id = $this->add_rate();
+		$this->assertNotSame( '', $this->render() );
+		$this->sut->dismiss();
+
+		WC_Tax::_update_tax_rate( $id, array( 'tax_rate_priority' => 2 ) );
+
+		$this->assertSame( '', $this->render() );
+	}
+
+	/**
+	 * @testdox The dismiss link dismisses every row the notice counts, also those past the first 10.
+	 */
+	public function test_dismiss_link_dismisses_the_rows_past_the_first_ten() {
+		for ( $i = 0; $i < 12; $i++ ) {
+			$this->add_rate();
+		}
+		$this->sut->dismiss();
+		$this->add_rate( array( 'tax_rate_state' => 'OH' ) );
+
+		$html = $this->render();
+		$this->assertStringContainsString( 'And 3 more.', wp_strip_all_tags( $html ) );
+
+		$this->use_dismiss_link( $html );
+		$this->handle_dismiss();
+
+		$this->assertSame( '', $this->render() );
 	}
 
 	/**
