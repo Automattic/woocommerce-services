@@ -1001,6 +1001,19 @@ class WP_Test_WCServices_Tax_Damaged_Rates_Notice extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A dismiss link without the rows the notice showed dismisses nothing: it cannot tell which rows the store manager saw.
+	 */
+	public function test_dismiss_link_without_the_shown_rows_dismisses_nothing() {
+		$this->add_rate();
+		$this->use_dismiss_link( $this->render() );
+		unset( $_GET[ DamagedRatesNotice::SHOWN_ARG ] );
+
+		$this->handle_dismiss();
+
+		$this->assertNotSame( '', $this->render() );
+	}
+
+	/**
 	 * @testdox A new row that takes a dismissed row's ID is listed: MySQL before 8.0 can reuse a deleted row's ID after a restart.
 	 */
 	public function test_new_row_with_a_dismissed_rows_id_is_listed() {
