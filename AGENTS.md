@@ -126,8 +126,7 @@ The test-env scripts (`tests/bin/*.sh`) and hook helpers (`bin/*.sh`) run on Lin
 
 We solve each problem at the right layer of the stack, working upstream: extension or service, then WooCommerce core, then WordPress core. An extension that needs a workaround is a WooCommerce core gap.
 
-- Before working around WooCommerce or WordPress behavior (overriding a core template, re-implementing a core function, undoing core output through hooks or JS), check whether the fix belongs upstream. If it does, say so in the PR description and link the upstream issue or PR; open one if none exists.
-- Fixing upstream means a PR to `woocommerce/woocommerce` or WordPress core, never editing core or `vendor/` files in place.
+- Before working around WooCommerce or WordPress behavior (overriding a core template, re-implementing a core function, undoing core output through hooks or JS), check whether the fix belongs upstream. If it does, say so in the PR description and link the upstream issue or PR; if none exists, open one on `woocommerce/woocommerce` or WordPress core.
 - Ship a workaround here only when merchants cannot wait for the upstream release. Keep it small and guarded, and leave a comment next to it that links the upstream issue and states when it can be removed (for example, the minimum WooCommerce version that includes the fix).
 
 ## Backward Compatibility
