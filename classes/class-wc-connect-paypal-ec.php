@@ -103,8 +103,8 @@ if ( ! class_exists( 'WC_Connect_PayPal_EC' ) ) {
 
 					add_filter( 'wc_services_pointer_post.php', array( $this, 'register_refund_pointer' ) );
 				}
-				add_filter( 'pre_option_wc_gateway_ppce_prompt_to_connect', '__return_empty_string' );
 				// Disable default PPEC notice.
+				add_filter( 'pre_option_wc_gateway_ppce_prompt_to_connect', '__return_empty_string' );
 			}
 		}
 

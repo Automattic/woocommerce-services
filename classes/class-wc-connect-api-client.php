@@ -537,8 +537,8 @@ if ( ! class_exists( 'WC_Connect_API_Client' ) ) {
 			$args['headers']['Authorization']  = $authorization;
 			$args['headers']['X-Woo-Settings'] = $this->get_request_additional_header();
 
-			$http_timeout = 60;
 			// 1 minute.
+			$http_timeout = 60;
 
 			if ( function_exists( 'wc_set_time_limit' ) ) {
 				wc_set_time_limit( $http_timeout + 10 );

@@ -167,11 +167,11 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 		 * @return array The origin address fields.
 		 */
 		public function get_origin_address() {
-			$wc_address_fields            = array();
-			$wc_address_fields['company'] = html_entity_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+			$wc_address_fields = array();
 			// HTML entities may be saved in the option.
-			$wc_address_fields['name']  = wp_get_current_user()->display_name;
-			$wc_address_fields['phone'] = '';
+			$wc_address_fields['company'] = html_entity_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+			$wc_address_fields['name']    = wp_get_current_user()->display_name;
+			$wc_address_fields['phone']   = '';
 
 			$wc_countries = WC()->countries;
 			// WC 3.2 introduces ability to configure a full address in the settings.
@@ -193,10 +193,10 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 				$wc_address_fields['postcode']  = '';
 			}
 
-			$stored_address_fields    = WC_Connect_Options::get_option( 'origin_address', array() );
-			$merged_fields            = is_array( $stored_address_fields ) ? array_merge( $wc_address_fields, $stored_address_fields ) : $wc_address_fields;
-			$merged_fields['company'] = html_entity_decode( $merged_fields['company'], ENT_QUOTES );
+			$stored_address_fields = WC_Connect_Options::get_option( 'origin_address', array() );
+			$merged_fields         = is_array( $stored_address_fields ) ? array_merge( $wc_address_fields, $stored_address_fields ) : $wc_address_fields;
 			// Decode again for any existing stores that had some html entities saved in the option.
+			$merged_fields['company'] = html_entity_decode( $merged_fields['company'], ENT_QUOTES );
 			return $merged_fields;
 		}
 

@@ -74,8 +74,8 @@ if ( ! class_exists( 'WC_Connect_API_Client_Live' ) ) {
 				return $headers;
 			}
 
+			// 1 minute.
 			$http_timeout = 60;
-			// 1 minute
 			if ( function_exists( 'wc_set_time_limit' ) ) {
 				wc_set_time_limit( $http_timeout + 10 );
 			}

@@ -1375,15 +1375,15 @@ class WC_Connect_TaxJar_Integration {
 			) : array( $desctructive_action_notice, $desctructive_backup_notice, $tax_nexus_notice )
 		);
 		$automated_taxes             = array(
-			'title'                    => __( 'Automated taxes', 'woocommerce-services' ),
-			'id'                       => self::OPTION_NAME,
+			'title'    => __( 'Automated taxes', 'woocommerce-services' ),
 			// TODO: save in `wc_connect_options`?
-							'desc_tip' => $this->get_tax_tooltip(),
-			'desc'                     => $automated_taxes_description,
-			'default'                  => 'no',
-			'type'                     => 'select',
-			'class'                    => 'wc-enhanced-select',
-			'options'                  => array(
+			'id'       => self::OPTION_NAME,
+			'desc_tip' => $this->get_tax_tooltip(),
+			'desc'     => $automated_taxes_description,
+			'default'  => 'no',
+			'type'     => 'select',
+			'class'    => 'wc-enhanced-select',
+			'options'  => array(
 				'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
 				'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
 			),
@@ -1874,11 +1874,11 @@ class WC_Connect_TaxJar_Integration {
 				// line as exempt too. Its own answer's 0% rates keep the renewal untaxed.
 				if ( empty( $wc_cart_object->recurring_cart_key ) && null !== $line_item_key && isset( $taxes['line_items'][ $line_item_key ] ) && ! $taxes['line_items'][ $line_item_key ]->combined_tax_rate ) {
 					if ( method_exists( $product, 'set_tax_status' ) ) {
-						$product->set_tax_status( 'none' );
 						// Woo 3.0+.
+						$product->set_tax_status( 'none' );
 					} else {
-						$product->tax_status = 'none';
 						// Woo 2.6.
+						$product->tax_status = 'none';
 					}
 				}
 			}
@@ -2081,11 +2081,11 @@ class WC_Connect_TaxJar_Integration {
 
 		$line_items = $this->get_backend_line_items( $order );
 		if ( method_exists( $order, 'get_shipping_total' ) ) {
-			$shipping = $order->get_shipping_total();
 			// Woo 3.0+.
+			$shipping = $order->get_shipping_total();
 		} else {
-			$shipping = $order->get_total_shipping();
 			// Woo 2.6.
+			$shipping = $order->get_total_shipping();
 		}
 		$unanswered_before       = $this->unanswered_lookups;
 		$this->tax_address_order = $order instanceof WC_Order ? $order : null;
