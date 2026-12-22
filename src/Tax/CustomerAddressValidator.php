@@ -421,7 +421,7 @@ final class CustomerAddressValidator {
 			);
 		} finally {
 			remove_filter( 'http_request_args', $limit_timeout, PHP_INT_MAX );
-		}
+		}//end try
 	}
 
 	/**

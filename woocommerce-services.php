@@ -1359,6 +1359,12 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $tax_settings;
 		}
 
+		/**
+		 * Gets the default values from a service schema, nested objects included.
+		 *
+		 * @param object $schema Service schema, or one of its object properties.
+		 * @return array Default values by property ID. Empty when the schema has no properties.
+		 */
 		public function get_service_schema_defaults( $schema ) {
 			$defaults = array();
 

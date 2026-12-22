@@ -1129,7 +1129,7 @@ class WC_Connect_TaxJar_Integration {
 			( new DamagedRatesNotice( $automated_taxes_on ) )->init();
 		}
 
-		// Bow out if we're not wanted
+		// Bow out if we're not wanted.
 		if ( ! $automated_taxes_on ) {
 			return;
 		}
@@ -2211,7 +2211,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$moves[ (int) $item_id ] = $tax_class;
-		}
+		}//end foreach
 
 		return $moves;
 	}
@@ -2272,7 +2272,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 		} elseif ( null !== $this->get_order_item_tax_class_origin( $item ) ) {
 			return;
-		}
+		}//end if
 
 		$product = $item->get_product();
 		if ( ! $product instanceof WC_Product ) {
@@ -2362,7 +2362,7 @@ class WC_Connect_TaxJar_Integration {
 				$this->get_tax_class_label( $from ),
 				$this->get_tax_class_label( $tax_class )
 			);
-		}
+		}//end foreach
 
 		if ( $notes ) {
 			$this->recalculate_tax_class_notes[ $order_id ] = $notes;
@@ -4562,7 +4562,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( null !== $this->tax_area_lookup ) {
 				$this->tax_area_lookup->unlock();
 			}
-		}
+		}//end if
 
 		return $taxes;
 	}
@@ -4906,7 +4906,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( empty( $written[ $tax_class ]['priorities'] ) ) {
 				unset( $written[ $tax_class ] );
 			}
-		}
+		}//end foreach
 
 		return $written;
 	}
@@ -6137,7 +6137,7 @@ class WC_Connect_TaxJar_Integration {
 			return $rates;
 		} finally {
 			$this->adding_tax_area_rates = false;
-		}
+		}//end try
 	}
 
 	/**
@@ -6423,7 +6423,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			wp_cache_set( $cache_key, $sets, 'taxes' );
-		}
+		}//end if
 
 		return $sets;
 	}
@@ -6700,7 +6700,7 @@ class WC_Connect_TaxJar_Integration {
 
 			WC_Tax::_update_tax_rate_postcodes( $shadow_id, $locations['postcode'] );
 			WC_Tax::_update_tax_rate_cities( $shadow_id, $locations['city'] );
-		}
+		}//end foreach
 
 		return $added;
 	}
@@ -7049,7 +7049,7 @@ class WC_Connect_TaxJar_Integration {
 
 		global $wpdb;
 
-		// Delete all tax rates
+		// Delete all tax rates.
 		$rates_cleared     = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rates' );
 		$locations_cleared = $wpdb->query( 'TRUNCATE ' . $wpdb->prefix . 'woocommerce_tax_rate_locations' );
 		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
@@ -11093,11 +11093,11 @@ class WC_Connect_TaxJar_Integration {
 				return;
 			} elseif ( ! $this->keeps_answered_no_tax( $order, (array) $snapshot ) ) {
 				$untaxed = ! $this->untaxed_order_is_noted( $order );
-			}
+			}//end if
 			if ( $untaxed ) {
 				$notes[] = $this->get_untaxed_order_note();
 			}
-		}
+		}//end if
 
 		if ( $notes ) {
 			$this->add_order_tax_note( $order, implode( ' ', $notes ) );

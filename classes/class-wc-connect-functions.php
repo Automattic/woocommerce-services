@@ -167,7 +167,7 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 		public static function backup_existing_tax_rates() {
 			global $wpdb;
 
-			// Export Tax Rates
+			// Export Tax Rates.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Full dump of WooCommerce's tax rate table for the CSV backup taken right before a tool (the CA rate deletion, the tax area merge) deletes rows; core exposes no reader for the whole table, and a cached copy would defeat the point of backing up the current contents.
 			$rates = $wpdb->get_results( "SELECT * FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_order, tax_rate_id" );
 
