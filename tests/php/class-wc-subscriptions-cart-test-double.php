@@ -4,7 +4,7 @@
  *
  * Subscriptions is not installed in the test environment. This double copies only the
  * behaviour get_line_items() depends on, and prices a line as before unless a test turns
- * on the synchroniser double's free trial.
+ * on a free trial of the synchroniser or switcher double.
  *
  * @package WooCommerce\Tests
  */
@@ -39,8 +39,9 @@ if ( ! class_exists( 'WC_Subscriptions_Cart' ) ) {
 		}
 
 		/**
-		 * The price of the first payment: the sign-up fee with the free trial on, the
-		 * price plus the sign-up fee otherwise.
+		 * The price of the first payment: the sign-up fee with a free trial on (the
+		 * synchroniser double's, or the switcher double's when a test loads it), the price
+		 * plus the sign-up fee otherwise.
 		 *
 		 * @param mixed      $price   Product price.
 		 * @param WC_Product $product Product.
@@ -50,7 +51,7 @@ if ( ! class_exists( 'WC_Subscriptions_Cart' ) ) {
 			if ( 'none' !== self::$calculation_type ) {
 				return $price;
 			}
-			if ( WC_Subscriptions_Synchroniser::$free_trial ) {
+			if ( WC_Subscriptions_Synchroniser::$free_trial || ( class_exists( 'WC_Subscriptions_Switcher', false ) && WC_Subscriptions_Switcher::$free_trial ) ) {
 				return self::$sign_up_fee;
 			}
 			if ( 0.0 === (float) self::$sign_up_fee ) {

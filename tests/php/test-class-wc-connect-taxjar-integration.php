@@ -175,6 +175,68 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Test that init() wires up the tax area callbacks, and that a US rate table read still works (WOOTAX-520).
+	 *
+	 * They sit behind a class_exists() guard against requests served mid-update, like the
+	 * store address verifier above, so this pins that the guard resolves true in a complete
+	 * install: the callback that keeps a tax area set's rows off other addresses must stay
+	 * hooked also with the filter off.
+	 */
+	public function test_tax_area_callbacks_registered_after_init() {
+		// Arrange: enable automated taxes option so init() does not bail early. The tax area filter stays off.
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+
+		// Act.
+		$this->integration->init();
+		$rates = WC_Tax::find_rates(
+			array(
+				'country'   => 'US',
+				'state'     => 'CO',
+				'postcode'  => '81323',
+				'city'      => 'Dolores',
+				'tax_class' => '',
+			)
+		);
+
+		// Assert.
+		$this->assertSame(
+			10,
+			has_filter( 'woocommerce_find_rates', array( $this->integration, 'add_tax_area_rates' ) ),
+			'init() should hook the tax area rate table callback, also with the filter off'
+		);
+		$this->assertSame(
+			10,
+			has_filter( 'woocommerce_debug_tools', array( $this->integration, 'add_tax_area_tools' ) ),
+			'init() should hook the tax area merge tools'
+		);
+		$this->assertSame( array(), $rates, 'a US address with no saved rates should match none' );
+
+		// Clean up.
+		remove_filter( 'woocommerce_find_rates', array( $this->integration, 'add_tax_area_rates' ), 10 );
+		remove_filter( 'woocommerce_debug_tools', array( $this->integration, 'add_tax_area_tools' ) );
+	}
+
+	/**
+	 * Test that the filter alone decides whether rates are saved by tax area in a complete install (WOOTAX-520).
+	 *
+	 * The check also needs the tax area classes, against requests served mid-update; that
+	 * guard must not turn a store's opt-in off when the classes load.
+	 */
+	public function test_saving_rates_by_tax_area_follows_the_filter_when_its_classes_load() {
+		$method = new ReflectionMethod( WC_Connect_TaxJar_Integration::class, 'is_saving_rates_by_tax_area' );
+		$method->setAccessible( true );
+
+		$this->assertFalse( $method->invoke( $this->integration ), 'off by default' );
+
+		add_filter( 'wc_services_save_tax_rates_by_tax_area', '__return_true' );
+		$on = $method->invoke( $this->integration );
+		remove_filter( 'wc_services_save_tax_rates_by_tax_area', '__return_true' );
+
+		$this->assertTrue( $on, 'on when the filter returns true and the classes load' );
+	}
+
+	/**
 	 * init() no longer hooks the deprecated override_woocommerce_tax_rates() on
 	 * woocommerce_calc_tax, while it still registers the tax hooks next to it.
 	 */
@@ -2613,6 +2675,28 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 		$this->assertSame( 0.0, $line_item->country_tax_rate );
 		$this->assertSame( 0.0, $line_item->country_tax_collectable );
 		$this->assertSame( 0.0, $line_item->tax_collectable );
+	}
+
+	/**
+	 * A third-party call to the public maybe_override_taxjar_tax() with two arguments
+	 * gives the filter that body as both its third and fourth argument (WOOTAX-515).
+	 */
+	public function test_maybe_override_taxjar_tax_passes_body_as_sent_body() {
+		$calls = array();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( &$calls ) {
+				$calls[] = array( $body, $sent_body );
+				return $rate;
+			},
+			10,
+			4
+		);
+
+		$body = array( 'to_zip' => '81323' );
+		$this->integration->maybe_override_taxjar_tax( $this->build_taxjar_tax_response(), $body );
+
+		$this->assertSame( array( array( $body, $body ) ), $calls );
 	}
 
 	/**
@@ -5641,7 +5725,11 @@ class WP_Test_WC_Connect_TaxJar_Integration extends WC_Unit_Test_Case {
 			'to_zip'       => '49841',
 			'to_city'      => 'Gwinn',
 		);
-		$row_id   = (int) $this->integration->create_or_update_tax_rate( $location, 6.0, '', 0, 4, 'MI STATE TAX' );
+
+		// A row saved since the update: the first lookup after it records the rows saved
+		// before (see WP_Test_WC_Connect_TaxJar_Rate_Row_Names::test_rows_saved_before_the_update_get_the_old_rule_once()).
+		$this->invoke_protected_method( 'get_old_rule_rows', array() );
+		$row_id = (int) $this->integration->create_or_update_tax_rate( $location, 6.0, '', 0, 4, 'MI STATE TAX' );
 
 		$this->assertSame(
 			array(

@@ -828,8 +828,7 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 	}
 
 	/**
-	 * Through the route, whichever of WooCommerce or the guard refuses it, a variant
-	 * spelling leaves the terms and the opt-in unchanged.
+	 * Through the route, our guard refuses variant spellings before anything is written.
 	 *
 	 * @dataProvider provide_option_name_variants
 	 *
@@ -837,15 +836,14 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 	 * @param string $opt_in_name  Spelling of woocommerce_setup_jetpack_opted_in.
 	 */
 	public function test_option_name_variant_through_route_changes_nothing( $options_name, $opt_in_name ) {
-		// WooCommerce reports a name it does not allow-list as a deprecated use of the route.
-		$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		$this->allow_unknown_options_for_administrators();
 		wp_set_current_user( $this->other_admin );
 
 		$options_response = $this->send( array( $options_name => array( 'tos_accepted' => true ) ) );
 		$opt_in_response  = $this->send( array( $opt_in_name => true ) );
 
-		$this->assertSame( 403, $options_response->get_status() );
-		$this->assertSame( 403, $opt_in_response->get_status() );
+		$this->assert_refused( $options_response );
+		$this->assert_refused( $opt_in_response );
 		$this->assertFalse( $this->tos_accepted() );
 		$this->assertFalse( get_option( 'woocommerce_setup_jetpack_opted_in' ) );
 	}
@@ -879,12 +877,12 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 	}
 
 	/**
-	 * A name that only contains one of the two names is not mistaken for it.
+	 * An unknown name is refused even when it only contains a guarded name.
 	 */
-	public function test_unrelated_option_name_not_refused() {
+	public function test_unknown_option_name_refused() {
 		wp_set_current_user( $this->shop_manager );
 
-		$this->assertNull( $this->run_guard( array( 'wc_connect_options_backup' => array( 'tos_accepted' => true ) ) ) );
+		$this->assertWPError( $this->run_guard( array( 'wc_connect_options_backup' => array( 'tos_accepted' => true ) ) ) );
 	}
 
 	/**
@@ -1067,5 +1065,332 @@ class WP_Test_WC_Connect_Nux_Core_Options extends WC_REST_Unit_Test_Case {
 		);
 
 		$this->assertNull( $result );
+	}
+
+	/**
+	 * Legacy standalone options that WC_Connect_Options migrates into wc_connect_options,
+	 * under their own and variant spellings.
+	 *
+	 * @return array
+	 */
+	public function provide_legacy_grouped_option_names() {
+		return array(
+			'terms acceptance'          => array( 'wc_connect_tos_accepted', true ),
+			'after-connection banner'   => array( 'wc_connect_should_display_nux_after_jp_cxn_banner', true ),
+			'store GUID'                => array( 'wc_connect_store_guid', 'attacker-guid' ),
+			'upper case'                => array( 'WC_CONNECT_TOS_ACCEPTED', true ),
+			'surrounded by white space' => array( ' wc_connect_tos_accepted ', true ),
+		);
+	}
+
+	/**
+	 * A non-owner cannot write a legacy wc_connect_<key> option, which the next read of that
+	 * key copies into wc_connect_options (WOOTAX-451).
+	 *
+	 * @dataProvider provide_legacy_grouped_option_names
+	 *
+	 * @param string $name  Option name as sent.
+	 * @param mixed  $value Value to write.
+	 */
+	public function test_non_owner_cannot_write_legacy_grouped_option( $name, $value ) {
+		wp_set_current_user( $this->other_admin );
+
+		$refused = $this->run_guard( array( $name => $value ) );
+
+		$this->assertWPError( $refused );
+		$this->assertSame( 'wc_connect_tos_owner_only', $refused->get_error_code() );
+	}
+
+	/**
+	 * The two legacy writes that can accept terms after a subsequent read or page load.
+	 *
+	 * @return array
+	 */
+	public function provide_legacy_acceptance_options() {
+		return array(
+			'terms'  => array( 'wc_connect_tos_accepted' ),
+			'banner' => array( 'wc_connect_should_display_nux_after_jp_cxn_banner' ),
+		);
+	}
+
+	/**
+	 * Neither legacy write may accept terms on the owner's next admin page.
+	 * Use the native fallback on 11.1.0; newer versions need the permissions filter
+	 * to reach our guard rather than stop at WooCommerce's own permission check.
+	 *
+	 * @dataProvider provide_legacy_acceptance_options
+	 * @param string $name Legacy option name.
+	 */
+	public function test_legacy_option_through_route_does_not_accept_tos( $name ) {
+		if ( version_compare( WC_VERSION, '11.1.0', '>' ) ) {
+			$this->allow_unknown_options_for_administrators();
+		} else {
+			$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		}
+		delete_option( 'wc_connect_options' );
+		wp_set_current_user( $this->other_admin );
+
+		$response = $this->send( array( $name => true ) );
+		$this->render_owner_banners();
+
+		$this->assertFalse( $this->tos_accepted() );
+		$this->assert_refused( $response );
+		$this->assertFalse( get_option( $name ) );
+	}
+
+	/**
+	 * The owner may write a legacy option, as may anyone in offline mode.
+	 */
+	public function test_owner_and_offline_mode_can_write_legacy_grouped_option() {
+		wp_set_current_user( $this->owner );
+		$this->assertNull( $this->run_guard( array( 'wc_connect_tos_accepted' => true ) ) );
+
+		WCS_Test_Jetpack_Connection::set_offline( true );
+		wp_set_current_user( $this->shop_manager );
+		$this->assertNull( $this->run_guard( array( 'wc_connect_tos_accepted' => true ) ) );
+	}
+
+	/**
+	 * The allow-list refuses even unchanged or falsy legacy writes by non-owners.
+	 */
+	public function test_non_owner_identical_legacy_write_refused() {
+		update_option( 'wc_connect_store_guid', 'original-guid' );
+		wp_set_current_user( $this->other_admin );
+
+		$this->assertWPError( $this->run_guard( array( 'wc_connect_store_guid' => 'original-guid' ) ) );
+		$this->assertWPError( $this->run_guard( array( 'wc_connect_tos_accepted' => false ) ) );
+
+		delete_option( 'wc_connect_store_guid' );
+	}
+
+	/**
+	 * Unknown names are refused even when they are not legacy grouped options.
+	 */
+	public function test_non_migrated_wc_connect_option_names_refused() {
+		wp_set_current_user( $this->other_admin );
+
+		$this->assertWPError( $this->run_guard( array( 'wc_connect_tos_accepted_backup' => true ) ) );
+		$this->assertWPError( $this->run_guard( array( 'wc_connect_services' => array( 'a' => 1 ) ) ) );
+	}
+
+	/**
+	 * Recreate the administrator fallback in WooCommerce 11.1.0 through the real route.
+	 * The default permissions remain intact for other roles and known option names.
+	 */
+	private function allow_unknown_options_for_administrators() {
+		$this->setExpectedDeprecated( 'woocommerce_rest_api_option_permissions' );
+		add_filter(
+			'woocommerce_rest_api_option_permissions',
+			function ( $permissions, $request ) {
+				foreach ( (array) $request->get_json_params() as $name => $value ) {
+					if ( ! isset( $permissions[ $name ] ) ) {
+						$permissions[ $name ] = current_user_can( 'manage_options' );
+					}
+				}
+				return $permissions;
+			},
+			10,
+			2
+		);
+	}
+
+	/**
+	 * A non-owner cannot enable offline mode, accept terms, then hide the mode change.
+	 */
+	public function test_non_owner_cannot_accept_tos_by_toggling_offline_mode() {
+		$this->allow_unknown_options_for_administrators();
+		wp_set_current_user( $this->other_admin );
+		delete_option( 'wc_connect_options' );
+
+		$enable = $this->send( array( 'jetpack_offline_mode' => '1' ) );
+		WCS_Test_Jetpack_Connection::reset_caches();
+		$accept = $this->send( array( 'wc_connect_tos_accepted' => true ) );
+		$this->send( array( 'jetpack_offline_mode' => '' ) );
+		WCS_Test_Jetpack_Connection::reset_caches();
+
+		$this->assertFalse( $this->tos_accepted() );
+		$this->assertFalse( WC_Connect_Jetpack::is_offline_mode() );
+		$this->assert_refused( $enable );
+		$this->assert_refused( $accept );
+	}
+
+	/**
+	 * A non-owner cannot forge a local owner token, accept terms, then restore the owner.
+	 */
+	public function test_non_owner_cannot_accept_tos_by_replacing_connection_owner() {
+		$this->allow_unknown_options_for_administrators();
+		wp_set_current_user( $this->other_admin );
+		$original_private                             = get_option( 'jetpack_private_options' );
+		$original_options                             = get_option( 'jetpack_options' );
+		$private                                      = $original_private;
+		$options                                      = $original_options;
+		$private['user_tokens'][ $this->other_admin ] = 'a.b.' . $this->other_admin;
+		$options['master_user']                       = $this->other_admin;
+
+		$token = $this->send( array( 'jetpack_private_options' => $private ) );
+		$owner = $this->send( array( 'jetpack_options' => $options ) );
+		WCS_Test_Jetpack_Connection::reset_caches();
+		$accept = $this->send( array( 'wc_connect_options' => array( 'tos_accepted' => true ) ) );
+		$this->send(
+			array(
+				'jetpack_options'         => $original_options,
+				'jetpack_private_options' => $original_private,
+			)
+		);
+		WCS_Test_Jetpack_Connection::reset_caches();
+
+		$this->assertFalse( $this->tos_accepted() );
+		$this->assertSame( $original_options, get_option( 'jetpack_options' ) );
+		$this->assertSame( $original_private, get_option( 'jetpack_private_options' ) );
+		$this->assertFalse( WC_Connect_Jetpack::is_current_user_connection_owner() );
+		$this->assert_refused( $token );
+		$this->assert_refused( $owner );
+		$this->assert_refused( $accept );
+	}
+
+	/**
+	 * A mixed request cannot change either a safe option or the authorization state.
+	 */
+	public function test_unknown_option_in_mixed_request_writes_nothing() {
+		$this->allow_unknown_options_for_administrators();
+		wp_set_current_user( $this->other_admin );
+		update_option( 'woocommerce_default_country', 'US:CA' );
+
+		$response = $this->send(
+			array(
+				'woocommerce_default_country' => 'GB',
+				'jetpack_offline_mode'        => '1',
+			)
+		);
+
+		$this->assert_refused( $response );
+		$this->assertSame( 'US:CA', get_option( 'woocommerce_default_country' ) );
+		WCS_Test_Jetpack_Connection::reset_caches();
+		$this->assertFalse( WC_Connect_Jetpack::is_offline_mode() );
+	}
+
+	/**
+	 * Existing authority still permits unknown options if WooCommerce permits them.
+	 */
+	public function test_owner_and_offline_admin_can_write_unknown_option_through_route() {
+		$this->allow_unknown_options_for_administrators();
+		wp_set_current_user( $this->owner );
+		$this->assertSame( 200, $this->send( array( 'wc_connect_store_guid' => 'owner-guid' ) )->get_status() );
+		$this->assertSame( 'owner-guid', get_option( 'wc_connect_store_guid' ) );
+
+		WCS_Test_Jetpack_Connection::set_offline( true );
+		wp_set_current_user( $this->other_admin );
+		$this->assertSame( 200, $this->send( array( 'wc_connect_store_guid' => 'offline-guid' ) )->get_status() );
+		$this->assertSame( 'offline-guid', get_option( 'wc_connect_store_guid' ) );
+		delete_option( 'wc_connect_store_guid' );
+	}
+
+	/**
+	 * Names outside WooCommerce's defaults, including authorization state and aliases.
+	 *
+	 * @return array
+	 */
+	public function provide_unknown_option_names() {
+		return array(
+			'legacy terms'     => array( 'wc_connect_tos_accepted', true ),
+			'legacy banner'    => array( 'wc_connect_should_display_nux_after_jp_cxn_banner', true ),
+			'offline mode'     => array( 'jetpack_offline_mode', '1' ),
+			'owner'            => array( 'jetpack_options', array( 'master_user' => 999 ) ),
+			'tokens'           => array( 'jetpack_private_options', array( 'user_tokens' => array( 999 => 'a.b.999' ) ) ),
+			'case alias'       => array( 'JETPACK_OFFLINE_MODE', '1' ),
+			'whitespace alias' => array( ' jetpack_offline_mode ', '1' ),
+			'accent alias'     => array( 'jetpack_offline_möde', '1' ),
+		);
+	}
+
+	/**
+	 * On old WooCommerce, test its real administrator fallback without a permissions filter.
+	 *
+	 * @dataProvider provide_unknown_option_names
+	 *
+	 * @param string $name  Option name.
+	 * @param mixed  $value Requested value.
+	 */
+	public function test_unknown_option_through_native_legacy_route( $name, $value ) {
+		if ( version_compare( WC_VERSION, '11.1.0', '>' ) || 'production' !== wp_get_environment_type() ) {
+			$this->markTestSkipped( 'Requires the production administrator fallback in WooCommerce 11.1.0 or older.' );
+		}
+		$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		wp_set_current_user( $this->other_admin );
+		$before = get_option( $name );
+
+		$this->assert_refused( $this->send( array( $name => $value ) ) );
+		$this->assertSame( $before, get_option( $name ) );
+		$this->assertFalse( $this->tos_accepted() );
+	}
+
+	/**
+	 * Setup dismissals must work for both non-owners and stores without an owner.
+	 *
+	 * @return array
+	 */
+	public function provide_setup_dismissals() {
+		return array(
+			'mobile app, connected'    => array( 'woocommerce_admin_dismissed_mobile_app_modal', true ),
+			'marketplace, connected'   => array( 'woocommerce_admin_dismissed_in_app_marketplace_tour', true ),
+			'mobile app, unconnected'  => array( 'woocommerce_admin_dismissed_mobile_app_modal', false ),
+			'marketplace, unconnected' => array( 'woocommerce_admin_dismissed_in_app_marketplace_tour', false ),
+		);
+	}
+
+	/**
+	 * Preserve the setup task writes omitted from WooCommerce 11.1.0's default list.
+	 *
+	 * @dataProvider provide_setup_dismissals
+	 * @param string $name Option name.
+	 * @param bool   $connected Whether the store has a connection owner.
+	 */
+	public function test_setup_dismissal_through_route( $name, $connected ) {
+		if ( ! $connected ) {
+			WCS_Test_Jetpack_Connection::reset();
+			WCS_Test_Jetpack_Connection::set_offline( false );
+		}
+		wp_set_current_user( $this->other_admin );
+		if ( version_compare( WC_VERSION, '11.1.0', '>' ) ) {
+			$this->allow_unknown_options_for_administrators();
+		} else {
+			$this->setExpectedDeprecated( 'Automattic\WooCommerce\Admin\API\Options::update_options' );
+		}
+
+		$this->assertFalse( WC_Connect_Nux::current_user_can_accept_tos() );
+		$this->assertSame( 200, $this->send( array( $name => 'yes' ) )->get_status() );
+		$this->assertSame( 'yes', get_option( $name ) );
+		$task = 'woocommerce_admin_dismissed_mobile_app_modal' === $name
+			? new Automattic\WooCommerce\Admin\Features\OnboardingTasks\Tasks\GetMobileApp()
+			: new Automattic\WooCommerce\Admin\Features\OnboardingTasks\Tasks\TourInAppMarketplace();
+		$this->assertTrue( $task->is_complete() );
+		$this->assertFalse( $this->tos_accepted() );
+
+		// An allowed dismissal must not permit another option in the same request.
+		$response = $this->send(
+			array(
+				$name                  => 'no',
+				'jetpack_offline_mode' => '1',
+			)
+		);
+		$this->assert_refused( $response );
+		$this->assertSame( 'yes', get_option( $name ) );
+		$this->assertFalse( WC_Connect_Jetpack::is_offline_mode() );
+		delete_option( $name );
+	}
+
+	/**
+	 * An unrelated unknown option must not tell an unconnected admin to find an owner.
+	 */
+	public function test_unknown_option_has_endpoint_error_message() {
+		$this->allow_unknown_options_for_administrators();
+		WCS_Test_Jetpack_Connection::reset();
+		WCS_Test_Jetpack_Connection::set_offline( false );
+		wp_set_current_user( $this->other_admin );
+
+		$response = $this->send( array( 'thirdparty_setting' => 'yes' ) );
+		$this->assert_refused( $response );
+		$this->assertSame( 'This option cannot be changed through this endpoint.', $response->get_data()['message'] );
+		$this->assertFalse( get_option( 'thirdparty_setting' ) );
 	}
 }

@@ -158,23 +158,18 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 		 * Ported from TaxJar's plugin.
 		 * See: https://github.com/taxjar/taxjar-woocommerce-plugin/blob/42cd4cd0/taxjar-woocommerce.php#L75
 		 *
+		 * The file has every row, in the columns WooCommerce's own importer (Import CSV in
+		 * WooCommerce > Settings > Tax) reads, with each row's tax class, so importing it
+		 * restores the rows the file was taken from.
+		 *
 		 * @return boolean
 		 */
 		public static function backup_existing_tax_rates() {
 			global $wpdb;
 
-			// Export Tax Rates.
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Full dump of WooCommerce's tax rate table for the CSV backup taken right before the CA rate deletion tool wipes rows; core exposes no reader for the whole table, and a cached copy would defeat the point of backing up the current contents.
-			$rates = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT * FROM {$wpdb->prefix}woocommerce_tax_rates
-			        ORDER BY tax_rate_order
-			        LIMIT %d, %d
-			",
-					0,
-					10000
-				)
-			);
+			// Export Tax Rates
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Full dump of WooCommerce's tax rate table for the CSV backup taken right before a tool (the CA rate deletion, the tax area merge) deletes rows; core exposes no reader for the whole table, and a cached copy would defeat the point of backing up the current contents.
+			$rates = $wpdb->get_results( "SELECT * FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_order, tax_rate_id" );
 
 			if ( empty( $rates ) ) {
 				return false;
@@ -211,8 +206,8 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 					$rate->tax_rate_priority ? $rate->tax_rate_priority : '1',
 					$rate->tax_rate_compound ? $rate->tax_rate_compound : '0',
 					$rate->tax_rate_shipping ? $rate->tax_rate_shipping : '0',
-					// Tax Class is left empty, as it has always been in this export.
-					'',
+					// The slug, as the importer reads it. Empty is the standard class.
+					$rate->tax_rate_class,
 				);
 			}//end foreach
 
@@ -239,9 +234,16 @@ if ( ! class_exists( 'WC_Connect_Functions' ) ) {
 			}
 
 			// Build filename with wp_hash() suffix to prevent URL guessing (same pattern as WC log files).
-			$base_name   = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d' ) . '-' . time();
-			$hash_suffix = wp_hash( $base_name );
-			$backed_up   = file_put_contents( $backup_dir . '/' . $base_name . '-' . $hash_suffix . '.csv', $csv ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			// A backup written in the same second as an earlier one gets a -2, -3, ... name of its
+			// own, so it never replaces that one.
+			$base_name = 'taxjar-wc_tax_rates-' . gmdate( 'Y-m-d' ) . '-' . time();
+			$name      = $base_name;
+			$number    = 1;
+			while ( file_exists( $backup_dir . '/' . $name . '-' . wp_hash( $name ) . '.csv' ) ) {
+				++$number;
+				$name = $base_name . '-' . $number;
+			}
+			$backed_up = file_put_contents( $backup_dir . '/' . $name . '-' . wp_hash( $name ) . '.csv', $csv ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 
 			return (bool) $backed_up;
 		}

@@ -75,6 +75,13 @@ function _manually_load_plugin() {
 }
 tests_add_filter( 'muplugins_loaded', '_manually_load_plugin' );
 
+/*
+ * The suite's fake TaxJar answers only the tax endpoint, so checking customer addresses
+ * (Automattic\WCServices\Tax\CustomerAddressValidator) is off by default. The tests of
+ * that check remove this filter to turn it on.
+ */
+tests_add_filter( 'wc_services_validate_customer_tax_address', '__return_false' );
+
 if ( ! defined( 'WC_UNIT_TESTING' ) ) {
 	define( 'WC_UNIT_TESTING', true );
 }

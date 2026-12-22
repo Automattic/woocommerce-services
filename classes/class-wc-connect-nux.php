@@ -417,7 +417,11 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 		 * accept it, and woocommerce_setup_jetpack_opted_in, which pre_wc_init() turns into
 		 * an accepted ToS on the next request by a user who can manage WooCommerce and may
 		 * accept the terms. A user who may not accept them may not change wc_connect_options
-		 * there at all; writing back the stored value is allowed. Without an owner (not
+		 * there at all; writing back its stored value is allowed. Other names must be in
+		 * WooCommerce's default allow-list or its two legacy setup dismissals. Legacy grouped
+		 * options can migrate into the ToS, and Jetpack options can change the owner or enable
+		 * offline mode. Unknown names
+		 * are refused even for unchanged values or alternative spellings. Without an owner (not
 		 * connected, or a site-only connection) the opt-in stays writable, as WooCommerce
 		 * sets it in its tax task and when Jetpack registers the site, before the store has
 		 * an owner. The handler is matched rather than the route, so every way of reaching
@@ -447,25 +451,33 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				return null;
 			}
 
-			$changes_tos = false;
+			$changes_tos        = false;
+			$has_unknown_option = false;
+
+			// Without the list, only the two known setup dismissals below remain allowed.
+			$default_permissions = array( 'Automattic\WooCommerce\Admin\API\Options', 'get_default_option_permissions' );
+			$permitted_options   = is_callable( $default_permissions ) ? call_user_func( $default_permissions ) : array();
+			if ( ! is_array( $permitted_options ) ) {
+				$permitted_options = array();
+			}
+
+			// WooCommerce 11.1.0 writes these setup dismissals but omits them from its list.
+			$permitted_options['woocommerce_admin_dismissed_mobile_app_modal']        = true;
+			$permitted_options['woocommerce_admin_dismissed_in_app_marketplace_tour'] = true;
 
 			foreach ( $params as $name => $value ) {
-				$normalized_name = self::normalize_option_name( $name );
-
-				// The database collation can fold a non-ASCII name onto either guarded name.
-				if ( null === $normalized_name ) {
-					$changes_tos = true;
+				// Use exact names from the unfiltered list. The legacy route can write the
+				// Jetpack options our authorization check trusts, including via collation aliases.
+				if ( ! array_key_exists( $name, $permitted_options ) ) {
+					$has_unknown_option = true;
 					continue;
 				}
 
-				switch ( $normalized_name ) {
+				switch ( $name ) {
 					case 'wc_connect_options':
 						// Any change counts: other keys, such as the one that arms the
-						// after-connection banner, lead to an accepted ToS too. The stored
-						// value goes through JSON like the request did, so objects in it
-						// (such as cached payment methods) compare as arrays.
-						$stored = json_decode( (string) wp_json_encode( get_option( 'wc_connect_options' ) ), true );
-						if ( self::sort_keys_recursively( $value ) !== self::sort_keys_recursively( $stored ) ) {
+						// after-connection banner, lead to an accepted ToS too.
+						if ( self::differs_from_stored_option( $name, $value ) ) {
 							$changes_tos = true;
 						}
 						break;
@@ -477,15 +489,33 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				}
 			}//end foreach
 
-			if ( ! $changes_tos || self::current_user_can_accept_tos() ) {
+			if ( ( ! $changes_tos && ! $has_unknown_option ) || self::current_user_can_accept_tos() ) {
 				return null;
 			}
 
 			return new WP_Error(
 				'wc_connect_tos_owner_only',
-				__( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
+				$has_unknown_option
+					? __( 'This option cannot be changed through this endpoint.', 'woocommerce-services' )
+					: __( 'Only the Jetpack connection owner can change the WooCommerce Tax settings or Terms of Service acceptance.', 'woocommerce-services' ),
 				array( 'status' => rest_authorization_required_code() )
 			);
+		}
+
+		/**
+		 * Whether a value written through the core options route differs from the stored option.
+		 *
+		 * The stored value goes through JSON like the request did, so objects in it (such as
+		 * cached payment methods) compare as arrays, and key order is ignored.
+		 *
+		 * @param string $option_name Option name.
+		 * @param mixed  $value       Value from the request.
+		 * @return bool
+		 */
+		private static function differs_from_stored_option( $option_name, $value ) {
+			$stored = json_decode( (string) wp_json_encode( get_option( $option_name ) ), true );
+
+			return self::sort_keys_recursively( $value ) !== self::sort_keys_recursively( $stored );
 		}
 
 		/**
@@ -502,26 +532,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 			ksort( $value );
 
 			return array_map( array( __CLASS__, 'sort_keys_recursively' ), $value );
-		}
-
-		/**
-		 * Reduce an option name to the form the guard compares, or null when it is not ASCII.
-		 *
-		 * WooCommerce 11.1 lets an administrator write option names it does not allow-list on
-		 * a production site, and the database collation resolves " WC_Connect_Options" or
-		 * "ｗｃ_connect_options" to wc_connect_options. ASCII names are lowercased and
-		 * stripped to a-z, 0-9 and the underscore; non-ASCII names are left to the caller.
-		 *
-		 * @param int|string $name Option name as sent.
-		 * @return string|null
-		 */
-		private static function normalize_option_name( $name ) {
-			$name = (string) $name;
-			if ( preg_match( '/[^\x00-\x7F]/', $name ) ) {
-				return null;
-			}
-
-			return (string) preg_replace( '/[^a-z0-9_]/', '', strtolower( $name ) );
 		}
 
 		/**
@@ -768,7 +778,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				'title'             => __( 'Connect your site to activate WooCommerce Tax', 'woocommerce-services' ),
 				'description'       => $this->get_banner_description( $description_base, $country ),
 				'button_text'       => __( 'Connect', 'woocommerce-services' ),
-				'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 				'should_show_terms' => true,
 			);
 
@@ -817,7 +826,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 					'title'             => __( 'Finish connecting your WordPress.com account', 'woocommerce-services' ),
 					'description'       => $this->get_banner_description( $description_base, $country ),
 					'button_text'       => __( 'Finish connecting', 'woocommerce-services' ),
-					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => true,
 				)
 			);
@@ -884,6 +892,7 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 
 			$this->show_nux_banner(
 				array(
+					'status'            => 'success',
 					'title'             => __( 'Setup complete.', 'woocommerce-services' ),
 					'description'       => esc_html( $this->get_banner_description( $description_base, $country ) ),
 					'button_text'       => __( 'Got it, thanks!', 'woocommerce-services' ),
@@ -894,10 +903,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							)
 						),
 						self::DISMISS_AFTER_CXN_BANNER_NONCE_ACTION
-					),
-					'image_url'         => plugins_url(
-						'images/wcs-notice.png',
-						__DIR__
 					),
 					'should_show_terms' => false,
 				)
@@ -954,10 +959,6 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 						),
 						self::ACCEPT_TOS_NONCE_ACTION
 					),
-					'image_url'         => plugins_url(
-						'images/wcs-notice.png',
-						__DIR__
-					),
 					'should_show_terms' => true,
 				)
 			);
@@ -989,60 +990,83 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 				array(
 					'title'             => __( 'WooCommerce Tax requires Terms of Service acceptance', 'woocommerce-services' ),
 					'description'       => $description,
-					'image_url'         => plugins_url( 'images/wcs-notice.png', __DIR__ ),
 					'should_show_terms' => false,
 				)
 			);
 		}
 
 		/**
-		 * Render a NUX banner with the given content.
+		 * Render an admin notice with its text on one side and its button on the other.
 		 *
-		 * @param array $content Banner content (title, description, button, image, etc.).
-		 * @return void
+		 * @param array $content {
+		 *     What the notice shows.
+		 *
+		 *     @type string $description       Plain text of the notice.
+		 *     @type string $title             Optional. Shown in bold before the description.
+		 *     @type string $status            Optional. 'warning', 'success' or 'info'. Default 'warning'.
+		 *     @type string $button_text       Optional. Without it the notice has no button.
+		 *     @type string $button_link       Optional. Without it the button starts the WordPress.com connection.
+		 *     @type bool   $should_show_terms Optional. Whether to show the Terms of Service line.
+		 *     @type string $dismissible_id    Optional. Makes the notice dismissible, and remembers it under this ID.
+		 * }
 		 */
 		public function show_nux_banner( $content ) {
 			if ( isset( $content['dismissible_id'] ) && $this->is_notice_dismissed( sanitize_key( $content['dismissible_id'] ) ) ) {
 				return;
 			}
 
+			$description_id = wp_unique_id( 'wcs-nux-description-' );
+			$status         = isset( $content['status'] ) && in_array( $content['status'], array( 'success', 'info' ), true )
+				? $content['status']
+				: 'warning';
+
 			?>
-			<div class="notice wcs-nux__notice <?php echo isset( $content['dismissible_id'] ) ? 'is-dismissible' : ''; ?>">
-				<div class="wcs-nux__notice-logo <?php echo isset( $content['compact_logo'] ) && $content['compact_logo'] ? 'is-compact' : ''; ?>">
-					<img class="wcs-nux__notice-logo-graphic" src="<?php echo esc_url( $content['image_url'] ); ?>">
-				</div>
+			<div class="notice wcs-nux__notice notice-<?php echo esc_attr( $status ); ?> <?php echo isset( $content['dismissible_id'] ) ? 'is-dismissible' : ''; ?>">
 				<div class="wcs-nux__notice-content">
-					<h1 class="wcs-nux__notice-content-title">
-						<?php echo esc_html( $content['title'] ); ?>
-					</h1>
-					<p class="wcs-nux__notice-content-text">
+					<p class="wcs-nux__notice-content-text" id="<?php echo esc_attr( $description_id ); ?>"<?php echo 'success' === $status ? ' role="status"' : ''; ?>>
+						<?php if ( ! empty( $content['title'] ) ) : ?>
+							<strong class="wcs-nux__notice-content-title"><?php echo esc_html( $content['title'] ); ?></strong>
+						<?php endif; ?>
 						<?php echo esc_html( $content['description'] ); ?>
 					</p>
-					<?php if ( isset( $content['should_show_terms'] ) && $content['should_show_terms'] ) : ?>
+					<?php if ( isset( $content['button_text'] ) && ! empty( $content['should_show_terms'] ) ) : ?>
 						<p class="wcs-nux__notice-content-tos">
 							<?php
-							printf(
-								wp_kses(
-									/* translators: %1$s: button text, example values include "Install Jetpack and CONNECT >", "Activate Jetpack and CONNECT >", "CONNECT >", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
-									__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
-									array(
-										'a' => array(
-											'href' => array(),
-										),
-									)
-								),
+							$terms = sprintf(
+								/* translators: %1$s: button text, e.g. "Connect" or "Finish connecting", %2$s: Terms of Service URL, %3$s: Privacy Policy URL */
+								__( 'By clicking "%1$s", you agree to our <a href="%2$s">Terms of Service</a> and have read our <a href="%3$s">Privacy Policy</a>.', 'woocommerce-services' ),
 								esc_html( $content['button_text'] ),
 								'https://wordpress.com/tos/',
 								'https://automattic.com/privacy/'
 							);
+
+							// Apply the new-tab attributes after translation so existing language packs keep working.
+							$links = new WP_HTML_Tag_Processor( $terms );
+							while ( $links->next_tag( 'a' ) ) {
+								$links->set_attribute( 'target', '_blank' );
+								$links->set_attribute( 'rel', 'noopener noreferrer' );
+							}
+							echo wp_kses(
+								$links->get_updated_html(),
+								array(
+									'a' => array(
+										'href'   => true,
+										'target' => true,
+										'rel'    => true,
+									),
+								)
+							);
 							?>
 						</p>
 					<?php endif; ?>
-					<?php if ( isset( $content['button_text'] ) ) : ?>
+				</div>
+				<?php if ( isset( $content['button_text'] ) ) : ?>
+					<div class="wcs-nux__notice-action">
 						<?php if ( isset( $content['button_link'] ) ) : ?>
 						<a
 							class="wcs-nux__notice-content-button button button-primary"
 							href="<?php echo esc_url( $content['button_link'] ); ?>"
+							aria-describedby="<?php echo esc_attr( $description_id ); ?>"
 						>
 							<?php echo esc_html( $content['button_text'] ); ?>
 						</a>
@@ -1055,13 +1079,14 @@ if ( ! class_exists( 'WC_Connect_Nux' ) ) {
 							<button
 								type="submit"
 								class="woocommerce-services__connect-jetpack wcs-nux__notice-content-button button button-primary"
+								aria-describedby="<?php echo esc_attr( $description_id ); ?>"
 							>
 								<?php echo esc_html( $content['button_text'] ); ?>
 							</button>
 						</form>
 						<?php endif; ?>
-					<?php endif; ?>
-				</div>
+					</div>
+				<?php endif; ?>
 			</div>
 			<?php
 			if ( isset( $content['dismissible_id'] ) ) :

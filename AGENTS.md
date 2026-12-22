@@ -122,6 +122,13 @@ The test-env scripts (`tests/bin/*.sh`) and hook helpers (`bin/*.sh`) run on Lin
 - Follow existing WordPress/WooCommerce coding standards and linting rules in this repository.
 - Plugin Check runs on the built package through `.github/workflows/plugin_check.yml`. Any finding fails CI unless its code is listed in `.github/plugin-check-ignored-codes.txt`. Fix the finding, suppress it at the line with `phpcs:ignore`, or add the code there with a reason - the file covers the whole plugin, so prefer the first two.
 
+## Fix Problems at the Right Layer
+
+We solve each problem at the right layer of the stack, working upstream: extension or service, then WooCommerce core, then WordPress core. An extension that needs a workaround is a WooCommerce core gap.
+
+- Before working around WooCommerce or WordPress behavior (overriding a core template, re-implementing a core function, undoing core output through hooks or JS), check whether the fix belongs upstream. If it does, say so in the PR description and link the upstream issue or PR; if none exists, open one on `woocommerce/woocommerce` or WordPress core.
+- Ship a workaround here only when merchants cannot wait for the upstream release. Keep it small and guarded, and leave a comment next to it that links the upstream issue and states when it can be removed (for example, the minimum WooCommerce version that includes the fix).
+
 ## Backward Compatibility
 
 Any change to a **public or externally exposed** class, interface, function, or method signature is **high-risk** and **must state its backward-compatibility impact in the PR description** - regardless of which namespace the symbol lives in. The `WC_Connect_*` classes live in the global namespace and are referenced by third-party code; treat all of them as externally exposed. Newer code under `Automattic\WCServices\*` is not automatically safe either: a modern namespace is a code-organization choice, not a privacy guarantee, and anything reachable from outside can already have consumers.

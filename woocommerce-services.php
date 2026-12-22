@@ -10,7 +10,7 @@
  * Domain Path: /i18n/languages/
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
- * Version: 3.7.7
+ * Version: 3.7.8
  * Requires Plugins: woocommerce
  * Requires PHP: 7.4
  * Requires at least: 7.1
@@ -1224,7 +1224,15 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$this->load_textdomain();
 			$this->load_dependencies();
 
-			$tos_accepted = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted          = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted_at_start = $tos_accepted;
+
+			// Automated taxes already on while the opt-in waits (saved before the terms on 3.7.8, or
+			// on before the terms were reset) get their rates backed up once the terms are accepted.
+			// Before the acceptance below, so the request that accepts the terms remembers it too.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				$this->taxjar->remember_automated_taxes_on_while_opt_in_waits();
+			}
 
 			// Prevent presenting users with TOS they've already
 			// accepted in the core WC Setup Wizard or on WP.com.
@@ -1235,6 +1243,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				delete_option( 'woocommerce_setup_jetpack_opted_in' );
 
 				$tos_accepted = true;
+
+				// Rates turned on before the terms are backed up by the next request, which starts
+				// with the terms accepted. Two requests that overlap here can lose the acceptance
+				// again, and the rates must stay then.
+				$this->taxjar->defer_backup_turned_on_before_tos();
 			}
 
 			add_action( 'admin_init', array( $this, 'admin_enqueue_scripts' ) );
@@ -1243,8 +1256,23 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			// Last, so a later filter that returns null cannot discard the refusal.
 			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
 
+			// Automated taxes turned on before the terms are accepted do not run yet, so the store's
+			// rates are backed up and cleared once the terms are accepted (the integration's init()
+			// on the first request that starts with them accepted). On the request that accepts the
+			// terms, update_option() outside the settings sanitizer leaves the note too.
+			if ( ! $tos_accepted_at_start ) {
+				add_action( 'add_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_added_before_tos' ), 10, 2 );
+				add_action( 'update_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_updated_before_tos' ), 10, 2 );
+			}
+
 			if ( WC_Connect_Nux::JETPACK_NOT_CONNECTED === $this->nux->get_jetpack_install_status() ) {
 				return;
+			}
+
+			// Below the return: on a store that is not connected (or has a site-only connection), a
+			// saved choice would turn automated taxes on at the owner's first request after connecting.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
 			}
 
 			add_action( 'rest_api_init', array( $this, 'tos_rest_init' ) );
@@ -1281,11 +1309,56 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		/**
-		 * Build the default values for a service settings schema.
+		 * Let the REST settings API save the automated taxes choice while the setup opt-in waits
+		 * for a user who may accept the terms.
 		 *
-		 * @param object $schema Service settings schema.
-		 * @return array Default values keyed by property name.
+		 * WooCommerce's tax task treats a waiting opt-in as accepted terms, so it offers "Yes
+		 * please" and saves wc_connect_taxes_enabled through the REST settings API. The automated
+		 * taxes setting is normally registered only once the terms are accepted, so without this
+		 * the save is dropped and automated taxes stay off after the owner accepts. Only REST
+		 * requests get the field: the settings page is unchanged, and nothing is sent to the tax
+		 * service until the terms are accepted. Like the integration's own field, it is added
+		 * only for a store in a country get_supported_countries() lists.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.8
+		 *
+		 * @param mixed $tax_settings Settings of the WooCommerce tax section.
+		 * @return mixed The settings, with the automated taxes field added on a REST request.
 		 */
+		public function add_automated_taxes_setting_while_opt_in_waits( $tax_settings ) {
+			// The integration does not add the field when the TaxJar plugin is active, so neither does this.
+			if ( ! is_array( $tax_settings ) || ! wp_is_rest_endpoint() || class_exists( 'WC_Taxjar' ) ) {
+				return $tax_settings;
+			}
+
+			// Like the integration, only for a store in a country where automated taxes can be turned on.
+			$store_settings = $this->taxjar->get_store_settings();
+			if ( ! $this->taxjar->is_supported_country( $store_settings['country'] ) ) {
+				return $tax_settings;
+			}
+
+			foreach ( $tax_settings as $setting ) {
+				if ( is_array( $setting ) && isset( $setting['id'] ) && WC_Connect_TaxJar_Integration::OPTION_NAME === $setting['id'] ) {
+					return $tax_settings;
+				}
+			}
+
+			$tax_settings[] = array(
+				'title'   => __( 'Automated taxes', 'woocommerce-services' ),
+				'id'      => WC_Connect_TaxJar_Integration::OPTION_NAME,
+				'default' => 'no',
+				'type'    => 'select',
+				'options' => array(
+					'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
+					'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
+				),
+			);
+
+			return $tax_settings;
+		}
+
 		public function get_service_schema_defaults( $schema ) {
 			$defaults = array();
 
