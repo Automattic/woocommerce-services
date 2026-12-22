@@ -640,7 +640,7 @@ if ( ! class_exists( 'WC_Connect_Service_Settings_Store' ) ) {
 			/**
 			 * Fires after service settings have been validated and saved.
 			 *
-			 * @since 3.6.3
+			 * @since 0.3
 			 *
 			 * @param string  $id       The service ID.
 			 * @param integer $instance The service instance ID.

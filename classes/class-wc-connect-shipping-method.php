@@ -77,7 +77,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Method' ) ) {
 			 * to provide a hook for our plugin to inject dependencies into each
 			 * shipping method instance.
 			 *
-			 * @since 3.6.3
+			 * @since 0.1
 			 *
 			 * @param WC_Connect_Shipping_Method $this              The shipping method instance.
 			 * @param int|string                 $id_or_instance_id The method id or numeric instance id.
@@ -721,7 +721,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Method' ) ) {
 			/**
 			 * Render the admin options for a WooCommerce Shipping & Tax service.
 			 *
-			 * @since 3.6.3
+			 * @since 0.1
 			 *
 			 * @param string   $id          The shipping method id.
 			 * @param int|null $instance_id The shipping method instance id.

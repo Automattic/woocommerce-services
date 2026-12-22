@@ -1169,7 +1169,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			 * and WooCommerce Tax (this plugin), by letting them take over all responsibilities if all three
 			 * plugins are activated at the same time.
 			 *
-			 * @since 3.6.3
+			 * @since 2.5.5
 			 *
 			 * @param bool $status The value will determine if we should initiate the plugins logic or not.
 			 */
@@ -1925,7 +1925,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			 *
 			 * @see WC_Connect_Compatibility_WCShipping_Packages::register_rest_controller_hooks
 			 *
-			 * @since 3.6.3
+			 * @since 2.8.2
 			 *
 			 * @param WC_Connect_Loader $this The plugin loader instance.
 			 */
@@ -2144,7 +2144,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			/**
 			 * Enqueues the WC Connect admin script with the given root view and arguments.
 			 *
-			 * @since 3.6.3
+			 * @since 1.5.0
 			 *
 			 * @param string $root_view  The root view identifier to render.
 			 * @param array  $extra_args Extra arguments passed to the script.
@@ -2640,7 +2640,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				/**
 				 * Fires after a WC Connect shipping method is added to a zone.
 				 *
-				 * @since 3.6.3
+				 * @since 0.3
 				 *
 				 * @param int    $instance_id Shipping method instance ID.
 				 * @param string $service_id  Service/method ID.
@@ -2665,7 +2665,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				/**
 				 * Fires after a WC Connect shipping method is deleted from a zone.
 				 *
-				 * @since 3.6.3
+				 * @since 0.3
 				 *
 				 * @param int    $instance_id Shipping method instance ID.
 				 * @param string $service_id  Service/method ID.
@@ -2690,7 +2690,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				/**
 				 * Fires after a WC Connect shipping method's status is toggled.
 				 *
-				 * @since 3.6.3
+				 * @since 0.3
 				 *
 				 * @param int    $instance_id Shipping method instance ID.
 				 * @param string $service_id  Service/method ID.
@@ -2961,7 +2961,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			 *
 			 * Allows tests to override this functionality.
 			 *
-			 * @since 3.6.3
+			 * @since 3.0.8
 			 *
 			 * @param bool $result Whether the store is tax-only.
 			 */

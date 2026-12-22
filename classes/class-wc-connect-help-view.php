@@ -346,7 +346,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 			/**
 			 * Enqueues a WooCommerce Connect admin script with localized data.
 			 *
-			 * @since 3.6.3
+			 * @since 1.5.0
 			 *
 			 * @param string $script_handle The handle of the script to enqueue.
 			 * @param array  $data          Data to localize for the script.
@@ -364,7 +364,7 @@ if ( ! class_exists( 'WC_Connect_Help_View' ) ) {
 				/**
 				 * Enqueues a WooCommerce Connect admin script with localized data.
 				 *
-				 * @since 3.6.3
+				 * @since 1.5.0
 				 *
 				 * @param string $script_handle The handle of the script to enqueue.
 				 * @param array  $data          Data to localize for the script.

@@ -67,7 +67,7 @@ class WC_REST_Connect_Services_Controller extends WC_REST_Connect_Base_Controlle
 		/**
 		 * Filters the shipping service settings payload returned for a service instance.
 		 *
-		 * @since 3.6.3
+		 * @since 1.7.1
 		 *
 		 * @param array  $payload     The service settings payload.
 		 * @param string $method_id   The shipping method ID.

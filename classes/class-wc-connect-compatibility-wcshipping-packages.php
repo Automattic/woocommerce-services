@@ -258,7 +258,7 @@ class WC_Connect_Compatibility_WCShipping_Packages {
 		/**
 		 * Filters the package data after mapping it from WCShipping's to WCS&T's format.
 		 *
-		 * @since 3.6.3
+		 * @since 2.8.2
 		 *
 		 * @param array $custom_packages     The packages mapped to WCS&T's format.
 		 * @param array $old_custom_packages The packages in WCShipping's format before mapping.
@@ -289,7 +289,7 @@ class WC_Connect_Compatibility_WCShipping_Packages {
 		/**
 		 * Filters the package data after mapping it from WCS&T's to WCShipping's format.
 		 *
-		 * @since 3.6.3
+		 * @since 2.8.2
 		 *
 		 * @param array $custom_packages     The packages mapped to WCShipping's format.
 		 * @param array $old_custom_packages The packages in WCS&T's format before mapping.

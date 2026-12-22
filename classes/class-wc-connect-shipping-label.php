@@ -304,7 +304,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Label' ) ) {
 				 * As an example, if a single order item has a quantity 60, which is more than the default threshold
 				 * value of 20 we will start batching together.
 				 *
-				 * @since 3.6.3
+				 * @since 2.5.7
 				 *
 				 * @param int $threshold The item quantity threshold for batching. Default 20.
 				 */
@@ -313,7 +313,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Label' ) ) {
 				 * Max number of shipments allowed to be created for this item should quantity of this order items
 				 * exceeds `wc_connect_shipment_item_quantity_threshold`.
 				 *
-				 * @since 3.6.3
+				 * @since 2.5.7
 				 *
 				 * @param int $max_shipments The maximum number of shipments to create. Default 5.
 				 */
@@ -724,7 +724,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Label' ) ) {
 			/**
 			 * Filter the payload passed to the shipping label meta box.
 			 *
-			 * @since 3.6.3
+			 * @since 1.24.2
 			 *
 			 * @param array    $payload The meta box payload data.
 			 * @param array    $args    The meta box arguments.
@@ -751,7 +751,7 @@ if ( ! class_exists( 'WC_Connect_Shipping_Label' ) ) {
 			/**
 			 * Enqueue the WC Connect script for the shipping label meta box.
 			 *
-			 * @since 3.6.3
+			 * @since 1.5.0
 			 *
 			 * @param string $script_id The script identifier to enqueue.
 			 * @param array  $payload   The payload data for the script.

@@ -1585,7 +1585,7 @@ class WC_Connect_TaxJar_Integration {
 		/**
 		 * Filter the store location settings used for tax calculation.
 		 *
-		 * @since 3.6.3
+		 * @since 1.15.0
 		 *
 		 * @param array $store_settings Store address settings (street, city, state, country, postcode).
 		 * @param array $args           Additional arguments (unused).
@@ -1917,13 +1917,13 @@ class WC_Connect_TaxJar_Integration {
 			/**
 			 * This action is documented in WooCommerce core.
 			 *
-			 * @since 3.6.3
+			 * @since 1.10.0
 			 */
 			do_action( 'woocommerce_cart_reset', $wc_cart_object, false );
 			/**
 			 * This action is documented in WooCommerce core.
 			 *
-			 * @since 3.6.3
+			 * @since 1.10.0
 			 */
 			do_action( 'woocommerce_before_calculate_totals', $wc_cart_object );
 			new WC_Cart_Totals( $wc_cart_object );
@@ -1931,7 +1931,7 @@ class WC_Connect_TaxJar_Integration {
 			/**
 			 * This action is documented in WooCommerce core.
 			 *
-			 * @since 3.6.3
+			 * @since 1.16.0
 			 */
 			do_action( 'woocommerce_after_calculate_totals', $wc_cart_object );
 			if ( $was_hooked ) {
@@ -2482,7 +2482,7 @@ class WC_Connect_TaxJar_Integration {
 		/**
 		 * Filter whether the store base address should be used for tax on local pickup.
 		 *
-		 * @since 3.6.3
+		 * @since 1.8.0
 		 *
 		 * @param bool $apply Whether to apply base address tax for local pickup.
 		 */
@@ -2493,7 +2493,7 @@ class WC_Connect_TaxJar_Integration {
 		/**
 		 * Filter the list of shipping method IDs treated as local pickup.
 		 *
-		 * @since 3.6.3
+		 * @since 1.8.0
 		 *
 		 * @param array $methods Local pickup shipping method IDs.
 		 */
@@ -3784,7 +3784,7 @@ class WC_Connect_TaxJar_Integration {
 			/**
 			 * This filter is documented in is_local_pickup()
 			 *
-			 * @since 3.6.3
+			 * @since 1.8.0
 			 */
 			if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( wc_get_chosen_shipping_method_ids(), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
 				$tax_based_on = 'base';
@@ -3792,7 +3792,7 @@ class WC_Connect_TaxJar_Integration {
 			/**
 			 * This filter is documented in is_local_pickup()
 			 *
-			 * @since 3.6.3
+			 * @since 1.8.0
 			 */
 		} elseif ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( WC()->session->get( 'chosen_shipping_methods', array() ), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
 				$tax_based_on = 'base';

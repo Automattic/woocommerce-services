@@ -649,7 +649,7 @@ if ( ! class_exists( 'WC_Connect_API_Client' ) ) {
 			/**
 			 * Filters the Jetpack blog access token used to authorize requests.
 			 *
-			 * @since 3.6.3
+			 * @since 0.1
 			 *
 			 * @param object $token Jetpack blog access token.
 			 */

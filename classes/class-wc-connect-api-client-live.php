@@ -42,7 +42,7 @@ if ( ! class_exists( 'WC_Connect_API_Client_Live' ) ) {
 			/**
 			 * Filters the WooCommerce Connect server URL.
 			 *
-			 * @since 3.6.3
+			 * @since 0.1
 			 *
 			 * @param string $url The WooCommerce Connect server URL.
 			 */
@@ -55,7 +55,7 @@ if ( ! class_exists( 'WC_Connect_API_Client_Live' ) ) {
 				/**
 				 * Filters the request body sent to the WooCommerce Connect server.
 				 *
-				 * @since 3.6.3
+				 * @since 0.1
 				 *
 				 * @param array $body The request body.
 				 */
@@ -90,7 +90,7 @@ if ( ! class_exists( 'WC_Connect_API_Client_Live' ) ) {
 			/**
 			 * Filters the arguments passed to wp_remote_request().
 			 *
-			 * @since 3.6.3
+			 * @since 0.1
 			 *
 			 * @param array $args The request arguments.
 			 */
