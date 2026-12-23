@@ -10649,7 +10649,8 @@ class WC_Connect_TaxJar_Integration {
 	 * The payment can be one of the requests in a batch (POST /wc/store/v1/batch), or be
 	 * sent by code. The route WordPress was asked for is another one then, so the route of
 	 * the order's own request is checked. WooCommerce also registers its routes without a
-	 * version, and WordPress matches routes in any case.
+	 * version, and WordPress matches routes in any case. The id in the route is not compared
+	 * with the order's: an `id` in the request's body or query replaces it.
 	 *
 	 * @param WC_Order|mixed $order The order.
 	 * @return bool
@@ -10661,9 +10662,7 @@ class WC_Connect_TaxJar_Integration {
 
 		$route = $this->store_api_order_routes[ (int) $order->get_id() ] ?? $GLOBALS['wp']->query_vars['rest_route'] ?? '';
 
-		return is_string( $route )
-			&& 1 === preg_match( '#^/?wc/store/(?:v[0-9]+/)?checkout/([0-9]+)/?$#i', $route, $matches )
-			&& (int) $matches[1] === (int) $order->get_id();
+		return is_string( $route ) && 1 === preg_match( '#^/?wc/store/(?:v[0-9]+/)?checkout/[0-9]+/?$#i', $route );
 	}
 
 	/**

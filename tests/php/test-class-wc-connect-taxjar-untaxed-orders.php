@@ -3705,6 +3705,41 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A payment through the Store API is stopped for a new total too when the id in its body, which WooCommerce reads before the one in the route, is the order's (WOOTAX-528).
+	 *
+	 * @dataProvider provide_batched_or_not
+	 *
+	 * @param bool $batched Whether the payment is sent in a batch request.
+	 */
+	public function test_store_api_payment_with_the_order_id_in_its_body_is_stopped_for_a_new_total( $batched ) {
+		$other        = $this->admin_order();
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$route        = '/wc/store/v1/checkout/' . $other->get_id();
+		$body         = array_merge( $this->store_api_payment_body( $order ), array( 'id' => $order->get_id() ) );
+
+		if ( $batched ) {
+			$payment = $this->send_store_api_batch(
+				array(
+					array(
+						'method' => 'POST',
+						'path'   => $route,
+						'body'   => $body,
+					),
+				)
+			)[0];
+			$status  = $payment['status'];
+		} else {
+			$status = $this->send_store_api_request( $route, $body )->get_status();
+		}
+
+		$this->assertSame( 409, $status, 'Stopped' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+	}
+
+	/**
 	 * @testdox A payment sent in a Store API batch request while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so (WOOTAX-528).
 	 */
 	public function test_batched_store_api_payment_while_the_tax_service_does_not_answer_goes_ahead_with_a_note() {
