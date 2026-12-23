@@ -6291,7 +6291,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A fee added after Save, when its class holds a paid line and a free line, or only a free line, is not taxed in another class too.
+	 * @testdox A fee added after Save, in a class with a paid and a free line, is taxed at the paid line's rates. With only a free line it is named, with no tax.
 	 *
 	 * @testWith [true]
 	 *           [false]
@@ -6308,12 +6308,202 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
 
-		$fee = current( $order->get_fees() );
-		$this->assertInstanceOf( WC_Order_Item_Fee::class, $fee );
-		$this->assertLessThan( 1.78, (float) $fee->get_total_tax() );
-		if ( $paid ) {
-			$this->assert_each_line_taxed_once( $order );
+		$this->assertSame( $paid ? 1.76 : 0.0, (float) current( $order->get_fees() )->get_total_tax() );
+		$this->assertStringContainsString( $paid ? 'Tax updated from' : 'No tax was added for', implode( ' ', $this->tax_notes( $order ) ) );
+		$this->assert_marked( true, $order );
+	}
+
+	/**
+	 * An order with a $100 and a $50 Standard line at 8.81%, and a $40 Reduced rate line that
+	 * TaxJar taxed none of. The Standard rates are saved, no Reduced rate is.
+	 *
+	 * @param string|int $failure   How the tax service fails next.
+	 * @param bool       $zero_rate Whether the Reduced rate line has a rate of its own, at 0%.
+	 * @return WC_Order
+	 */
+	private function order_with_an_exempt_class( $failure, $zero_rate ) {
+		$order  = $this->order_at_881( array( array( 100, '' ), array( 50, '' ), array( 40, 'reduced-rate' ) ), $failure, true );
+		$items  = $order->get_items();
+		$exempt = end( $items );
+		$taxes  = array();
+		if ( $zero_rate ) {
+			$rate_id = WC_Tax::_insert_tax_rate(
+				array(
+					'tax_rate_country'  => 'US',
+					'tax_rate_state'    => 'CO',
+					'tax_rate'          => '0.0000',
+					'tax_rate_name'     => 'Zero',
+					'tax_rate_priority' => 1,
+					'tax_rate_compound' => 0,
+					'tax_rate_shipping' => 0,
+					'tax_rate_order'    => 0,
+					'tax_rate_class'    => 'reduced-rate',
+				)
+			);
+			$taxes   = array( $rate_id => '0' );
 		}
+		$exempt->set_taxes(
+			array(
+				'total'    => $taxes,
+				'subtotal' => $taxes,
+			)
+		);
+		$exempt->save();
+		$order->update_taxes();
+		$order->calculate_totals( false );
+		$this->delete_saved_rates_of_class( 'reduced-rate' );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * How the tax service fails, with no rate in the exempt class or one at 0%.
+	 *
+	 * @return array
+	 */
+	public function provide_failures_and_zero_rate() {
+		$cases = array();
+		foreach ( $this->provide_failures() as $name => list( $failure ) ) {
+			$cases[ "$name, no rate" ] = array( $failure, false );
+			$cases[ "$name, 0% rate" ] = array( $failure, true );
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * @testdox After Save, a line added to a class the order was charged nothing in, or a product moved to it, is not taxed at another class's rates.
+	 *
+	 * @dataProvider provide_failures_and_zero_rate
+	 *
+	 * @param string|int $failure   How the tax service fails.
+	 * @param bool       $zero_rate Whether the class has a rate at 0%.
+	 */
+	public function test_line_in_an_exempt_class_after_save_is_not_taxed_at_other_rates( $failure, $zero_rate ) {
+		$order = $this->order_with_an_exempt_class( $failure, $zero_rate );
+		$this->press_add_items( $order, $this->create_priced_product( 50, 'reduced-rate' ) );
+		$order = wc_get_order( $order->get_id() );
+		$order = $this->press_save( $order, $this->order_screen_form( $order ) );
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 13.22, 253.22, $order );
+		// A refusal marks only a line with no rate at all: 0% is a rate.
+		$this->assert_marked( ! $zero_rate || 500 === $failure, $order );
+
+		$order   = $this->order_with_an_exempt_class( $failure, $zero_rate );
+		$order   = $this->press_save( $order, $this->order_screen_form( $order ) );
+		$product = array_values( $order->get_items() )[1]->get_product();
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 198.81, $order );
+		$this->assert_marked( ! $zero_rate || 500 === $failure, $order );
+	}
+
+	/**
+	 * @testdox After Save, a REST edit that replaces a charged and a free line of one class with a fee, and the free shipping, taxes the new ones in one class.
+	 */
+	public function test_rest_edit_after_save_that_replaces_free_items_taxes_in_one_class() {
+		$order    = $this->order_at_881( array( array( 100, '' ), array( 0, '' ), array( 40, 'reduced-rate' ) ) );
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '0' );
+		$order->add_item( $shipping );
+		$order->save();
+		$order = $this->press_save( $order, $this->shipping_method_form( $order, 'flat_rate' ) );
+		$ids   = array_keys( $order->get_items() );
+
+		$order = $this->rest_update(
+			$order,
+			array(
+				'line_items'     => array(
+					array(
+						'id'       => $ids[0],
+						'quantity' => 0,
+					),
+					array(
+						'id'       => $ids[1],
+						'quantity' => 0,
+					),
+				),
+				'fee_lines'      => array(
+					array(
+						'name'  => 'Service',
+						'total' => '20',
+					),
+				),
+				'shipping_lines' => array(
+					array(
+						'id'        => $shipping->get_id(),
+						'method_id' => null,
+					),
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Second',
+						'total'        => '30',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $order->get_items() );
+		$this->assertSame( 1.76, (float) current( $order->get_fees() )->get_total_tax() );
+		$this->assertEqualsWithDelta( 2.64, (float) $order->get_shipping_tax(), 0.011 );
+	}
+
+	/**
+	 * @testdox Without a Save, a REST edit that gives a free line and free shipping an amount uses every rate they were charged $0 at.
+	 */
+	public function test_rest_edit_without_save_uses_the_rates_a_free_line_was_charged_nothing_at() {
+		$order    = $this->order_at_881( array( array( 100, '' ), array( 0, '' ) ) );
+		$items    = array_values( $order->get_items() );
+		$charged  = $items[0]->get_taxes()['total'];
+		$local    = array( array_key_first( $charged ) => current( $charged ) );
+		$nothing  = array_map( static fn() => '0', $charged );
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '0' );
+		$shipping->set_taxes( array( 'total' => $nothing ) );
+		$items[0]->set_taxes(
+			array(
+				'total'    => $local,
+				'subtotal' => $local,
+			)
+		);
+		$items[0]->save();
+		$items[1]->set_taxes(
+			array(
+				'total'    => $nothing,
+				'subtotal' => $nothing,
+			)
+		);
+		$items[1]->save();
+		$order->add_item( $shipping );
+		$order->save();
+		$this->start_new_request();
+
+		$order = $this->rest_update(
+			wc_get_order( $order->get_id() ),
+			array(
+				'line_items'     => array(
+					array(
+						'id'       => $items[1]->get_id(),
+						'subtotal' => '50',
+						'total'    => '50',
+					),
+				),
+				'shipping_lines' => array(
+					array(
+						'id'    => $shipping->get_id(),
+						'total' => '50',
+					),
+				),
+			)
+		);
+
+		$this->assertEqualsWithDelta( 4.41, (float) $order->get_item( $items[1]->get_id() )->get_total_tax(), 0.011 );
+		$this->assertEqualsWithDelta( 4.41, (float) $order->get_shipping_tax(), 0.011 );
 	}
 
 	/**
