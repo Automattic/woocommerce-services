@@ -5068,14 +5068,24 @@ class WC_Connect_TaxJar_Integration {
 			return $rows;
 		}
 
-		$old = array();
+		$today = array();
+		foreach ( self::US_RATE_ORDER as $key ) {
+			$today[ self::generate_itemized_tax_rate_name( $key, $to_country, $jurisdictions ) ] = true;
+		}
+
+		$old       = array();
+		$rewritten = array();
+		$done      = $this->get_old_rule_rows()['done'];
 		foreach ( $rows as $index => $row ) {
-			if (
-				0 === $row['tax_rate_compound'] &&
-				in_array( $row['tax_rate_priority'], array( 1, 2, 3, 4 ), true ) &&
-				$this->gets_old_rule( $location, $row['tax_rate_id'], $row['tax_rate_name'] )
-			) {
+			if ( 0 !== $row['tax_rate_compound'] || ! in_array( $row['tax_rate_priority'], array( 1, 2, 3, 4 ), true ) ) {
+				continue;
+			}
+			if ( $this->gets_old_rule( $location, $row['tax_rate_id'], $row['tax_rate_name'] ) ) {
 				$old[ $index ] = $row;
+			} elseif ( isset( $done[ $row['tax_rate_id'] ], $today[ $row['tax_rate_name'] ] ) && ! isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
+				// Saved before the WOOTAX-416 rule too, and since given today's name by a
+				// lookup that answered it above 0%: 3.7.8 did so for a set's other rows.
+				$rewritten[ $index ] = $row;
 			}
 		}
 
@@ -5083,7 +5093,7 @@ class WC_Connect_TaxJar_Integration {
 			return $rows;
 		}
 
-		$names = self::get_old_row_names( $old, $jurisdictions );
+		$names = self::get_old_row_names( $old, $rewritten, $jurisdictions );
 
 		// Up to 3.1.1: one row at priority 1 with all the taxes. It becomes the City row, which
 		// the answer then rewrites, or deletes for a 0% City. Only for a line the state taxes:
@@ -5127,21 +5137,36 @@ class WC_Connect_TaxJar_Integration {
 	 * - 3.3.0 to 3.5.0: "DENVER : County Tax" and "State Sales Tax"; City and Special as now.
 	 * - 3.0.6 to 3.2.3: "City Tax", "County Tax", "Special Tax" and "State Sales Tax".
 	 *
+	 * Without a county in the answer, "County Tax" has no place in it in 3.3.0 to 3.5.0 either.
+	 *
 	 * A name with no place in it could be a merchant's own. It counts only when the
 	 * address's old rows are exactly the four rows one of those versions saved together,
-	 * one at each priority from 1 to 4.
+	 * one at each priority from 1 to 4. A lookup on 3.7.8 gave some of the four today's
+	 * name already; those count as part of the four.
 	 *
 	 * @param array[] $old           The address's old rows.
+	 * @param array[] $rewritten     The address's rows saved before the WOOTAX-416 rule that a
+	 *                               lookup has since rewritten under today's name.
 	 * @param array   $jurisdictions County and city names, as used in the rows' names.
 	 * @return array<string, string> TaxJar keys, by row name.
 	 */
-	private static function get_old_row_names( array $old, array $jurisdictions ) {
+	private static function get_old_row_names( array $old, array $rewritten, array $jurisdictions ) {
 		$county = trim( (string) ( $jurisdictions['county'] ?? '' ) );
 		$place  = trim( $county . ' ' . trim( (string) ( $jurisdictions['city'] ?? '' ) ) );
 		$saved  = array_column( $old, 'tax_rate_priority', 'tax_rate_name' );
 
-		// Four rows, one at each priority: a set one lookup could have saved.
-		$is_set = 4 === count( $old ) && 4 === count( $saved ) && 4 === count( array_unique( $saved ) );
+		// Four rows, one at each priority: a set one lookup could have saved. The rows a later
+		// lookup rewrote above 0% count with it, at their priorities. With those, the rows also
+		// have to be saved in the order of their priorities, as one lookup did: a merchant's own
+		// "Special Tax" can fill the place of the 0% row 3.7.8 removed, but it was saved before
+		// or after the others.
+		$priorities = array_column( $old + $rewritten, 'tax_rate_priority', 'tax_rate_id' );
+		if ( empty( $rewritten ) ) {
+			asort( $priorities );
+		} else {
+			ksort( $priorities );
+		}
+		$is_set = count( $old ) === count( $saved ) && array( 1, 2, 3, 4 ) === array_values( $priorities );
 
 		$names = array();
 		foreach ( '' === $place ? array() : self::OLD_TAX_WORDS as $word ) {
@@ -5156,8 +5181,8 @@ class WC_Connect_TaxJar_Integration {
 
 				if ( 'state_sales_tax_rate' === $key ) {
 					$mixed[ $label ] = $key;
-				} elseif ( 'county_tax_rate' === $key && '' !== $county ) {
-					$mixed[ "{$county} : {$label}" ] = $key;
+				} elseif ( 'county_tax_rate' === $key ) {
+					$mixed[ '' !== $county ? "{$county} : {$label}" : $label ] = $key;
 				} else {
 					$mixed[ "{$place} : {$label}" ] = $key;
 				}
@@ -5169,7 +5194,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			foreach ( array( $bare, $mixed ) as $set ) {
-				if ( $is_set && ! array_diff_key( $set, $saved ) ) {
+				if ( $is_set && ! array_diff_key( $saved, $set ) ) {
 					$names += $set;
 				}
 			}
