@@ -6335,14 +6335,31 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Free shipping given a cost after Save, by Recalculate with no answer or a refusal, is not taxed at the rates of the order's lines.
+	 * Free shipping on an order in one or two tax classes, and how the tax service fails.
 	 *
-	 * @dataProvider provide_failures
+	 * @return array
+	 */
+	public function provide_classes_and_failures() {
+		$cases = array();
+		foreach ( $this->provide_failures() as $name => list( $failure ) ) {
+			$cases[ "one class, $name" ]    = array( array( array( 100, '' ) ), $failure );
+			$cases[ "two classes, $name" ]  = array( array( array( 40, 'reduced-rate' ), array( 100, '' ) ), $failure );
+			$cases[ "Reduced only, $name" ] = array( array( array( 40, 'reduced-rate' ) ), $failure );
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * @testdox Free shipping given a cost after Save, by Recalculate with no answer or a refusal, is taxed at one class's rates.
 	 *
+	 * @dataProvider provide_classes_and_failures
+	 *
+	 * @param array      $lines   The order's lines.
 	 * @param string|int $failure How the tax service fails.
 	 */
-	public function test_free_shipping_given_a_cost_after_save_is_not_taxed_at_the_lines_rates( $failure ) {
-		$order = $this->order_at_881( array( array( 100, '' ), array( 40, 'reduced-rate' ) ), $failure );
+	public function test_free_shipping_given_a_cost_after_save_is_taxed_in_one_class( $lines, $failure ) {
+		$order = $this->order_at_881( $lines, $failure );
 		$item  = new WC_Order_Item_Shipping();
 		$item->set_method_id( 'flat_rate' );
 		$item->set_total( '0' );
@@ -6355,7 +6372,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order                                    = $this->press_button( 'calc_line_taxes', $order, array( 'items' => http_build_query( $form ) ) );
 
 		$this->assertSame( 50.0, (float) $order->get_shipping_total() );
-		$this->assertSame( 0.0, (float) $order->get_shipping_tax() );
+		$this->assertEqualsWithDelta( 4.41, (float) $order->get_shipping_tax(), 0.011 );
 		$this->assert_each_line_taxed_once( $order );
 	}
 

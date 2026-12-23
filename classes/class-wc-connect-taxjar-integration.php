@@ -9435,8 +9435,7 @@ class WC_Connect_TaxJar_Integration {
 	 * A line charged $0 under a rate while it had an amount (TaxJar's answer for an
 	 * exempt product) still carries that rate id, with no tax: it is left out. A line
 	 * with no amount (discounted to $0, or $0 shipping) was charged $0 at every rate,
-	 * which says nothing about them: all its rate ids are kept. Not one with an empty
-	 * amount, which the order screen's Save gives it for another line's rate.
+	 * which says nothing about them: all its rate ids are kept.
 	 *
 	 * @param WC_Order_Item $item       A saved line item, fee or shipping item.
 	 * @param array         $item_taxes The taxes the order recorded for it ('total' and 'subtotal' by rate id).
@@ -9450,7 +9449,7 @@ class WC_Connect_TaxJar_Integration {
 		$saved_base = $this->get_order_item_saved_base( $item );
 		$had_amount = 0.0 !== (float) $saved_base['total'] || 0.0 !== (float) $saved_base['subtotal'];
 
-		return $had_amount ? $this->get_charged_rate_ids( $item_taxes ) : array_keys( array_filter( $item_taxes['total'], 'is_numeric' ) );
+		return $had_amount ? $this->get_charged_rate_ids( $item_taxes ) : array_keys( $item_taxes['total'] );
 	}
 
 	/**
@@ -9791,6 +9790,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function get_order_shipping_rate_ids( $order, array $snapshot ) {
 		$rate_ids = array();
+		$charged  = array();
 		$untaxed  = $snapshot['base_changes']['removed_rate_ids']['untaxed_shipping'];
 		foreach ( $order->get_shipping_methods() as $item_id => $item ) {
 			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) ) {
@@ -9806,7 +9806,18 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$rate_ids = array_unique( array_merge( $rate_ids, $item_rate_ids ) );
+			$charged  = array_unique( array_merge( $charged, $this->get_charged_rate_ids( $snapshot['item_taxes'][ 'shipping_' . $item_id ] ) ) );
 		}
+
+		if ( ! $charged && $rate_ids ) {
+			// Free shipping: Save gave it the rates of every class. It takes one class's, the
+			// Standard rates first, as WooCommerce does.
+			$rate_ids_by_class = $this->get_order_rate_ids_by_class( $order, $snapshot );
+			$tax_class         = get_option( 'woocommerce_shipping_tax_class' );
+			$tax_class         = isset( $rate_ids_by_class[ $tax_class ] ) || ! $rate_ids_by_class ? $tax_class : ( isset( $rate_ids_by_class[''] ) ? '' : key( $rate_ids_by_class ) );
+			$charged           = array_intersect( $rate_ids, $rate_ids_by_class[ $tax_class ] ?? array() );
+		}
+		$rate_ids = $charged ? $charged : $rate_ids;
 
 		return array(
 			'rate_ids' => $rate_ids ? $rate_ids : $snapshot['base_changes']['removed_rate_ids']['shipping'],
