@@ -613,11 +613,21 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Classic local pickup is taxed at the store, also when its number matches a pickup location's.
-	 *
-	 * WooCommerce 11.2.0 moves local_pickup:N to pickup location N.
+	 * @testdox Classic local pickup is taxed at the store, with its street.
 	 */
 	public function test_classic_local_pickup_is_taxed_at_the_store() {
+		$this->choose( $this->zone_rate( 'local_pickup' ) );
+
+		$this->assertSame( array( '1 Store St', 'LITTLETON', '80120' ), $this->asked_at() );
+		$this->assertEqualsWithDelta( 1.60, (float) WC()->cart->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox Classic local pickup is taxed at the store when its number matches a pickup location's.
+	 *
+	 * WooCommerce 11.2.0 moves local_pickup:N to pickup location N, which drops the street.
+	 */
+	public function test_classic_local_pickup_with_the_number_of_a_location_is_taxed_at_the_store() {
 		$this->set_location( self::BOULDER, $this->instances['local_pickup'] );
 		$this->choose( $this->zone_rate( 'local_pickup' ) );
 
@@ -669,5 +679,64 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 
 		$this->assertCount( 0, $this->requests );
 		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_total_tax(), 0.001 );
+	}
+
+	// -------------------------------------------------------------------------
+	// The store street.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * @testdox For a pickup location in the store's own town, checkout asks at the store's street, as Recalculate does.
+	 */
+	public function test_location_in_the_store_town_sends_the_store_street() {
+		$this->set_location(
+			array(
+				'address_1' => '1 Store St',
+				'city'      => 'Littleton',
+				'state'     => 'CO',
+				'postcode'  => '80120',
+				'country'   => 'US',
+			)
+		);
+		$this->choose( 'pickup_location:0' );
+
+		$this->assertSame( array( '1 Store St', 'LITTLETON', '80120' ), $this->asked_at() );
+		$order          = $this->store_api_order();
+		$this->requests = array();
+		$this->clear_rates();
+		$this->admin_recalculate( $order );
+		$this->assertSame( array( '1 Store St', 'LITTLETON', '80120' ), $this->asked_at(), 'Recalculate' );
+	}
+
+	/**
+	 * @testdox A customer in the store's own town keeps their own street for a delivery.
+	 *
+	 * @dataProvider provide_customer_address_types
+	 *
+	 * @param string $type Address the tax is based on.
+	 */
+	public function test_customer_in_the_store_town_keeps_their_street( $type ) {
+		update_option( 'woocommerce_tax_based_on', $type );
+		WC()->customer->set_billing_location( 'US', 'CO', '80120', 'Littleton' );
+		WC()->customer->set_shipping_location( 'US', 'CO', '80120', 'Littleton' );
+		WC()->customer->set_billing_address_1( '9 Main St' );
+		WC()->customer->set_shipping_address_1( '9 Main St' );
+		WC()->cart->calculate_totals();
+		WC()->session->set( 'chosen_shipping_methods', array( $this->zone_rate( 'flat_rate' ) ) );
+		WC()->cart->calculate_totals();
+
+		$this->assertSame( array( '9 Main St', 'LITTLETON', '80120' ), $this->asked_at() );
+	}
+
+	/**
+	 * Address types of a customer.
+	 *
+	 * @return array[]
+	 */
+	public static function provide_customer_address_types() {
+		return array(
+			'shipping' => array( 'shipping' ),
+			'billing'  => array( 'billing' ),
+		);
 	}
 }

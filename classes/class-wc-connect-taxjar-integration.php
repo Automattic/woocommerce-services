@@ -2653,10 +2653,33 @@ class WC_Connect_TaxJar_Integration {
 		$taxable_address = apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
 
 		if ( 'base' === $tax_based_on ) {
-			return $taxable_address;
+			return $this->add_store_street_to_store_location( $address, $taxable_address );
 		}
 
 		return $this->add_store_street_to_base_location_estimate( $address, $taxable_address );
+	}
+
+	/**
+	 * Add the store street when the filter returned the store's own location without one.
+	 *
+	 * WooCommerce's filter knows no street, so a pickup location at the store's country,
+	 * state, postcode and city would be looked up without one, while the order is looked up
+	 * at the store street. The comparison is as exact as in filter_order_tax_address(), so
+	 * checkout and Recalculate ask about the same address.
+	 *
+	 * @param Address $store           The store address, before the filter.
+	 * @param mixed   $taxable_address The filtered taxable address.
+	 * @return mixed The store address in that case, else the filtered address.
+	 */
+	private function add_store_street_to_store_location( Address $store, $taxable_address ) {
+		if ( ! is_array( $taxable_address ) || 4 !== count( $taxable_address ) ) {
+			return $taxable_address;
+		}
+
+		$tuple    = $store->to_taxable_tuple();
+		$filtered = Address::from_taxable_tuple( array_values( $taxable_address ) )->to_taxable_tuple();
+
+		return array_slice( $tuple, 0, 4 ) === array_slice( $filtered, 0, 4 ) ? $tuple : $taxable_address;
 	}
 
 	/**
