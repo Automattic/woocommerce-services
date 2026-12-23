@@ -641,7 +641,7 @@ final class TaxAreaRates {
 					}
 				}
 			);
-		}
+		}//end foreach
 
 		foreach ( $plan['zero'] as $row ) {
 			$this->atomically(
@@ -896,7 +896,7 @@ final class TaxAreaRates {
 					$tainted[ implode( '|', array( $row['state'], $postcode, $city, $row['area'] ) ) ] = true;
 				}
 			}
-		}
+		}//end foreach
 
 		foreach ( array_keys( $tainted ) as $key ) {
 			foreach ( $typed[ $key ]['rows'] ?? array() as $row ) {
@@ -970,7 +970,7 @@ final class TaxAreaRates {
 
 				$targets[] = $row;
 			}
-		}
+		}//end foreach
 
 		foreach ( $area_rows as $row ) {
 			$targets[] = $row;
@@ -1050,7 +1050,7 @@ final class TaxAreaRates {
 				'delete'        => array_values( array_slice( wp_list_pluck( $rows, 'id' ), 1 ) ),
 				'rows'          => $rows,
 			);
-		}
+		}//end foreach
 
 		// Two kept rows at one priority: WooCommerce would use only one. Keep the first.
 		$result = array();

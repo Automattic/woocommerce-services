@@ -1,16 +1,18 @@
 <?php
-
 /**
- * Show admin notices when errors occur
+ * Show admin notices when errors occur.
  */
 
-// No direct access please
+// No direct access please.
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
 if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 
+	/**
+	 * Manages the admin error notice shown when shipping errors occur.
+	 */
 	class WC_Connect_Error_Notice {
 
 		/**
@@ -30,8 +32,18 @@ if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 		 */
 		const DISMISS_NONCE_NAME = '_wc_connect_notice_nonce';
 
+		/**
+		 * The singleton instance of this class.
+		 *
+		 * @var WC_Connect_Error_Notice|null
+		 */
 		private static $inst = null;
 
+		/**
+		 * Get the singleton instance of this class.
+		 *
+		 * @return WC_Connect_Error_Notice The singleton instance.
+		 */
 		public static function instance() {
 			if ( null === self::$inst ) {
 				self::$inst = new WC_Connect_Error_Notice();
@@ -40,14 +52,30 @@ if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 			return self::$inst;
 		}
 
+		/**
+		 * Enable the error notice.
+		 *
+		 * @param mixed $error Optional. The error to store, or true to enable a generic notice.
+		 * @return void
+		 */
 		public function enable_notice( $error = true ) {
 			WC_Connect_Options::update_option( 'error_notice', $error );
 		}
 
+		/**
+		 * Disable the error notice.
+		 *
+		 * @return void
+		 */
 		public function disable_notice() {
 			WC_Connect_Options::update_option( 'error_notice', false );
 		}
 
+		/**
+		 * Render the error notice, handling dismissal requests.
+		 *
+		 * @return void
+		 */
 		public function render_notice() {
 			$error_notice = isset( $_GET['wc-connect-error-notice'] )
 				? sanitize_text_field( wp_unslash( $_GET['wc-connect-error-notice'] ) )
@@ -76,10 +104,20 @@ if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 			}
 		}
 
+		/**
+		 * Get the currently stored error notice value.
+		 *
+		 * @return mixed The stored error notice value, or false if none.
+		 */
 		private function notice_enabled() {
 			return WC_Connect_Options::get_option( 'error_notice', false );
 		}
 
+		/**
+		 * Output the error notice markup for the current error.
+		 *
+		 * @return void
+		 */
 		private function show_notice() {
 			$link_status  = admin_url( 'admin.php?page=wc-status&tab=connect' );
 			$link_dismiss = wp_nonce_url(
@@ -123,7 +161,7 @@ if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 					get_edit_post_link( $product_id ),
 					$product_name
 				);
-			}
+			}//end if
 
 			if ( ! $message ) {
 				return;
@@ -143,4 +181,4 @@ if ( ! class_exists( 'WC_Connect_Error_Notice' ) ) {
 			echo '';
 		}
 	}
-}
+}//end if
