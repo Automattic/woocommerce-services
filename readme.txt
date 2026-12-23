@@ -91,6 +91,7 @@ This plugin relies on the following external services:
 * Fix   - Keep the tax an order was charged when it is edited after a refund, also when it has no payment date.
 * Fix   - Back up and clear the store's tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does.
 * Fix   - Keep your own state-wide tax rates from adding to an address's saved rates after the one-time correction of rates saved before 3.7.8 deletes one in an order with an exempt item.
+* Fix   - Ask the tax service again before an order is paid through a Store API batch request, when the order's last tax lookup failed.
 * Fix   - Only reuse a shipping service the same carrier offers for the current package, and clear the old error when retrying a label purchase.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 

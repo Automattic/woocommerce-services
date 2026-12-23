@@ -430,6 +430,30 @@ class WC_Connect_TaxJar_Integration {
 	private $order_taxes_before_payment = array();
 
 	/**
+	 * The route of the Store API request that last checked out or paid for each order, by
+	 * order id. See remember_store_api_order_route() and is_store_api_order_payment().
+	 *
+	 * @var array<int, string>
+	 */
+	private $store_api_order_routes = array();
+
+	/**
+	 * The outermost REST request being handled now: a batch request, not the requests in
+	 * it. See start_rest_request().
+	 *
+	 * @var WP_REST_Request|null
+	 */
+	private $outer_rest_request = null;
+
+	/**
+	 * Orders whose payment through the Store API was stopped in $outer_rest_request
+	 * because their total changed, by order id. See look_up_order_before_store_api_payment().
+	 *
+	 * @var array<int, true>
+	 */
+	private $store_api_payments_stopped = array();
+
+	/**
 	 * How the last lookup of each WooCommerce Subscriptions recurring cart went in this
 	 * request, by recurring cart key: 'answered', 'unanswered' (the tax service did not
 	 * answer) or 'none' (not looked up, or an answer about the address). Subscriptions
@@ -1201,6 +1225,9 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'before_woocommerce_pay_form', Closure::fromCallable( array( $this, 'look_up_order_on_pay_page' ) ), 10, 1 );
 		add_action( 'woocommerce_before_pay_action', Closure::fromCallable( array( $this, 'look_up_order_before_payment' ) ), 10, 1 );
 		add_action( 'woocommerce_store_api_checkout_order_processed', Closure::fromCallable( array( $this, 'look_up_order_before_store_api_payment' ) ), 10, 1 );
+		add_action( 'woocommerce_store_api_checkout_update_order_from_request', Closure::fromCallable( array( $this, 'remember_store_api_order_route' ) ), 10, 2 );
+		add_filter( 'rest_request_before_callbacks', Closure::fromCallable( array( $this, 'start_rest_request' ) ), PHP_INT_MIN, 3 );
+		add_filter( 'rest_request_after_callbacks', Closure::fromCallable( array( $this, 'finish_rest_request' ) ), PHP_INT_MAX, 3 );
 		$forget_untaxed_order_noted = Closure::fromCallable( array( $this, 'forget_untaxed_order_noted' ) );
 		add_action( 'woocommerce_before_order_object_save', $forget_untaxed_order_noted, 10, 1 );
 		// A WooCommerce Subscriptions subscription is an order that fires its own save hook.
@@ -10254,7 +10281,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function note_untaxed_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || $this->is_store_api_order_payment() || ! $this->order_got_no_tax( $order ) ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || $this->is_store_api_order_payment( $order ) || ! $this->order_got_no_tax( $order ) ) {
 			return;
 		}
 
@@ -10277,7 +10304,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order|mixed $order The order placed.
 	 */
 	private function mark_unanswered_checkout_order( $order ) {
-		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() || $this->is_store_api_order_payment() ) {
+		if ( ! $this->main_cart_lookup_unanswered || ! $order instanceof WC_Order || ! $order->get_id() || $this->is_store_api_order_payment( $order ) ) {
 			return;
 		}
 
@@ -10573,6 +10600,15 @@ class WC_Connect_TaxJar_Integration {
 	 * payment.
 	 * The Store API turns the exception into an error response.
 	 *
+	 * A batch request can hold several payments for the same order. Its customer sees the
+	 * new total only once the whole batch is answered, so the payments after the one that
+	 * was stopped are stopped too.
+	 *
+	 * WooCommerce recalculates the order before this. When WordPress was asked for a route
+	 * that is_store_api_call() does not know (WordPress's own /batch/v1, or
+	 * /wc/store/checkout/<id>), that recalculation already asked TaxJar. Its new total
+	 * stops the payment as well.
+	 *
 	 * Hooked to woocommerce_store_api_checkout_order_processed by init(). WooCommerce
 	 * fires it on the checkout route too, for the order a cart places: only the route that
 	 * pays for an existing order is handled here.
@@ -10581,27 +10617,107 @@ class WC_Connect_TaxJar_Integration {
 	 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When the lookup changed the order's total.
 	 */
 	private function look_up_order_before_store_api_payment( $order ) {
-		if ( ! $this->is_store_api_order_payment() ) {
+		if ( ! $this->is_store_api_order_payment( $order ) ) {
 			return;
 		}
 
-		if ( $this->ask_again_before_payment( $order ) && class_exists( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException::class ) ) {
+		$order_id      = (int) $order->get_id();
+		$total_before  = $this->order_totals_before_payment[ $order_id ] ?? null;
+		$total_changed = $this->ask_again_before_payment( $order );
+		if ( ! $total_changed && null !== $total_before ) {
+			$total_changed = wc_format_decimal( $order->get_total(), wc_get_price_decimals() ) !== $total_before;
+			unset( $this->order_totals_before_payment[ $order_id ] );
+		}
+
+		if ( $total_changed && null !== $this->outer_rest_request ) {
+			$this->store_api_payments_stopped[ $order_id ] = true;
+		} elseif ( isset( $this->store_api_payments_stopped[ $order_id ] ) ) {
+			$total_changed = true;
+		}
+
+		if ( $total_changed && class_exists( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException::class ) ) {
 			throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'wc_services_order_tax_updated', esc_html( $this->get_order_tax_updated_notice() ), 409 );
 		}
 	}
 
 	/**
-	 * Whether this request pays for an existing order through the Store API
+	 * Whether an order is being paid for as an existing order through the Store API
 	 * (POST /wc/store/v1/checkout/<id>). WooCommerce fires
 	 * woocommerce_store_api_checkout_order_processed there too, for that order, as it does
 	 * on the checkout route for the order a cart places.
 	 *
+	 * The payment can be one of the requests in a batch (POST /wc/store/v1/batch), or be
+	 * sent by code. The route WordPress was asked for is another one then, so the route of
+	 * the order's own request is checked. WooCommerce also registers its routes without a
+	 * version, and WordPress matches routes in any case.
+	 *
+	 * @param WC_Order|mixed $order The order.
 	 * @return bool
 	 */
-	private function is_store_api_order_payment() {
-		$route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
+	private function is_store_api_order_payment( $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			return false;
+		}
 
-		return is_string( $route ) && 1 === preg_match( '#^/?wc/store/v[0-9]+/checkout/[0-9]+/?$#', $route );
+		$route = $this->store_api_order_routes[ (int) $order->get_id() ] ?? $GLOBALS['wp']->query_vars['rest_route'] ?? '';
+
+		return is_string( $route )
+			&& 1 === preg_match( '#^/?wc/store/(?:v[0-9]+/)?checkout/([0-9]+)/?$#i', $route, $matches )
+			&& (int) $matches[1] === (int) $order->get_id();
+	}
+
+	/**
+	 * Remember the route of the Store API request that checks out or pays for an order.
+	 *
+	 * Hooked to woocommerce_store_api_checkout_update_order_from_request by init(), which
+	 * WooCommerce fires for the same request before
+	 * woocommerce_store_api_checkout_order_processed.
+	 *
+	 * @param WC_Order|mixed        $order   The order.
+	 * @param WP_REST_Request|mixed $request The request.
+	 */
+	private function remember_store_api_order_route( $order, $request = null ) {
+		if ( $order instanceof WC_Order && $order->get_id() && $request instanceof WP_REST_Request ) {
+			$this->store_api_order_routes[ (int) $order->get_id() ] = $request->get_route();
+		}
+	}
+
+	/**
+	 * Remember the outermost REST request while it is handled. See $outer_rest_request.
+	 *
+	 * Hooked to rest_request_before_callbacks by init().
+	 *
+	 * @param mixed                 $response The response so far. Returned as it is.
+	 * @param array                 $handler  The route's handler. Unused.
+	 * @param WP_REST_Request|mixed $request  The request.
+	 * @return mixed
+	 */
+	private function start_rest_request( $response, $handler = null, $request = null ) {
+		if ( null === $this->outer_rest_request && $request instanceof WP_REST_Request ) {
+			$this->outer_rest_request = $request;
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Forget the outermost REST request once it was handled, and the payments stopped in
+	 * it: its sender gets the answer now.
+	 *
+	 * Hooked to rest_request_after_callbacks by init().
+	 *
+	 * @param mixed                 $response The response. Returned as it is.
+	 * @param array                 $handler  The route's handler. Unused.
+	 * @param WP_REST_Request|mixed $request  The request.
+	 * @return mixed
+	 */
+	private function finish_rest_request( $response, $handler = null, $request = null ) {
+		if ( null !== $this->outer_rest_request && $request === $this->outer_rest_request ) {
+			$this->outer_rest_request         = null;
+			$this->store_api_payments_stopped = array();
+		}
+
+		return $response;
 	}
 
 	/**
