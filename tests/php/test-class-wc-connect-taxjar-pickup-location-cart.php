@@ -642,6 +642,7 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 		WC()->cart->calculate_totals();
 		WC()->session->set( 'chosen_shipping_methods', array( $this->zone_rate( 'flat_rate' ) ) );
 		WC()->cart->calculate_totals();
+		$this->assertSame( array( $this->zone_rate( 'flat_rate' ) ), WC()->session->get( 'chosen_shipping_methods' ), 'WooCommerce kept the chosen rate' );
 
 		$this->assertSame( array( '9 Main St', 'DENVER', '80202' ), $this->asked_at() );
 	}
@@ -655,6 +656,7 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 		WC()->cart->calculate_totals();
 		WC()->session->set( 'chosen_shipping_methods', array( 'pickup_location:0' ) );
 		WC()->cart->calculate_totals();
+		$this->assertSame( array( 'pickup_location:0' ), WC()->session->get( 'chosen_shipping_methods' ), 'WooCommerce kept the chosen rate' );
 
 		foreach ( $this->requests as $body ) {
 			$this->assertSame( '80202', $body['to_zip'] );
@@ -724,6 +726,7 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 		WC()->cart->calculate_totals();
 		WC()->session->set( 'chosen_shipping_methods', array( $this->zone_rate( 'flat_rate' ) ) );
 		WC()->cart->calculate_totals();
+		$this->assertSame( array( $this->zone_rate( 'flat_rate' ) ), WC()->session->get( 'chosen_shipping_methods' ), 'WooCommerce kept the chosen rate' );
 
 		$this->assertSame( array( '9 Main St', 'LITTLETON', '80120' ), $this->asked_at() );
 	}
