@@ -79,12 +79,15 @@ define( 'WC_SERVICES_E2E_TAX_STUB_RATE_IDS_OPTION', 'wc_services_e2e_tax_stub_ra
  * component would still create a rate row, and an extra row is noise in a
  * baseline suite.
  *
+ * @param string $zip ZIP the tax is looked up at.
+ *
  * @return array<string, float>
  */
-function wc_services_e2e_tax_stub_rates() {
+function wc_services_e2e_tax_stub_rates( $zip = '' ) {
 	return array(
 		'state_sales_tax_rate' => 0.0625,
-		'city_tax_rate'        => 0.02,
+		// 78664 is the pickup location's ZIP in pickup-location.spec.ts.
+		'city_tax_rate'        => '78664' === $zip ? 0.01 : 0.02,
 	);
 }
 
@@ -207,7 +210,7 @@ function wc_services_e2e_tax_stub_record_request( $path, $body ) {
  * @return array
  */
 function wc_services_e2e_tax_stub_taxes_response( array $body ) {
-	$rates    = wc_services_e2e_tax_stub_rates();
+	$rates    = wc_services_e2e_tax_stub_rates( isset( $body['to_zip'] ) ? (string) $body['to_zip'] : '' );
 	$combined = array_sum( $rates );
 	$items    = isset( $body['line_items'] ) && is_array( $body['line_items'] ) ? $body['line_items'] : array();
 
