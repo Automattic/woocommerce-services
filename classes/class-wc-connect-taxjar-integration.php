@@ -346,9 +346,10 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Ids of the rate rows TaxJar's answers were stored under in this request, as keys.
-	 * See drop_untaxed_shipping_taxes().
+	 * False for a row whose rate an overridden rate replaced in the last answer: the row
+	 * stays for the address's other customers. See drop_untaxed_shipping_taxes().
 	 *
-	 * @var array<int, true>
+	 * @var array<int, bool>
 	 */
 	private $rate_ids_written_in_request = array();
 
@@ -4524,7 +4525,7 @@ class WC_Connect_TaxJar_Integration {
 					// The row kept for a 0% rate too: its $0 shipping and fee taxes are left out
 					// (see drop_untaxed_shipping_taxes()).
 					if ( null !== $stored['row_id'] ) {
-						$this->rate_ids_written_in_request[ $stored['row_id'] ] = true;
+						$this->rate_ids_written_in_request[ $stored['row_id'] ] = ! $rate_overridden || null !== $stored['rate_id'];
 						$this->record_written_priority( $written, $tax_class, $priority, $rate_name );
 					}
 					++$priority;
@@ -4565,7 +4566,7 @@ class WC_Connect_TaxJar_Integration {
 					$rate_ids[ $priority - 1 ] = $stored['rate_id'];
 				}
 				if ( null !== $stored['row_id'] ) {
-					$this->rate_ids_written_in_request[ $stored['row_id'] ] = true;
+					$this->rate_ids_written_in_request[ $stored['row_id'] ] = ! $rate_overridden || null !== $stored['rate_id'];
 					$this->record_written_priority( $written, '', $priority, $rate_name );
 				}
 				++$priority;
@@ -4576,11 +4577,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 
 			$this->old_rule_line_taxed_by_state = false;
-			$deleted                            = $this->apply_old_rule_once();
-			if ( $rate_overridden ) {
-				$deleted += $this->remove_overridden_rates( $written, $location, $jurisdictions, $taxes['rate_ids'] );
-			}
-			$written = $this->without_deleted_priorities( $written, $location, $deleted );
+			$written                            = $this->without_deleted_priorities( $written, $location, $this->apply_old_rule_once() );
 
 			foreach ( $written as $tax_class => $class_written ) {
 				if ( ! $class_written['vat'] ) {
@@ -5682,7 +5679,18 @@ class WC_Connect_TaxJar_Integration {
 
 		$address = $this->get_rate_table_address( $location, false );
 		$top     = max( $priorities );
-		$names   = self::get_component_rate_names( $address->country(), $jurisdictions );
+
+		// The exact names a lookup gives the components TaxJar returns here. A component
+		// missing from the list only leaves its row in place once it stops being returned.
+		$names = array();
+		foreach ( self::LOOKUP_RATE_COMPONENTS as $component ) {
+			$name = self::generate_itemized_tax_rate_name( $component . '_tax_rate', $address->country(), $jurisdictions );
+
+			// VAT rows are country-wide, never an address's own.
+			if ( 'VAT' !== $name ) {
+				$names[] = $name;
+			}
+		}
 
 		foreach ( $this->get_rates_scoped_to_address( $address, $tax_class ) as $row ) {
 			if ( $row['tax_rate_priority'] <= $top || ! in_array( $row['tax_rate_name'], $names, true ) ) {
@@ -5693,78 +5701,6 @@ class WC_Connect_TaxJar_Integration {
 
 			WC_Tax::_delete_tax_rate( $row['tax_rate_id'] );
 		}
-	}
-
-	/**
-	 * The exact names a lookup gives the rows of the taxes TaxJar can answer for an address.
-	 *
-	 * A tax missing from the list only leaves its row in place once it stops being returned.
-	 *
-	 * @param string $country       Country of the address.
-	 * @param array  $jurisdictions County and city names, as used in the rows' names.
-	 * @return string[]
-	 */
-	private static function get_component_rate_names( $country, array $jurisdictions ) {
-		$names = array();
-		foreach ( self::LOOKUP_RATE_COMPONENTS as $component ) {
-			$name = self::generate_itemized_tax_rate_name( $component . '_tax_rate', $country, $jurisdictions );
-
-			// VAT rows are country-wide, never an address's own.
-			if ( 'VAT' !== $name ) {
-				$names[] = $name;
-			}
-		}
-
-		return $names;
-	}
-
-	/**
-	 * Remove the address's saved rates that an overridden rate replaces.
-	 *
-	 * A 0% rate normally leaves a saved row as it is (see store_answered_rate()), as it can be
-	 * about one order. An overridden rate is the whole rate, so a row left at TaxJar's rate
-	 * would be charged beside it, or instead of a 0% one, by everything WooCommerce taxes
-	 * from the table: fees, and orders whose lookup fails. That includes the rows saved
-	 * while the overridden rate was added to TaxJar's. A later lookup the filter
-	 * leaves alone saves TaxJar's rates again.
-	 *
-	 * Only rows with the name a lookup gives them, limited to exactly the address, in the
-	 * tax classes looked up. Rows saved by tax area are shared by other addresses, so
-	 * they stay. Orders keep the name and rate they were charged.
-	 *
-	 * @param array $written       Written priorities per tax class, see record_written_priority().
-	 * @param array $location      Location in the `to_*` shape, as written.
-	 * @param array $jurisdictions County and city names, as used in the rows' names.
-	 * @param array $rate_ids      Ids of the rows the lookup taxes under, by line.
-	 * @return array<int, array{tax_class: string, priority: int}> The rows it deleted, by id.
-	 */
-	private function remove_overridden_rates( array $written, array $location, array $jurisdictions, array $rate_ids ) {
-		$deleted = array();
-		if ( isset( $location[ self::TAX_AREA_LOCATION_KEY ] ) ) {
-			return $deleted;
-		}
-
-		$address = $this->get_rate_table_address( $location, false );
-		$names   = self::get_component_rate_names( $address->country(), $jurisdictions );
-		$charged = array_merge( array(), ...array_values( $rate_ids ) );
-
-		foreach ( array_keys( $written ) as $tax_class ) {
-			foreach ( $this->get_rates_scoped_to_address( $address, (string) $tax_class ) as $row ) {
-				if ( in_array( $row['tax_rate_id'], $charged, true ) || ! in_array( $row['tax_rate_name'], $names, true ) ) {
-					continue;
-				}
-
-				$this->_log( ':: Removing Tax Rate ' . $row['tax_rate_id'] . ' An Overridden Rate Replaces ::' );
-				WC_Tax::_delete_tax_rate( $row['tax_rate_id'] );
-
-				$deleted[ $row['tax_rate_id'] ] = array(
-					'tax_class' => sanitize_title( (string) $tax_class ),
-					'priority'  => $row['tax_rate_priority'],
-				);
-			}
-		}
-
-		return $deleted;
 	}
 
 	/**
@@ -12760,6 +12696,8 @@ class WC_Connect_TaxJar_Integration {
 	 * every rate it names, at 0% too. A $0 entry becomes a tax line saying the rate
 	 * applied. A rate a merchant entered keeps its entry.
 	 *
+	 * A tax under a row whose rate an overridden rate replaced is left out at any amount.
+	 *
 	 * @internal Hooked to woocommerce_calc_shipping_tax.
 	 *
 	 * @param array $taxes Shipping taxes by rate id.
@@ -12773,7 +12711,8 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		foreach ( $taxes as $rate_id => $tax ) {
-			if ( is_numeric( $tax ) && 0.0 === (float) $tax && isset( $this->rate_ids_written_in_request[ absint( $rate_id ) ] ) ) {
+			$charged = $this->rate_ids_written_in_request[ absint( $rate_id ) ] ?? null;
+			if ( false === $charged || ( $charged && is_numeric( $tax ) && 0.0 === (float) $tax ) ) {
 				unset( $taxes[ $rate_id ] );
 			}
 		}

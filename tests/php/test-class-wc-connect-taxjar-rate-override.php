@@ -462,6 +462,83 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Place an order as another customer at the same address, whose rate is overridden.
+	 *
+	 * @param float $rate Rate returned by the filter.
+	 */
+	private function as_another_customer( $rate ) {
+		unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		$this->start_new_request();
+		$this->override_rate( $rate );
+		$this->assertEqualsWithDelta( 110 * $rate, (float) $this->rest_create()->get_total_tax(), 0.001, 'The override was not charged.' );
+		remove_all_filters( 'woocommerce_services_override_tax_rate' );
+	}
+
+	/**
+	 * Refund a part of every line of an order, with its taxes, as the order screen does.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param float    $part  Part, from 0 to 1.
+	 * @return WC_Order_Refund
+	 */
+	private function refund( WC_Order $order, $part ) {
+		$items = array();
+		foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $id => $item ) {
+			$items[ $id ] = array(
+				'qty'          => 0,
+				'refund_total' => $part * (float) $item->get_total(),
+				'refund_tax'   => array_map(
+					static function ( $tax ) use ( $part ) {
+						return $part * (float) $tax;
+					},
+					$item->get_taxes()['total']
+				),
+			);
+		}
+
+		$refund = wc_create_refund(
+			array(
+				'order_id'   => $order->get_id(),
+				'amount'     => wc_format_decimal( $part * (float) $order->get_total(), 2 ),
+				'line_items' => $items,
+			)
+		);
+		$this->assertInstanceOf( WC_Order_Refund::class, $refund, is_wp_error( $refund ) ? $refund->get_error_message() : '' );
+
+		return wc_get_order( $refund->get_id() );
+	}
+
+	/**
+	 * The rate id and code of each of an order's tax lines.
+	 *
+	 * @param WC_Abstract_Order $order Order or refund.
+	 * @return array<int, string>
+	 */
+	private static function rate_codes( $order ) {
+		$codes = array();
+		foreach ( $order->get_taxes() as $tax ) {
+			$codes[ $tax->get_rate_id() ] = $tax->get_rate_code();
+		}
+
+		return $codes;
+	}
+
+	/**
+	 * Ids of the saved rows, by the tax in their name.
+	 *
+	 * @return array<string, int>
+	 */
+	private function row_ids() {
+		global $wpdb;
+		$ids = array();
+		foreach ( $wpdb->get_results( "SELECT * FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_priority, tax_rate_id" ) as $row ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$ids[ str_replace( 'MONTEZUMA DOLORES : ', '', $row->tax_rate_name ) ] = (int) $row->tax_rate_id;
+		}
+
+		return $ids;
+	}
+
+	/**
 	 * Percentages in the rate table, by "priority name".
 	 *
 	 * @return array<string, float>
@@ -480,10 +557,10 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	/**
 	 * The order's tax lines: item and shipping tax by label.
 	 *
-	 * @param WC_Order $order Order.
+	 * @param WC_Abstract_Order $order Order or refund.
 	 * @return array<string, float>
 	 */
-	private static function tax_lines( WC_Order $order ) {
+	private static function tax_lines( $order ) {
 		$lines = array();
 		foreach ( $order->get_taxes() as $tax ) {
 			$lines[ $tax->get_label() ] = round( (float) $tax->get_tax_total() + (float) $tax->get_shipping_tax_total(), 2 );
@@ -585,32 +662,96 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A 1% override replaces the rates saved before, also those of earlier 1% overrides, and keeps the Country row.
+	 * The rows are shared: a store can override the rate of some customers only.
+	 *
+	 * @testdox An override keeps the rates saved for the address's other customers, with a merchant's changes.
+	 *
+	 * @testWith [0]
+	 *           [0.01]
+	 *
+	 * @param float $rate Rate of the customers with an override.
 	 */
-	public function test_override_replaces_saved_rates() {
-		$ids = $this->save_added_on_top_rows();
-		$this->override_rate( 0.01 );
+	public function test_override_for_some_customers_keeps_the_saved_rates( $rate ) {
+		$this->checkout();
+		$ids = $this->row_ids();
+		$this->assertCount( 3, $ids );
 
-		$this->rest_create();
+		// The merchant unticks "Shipping" on the State rate.
+		WC_Tax::_update_tax_rate( $ids['State Sales Tax'], array( 'tax_rate_shipping' => 0 ) );
+		$expected = array(
+			'City Tax'        => 4.4,
+			'Special Tax'     => 0.44,
+			'State Sales Tax' => 2.9,
+		);
 
-		$this->assertSame( array( '5 MONTEZUMA DOLORES : Country Tax' => 1.0 ), $this->table() );
-		$this->assertNotEmpty( WC_Tax::_get_tax_rate( $ids['Country Tax'] ), 'The Country row was replaced instead of kept.' );
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->as_another_customer( $rate );
+
+			$this->start_new_request();
+			$this->assertSame( $expected, self::tax_lines( $this->checkout() ) );
+			$this->assertSame( $ids, $this->row_ids() );
+		}
 	}
 
 	/**
-	 * @testdox A 0 override removes the rates saved for the address.
+	 * @testdox After another customer's override, an earlier order recalculates and refunds under its own rates.
+	 *
+	 * @testWith [0]
+	 *           [0.01]
+	 *
+	 * @param float $rate Rate of the other customer.
 	 */
-	public function test_zero_override_removes_saved_rates() {
-		$this->save_added_on_top_rows();
-		$this->override_rate( 0 );
+	public function test_override_for_another_customer_leaves_earlier_orders( $rate ) {
+		$unpaid = $this->rest_create();
+		$paid   = $this->rest_create();
+		$paid->payment_complete();
+		$lines = self::tax_lines( $paid );
+		$codes = self::rate_codes( $paid );
+		$this->assertCount( 3, $codes );
 
-		$this->rest_create();
+		$this->as_another_customer( $rate );
 
-		$this->assertSame( array(), $this->table() );
+		$this->start_new_request();
+		$unpaid = $this->recalculate( $unpaid );
+		$this->assertSame( $lines, self::tax_lines( $unpaid ) );
+		$this->assertSame( $codes, self::rate_codes( $unpaid ) );
+
+		// The refund lines' names and codes are what the tax reports group by.
+		$this->as_another_customer( $rate );
+		$this->start_new_request();
+		foreach ( array( 0.25, 0.75 ) as $part ) {
+			$refund = $this->refund( $paid, $part );
+			$this->assertSame( $codes, self::rate_codes( $refund ) );
+			$this->assertSame( array_keys( $lines ), array_keys( self::tax_lines( $refund ) ) );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $paid->get_id() )->get_remaining_refund_amount(), 0.001 );
 	}
 
 	/**
-	 * WooCommerce taxes a cart fee, and a fee on Recalculate, from the rate table.
+	 * @testdox An order placed after another customer's override keeps the rates its cart showed.
+	 *
+	 * @testWith [0]
+	 *           [0.01]
+	 *
+	 * @param float $rate Rate of the other customer.
+	 */
+	public function test_override_for_another_customer_during_checkout( $rate ) {
+		$placed = $this->checkout();
+		$this->as_another_customer( $rate );
+
+		$this->start_new_request();
+		$order = $this->checkout();
+
+		$this->assertSame( self::tax_lines( $placed ), self::tax_lines( $order ) );
+		$this->assertSame( self::rate_codes( $placed ), self::rate_codes( $order ) );
+		foreach ( $order->get_taxes() as $tax ) {
+			$this->assertNotEmpty( WC_Tax::_get_tax_rate( $tax->get_rate_id() ) );
+		}
+	}
+
+	/**
+	 * WooCommerce taxes a cart fee, and a fee on Recalculate, from the rate table, where the
+	 * rows of the address's other customers stay.
 	 *
 	 * @testdox A fee is taxed at the overridden rate where TaxJar's rates were saved before.
 	 *
@@ -639,10 +780,9 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox An order whose lookup fails is taxed at the last overridden rate.
+	 * @testdox An order whose lookup fails is taxed at the last overridden rate where no other rate was saved.
 	 */
 	public function test_failed_lookup_uses_the_overridden_rate() {
-		$this->save_added_on_top_rows();
 		$this->override_rate( 0.01 );
 		$this->rest_create();
 
@@ -706,7 +846,6 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	 * @testdox The rates of a merchant and of other addresses stay, and a state-wide rate is not added to the override.
 	 */
 	public function test_override_leaves_other_rates() {
-		$this->save_added_on_top_rows();
 		$row       = array(
 			'tax_rate_country'  => 'US',
 			'tax_rate_state'    => 'CO',
@@ -788,7 +927,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The override replaces GST and PST in Canada.
+	 * @testdox The override replaces GST and PST in Canada, and their rows come back to their places.
 	 */
 	public function test_override_in_canada() {
 		$this->set_store( 'CA:BC', 'V6B 1A1', 'Vancouver' );
@@ -814,8 +953,16 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 		$this->override_rate( 0.01 );
 		$this->start_new_request();
 		$taxes = $this->look_up( $address );
-		$this->assertSame( array( '1 COUNTRY TAX' => 1.0 ), $this->table() );
-		$this->assertCount( 1, current( $taxes['rate_ids'] ) );
+		$this->assertSame(
+			array( '1 COUNTRY TAX' ),
+			array_map(
+				static function ( $id ) {
+					$row = WC_Tax::_get_tax_rate( $id );
+					return $row['tax_rate_priority'] . ' ' . $row['tax_rate_name'];
+				},
+				array_values( current( $taxes['rate_ids'] ) )
+			)
+		);
 
 		remove_all_filters( 'woocommerce_services_override_tax_rate' );
 		$this->start_new_request();
