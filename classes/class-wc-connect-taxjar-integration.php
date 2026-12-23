@@ -3768,6 +3768,9 @@ class WC_Connect_TaxJar_Integration {
 	 * store has a street address configured, and dropped the street slot from the
 	 * plugin's own pipeline whenever the street was empty.
 	 *
+	 * The address of the chosen Checkout block pickup location is kept: WooCommerce puts it
+	 * in the tuple before this runs. See is_chosen_pickup_location_address().
+	 *
 	 * @param array $address Positional taxable-address tuple, four or five elements.
 	 * @return array The tuple with the base address substituted for local pickup,
 	 *               its length clamped to four or five elements to match the input.
@@ -3798,7 +3801,7 @@ class WC_Connect_TaxJar_Integration {
 				$tax_based_on = 'base';
 		}
 
-		if ( 'base' == $tax_based_on ) {
+		if ( 'base' == $tax_based_on && ! $this->is_chosen_pickup_location_address( $address ) ) {
 			$store_settings = $this->get_store_settings();
 			$postcode       = $store_settings['postcode'];
 			$city           = strtoupper( $store_settings['city'] );
@@ -3815,6 +3818,41 @@ class WC_Connect_TaxJar_Integration {
 		 * consumer of this filter reads.
 		 */
 		return array_slice( $tuple, 0, max( 4, $tuple_length ) );
+	}
+
+	/**
+	 * Whether an address is the one of the Checkout block pickup location the shopper chose.
+	 *
+	 * WooCommerce taxes the cart there when `pickup_location:N` is chosen for the first
+	 * package. The address itself is compared, so a location that was deleted or has no full
+	 * address, and a store where WooCommerce's callback is removed, get false.
+	 *
+	 * @param array $address Positional taxable-address tuple, four or five elements.
+	 * @return bool
+	 */
+	private function is_chosen_pickup_location_address( $address ) {
+		// WooCommerce 11.2.2 and later leave out methods that are not listed for the cart.
+		$method_ids = function_exists( 'wc_get_chosen_shipping_method_ids' ) ? wc_get_chosen_shipping_method_ids() : array();
+		if ( 'pickup_location' !== reset( $method_ids ) ) {
+			return false;
+		}
+
+		$chosen_methods = WC()->session->get( 'chosen_shipping_methods', array() );
+		$chosen_method  = is_array( $chosen_methods ) ? reset( $chosen_methods ) : '';
+		if ( ! is_string( $chosen_method ) || 0 !== strpos( $chosen_method, 'pickup_location:' ) ) {
+			return false;
+		}
+
+		$index     = explode( ':', $chosen_method )[1];
+		$locations = get_option( 'pickup_location_pickup_locations', array() );
+		$location  = $locations[ $index ]['address'] ?? null;
+		if ( ! is_array( $location ) || empty( $location['country'] ) || empty( $location['postcode'] ) || empty( $location['city'] ) ) {
+			return false;
+		}
+
+		$pickup = Address::from_taxable_tuple( array( $location['country'], $location['state'] ?? '', $location['postcode'], $location['city'] ) );
+
+		return Address::from_taxable_tuple( $address )->jurisdiction_key() === $pickup->jurisdiction_key();
 	}
 
 	/**
