@@ -933,6 +933,30 @@ class WC_Connect_TaxJar_Integration {
 	private const LOOKUP_RATE_COMPONENTS = array( 'city', 'county', 'special', 'state_sales', 'state', 'country', 'gst', 'pst', 'qst' );
 
 	/**
+	 * The last word a rate row's name can have: "Tax" and its translations.
+	 *
+	 * Up to 3.7.4 it was in the language of the request that saved the row. These are the
+	 * translations on WordPress.org and in this plugin's own translation files.
+	 * See get_old_row_names().
+	 */
+	private const OLD_TAX_WORDS = array( 'Tax', 'Impuesto', 'Belasting', 'Daň', 'Порез', 'Impostos', 'مالیات', 'Moms', 'Налоги' );
+
+	/**
+	 * What a 0% row's name can end with, in the languages it is translated to on WordPress.org.
+	 *
+	 * Up to 3.7.4 it was in the language of the request that saved the row, as with
+	 * OLD_TAX_WORDS. See is_nullified_rate().
+	 */
+	private const OLD_NULLIFIED_LABELS = array(
+		'Manual Rate Nullified (Automated Taxes)',
+		'Ruční sazba zrušena (automatické daně)',
+		'Tipo manual anulado (impuestos automatizados)',
+		'Taxa manual anulada (impostos automatizados)',
+		'Handmatige waardering ongeldig gemaakt (geautomatiseerde belastingen)',
+		'Ручна стопа поништена (аутоматски порези)',
+	);
+
+	/**
 	 * WCS TaxJar integration constructor.
 	 *
 	 * @param WC_Connect_API_Client     $api_client          TaxJar API client.
@@ -4959,9 +4983,12 @@ class WC_Connect_TaxJar_Integration {
 
 		$address = $this->get_rate_table_address( $location, false );
 
+		$rows = $this->get_rates_scoped_to_address( $address, (string) $tax_class );
+		$rows = $this->rename_rows_with_old_names( $rows, $location, $answered, (string) $to_country, $jurisdictions );
+
 		$rows_by_name = array();
 		$fixed        = array();
-		foreach ( $this->get_rates_scoped_to_address( $address, (string) $tax_class ) as $row ) {
+		foreach ( $rows as $row ) {
 			if ( isset( $wanted[ $row['tax_rate_name'] ] ) ) {
 				$rows_by_name[ $row['tax_rate_name'] ][] = $row;
 			} else {
@@ -5013,6 +5040,142 @@ class WC_Connect_TaxJar_Integration {
 			$this->_log( ':: Moving Tax Rate ' . $row['tax_rate_id'] . ' From Priority ' . $row['tax_rate_priority'] . ' To ' . $wanted[ $name ] . ' ::' );
 			WC_Tax::_update_tax_rate( $row['tax_rate_id'], array( 'tax_rate_priority' => $wanted[ $name ] ) );
 		}
+	}
+
+	/**
+	 * Give the address's rows saved under an older version's name the name a lookup gives them now.
+	 *
+	 * The rest of the lookup finds a tax's row by that name. A row under an older name was
+	 * taken for a merchant's own: a 0% answer left it as it is, beside the rows the lookup
+	 * added, so an order taxed from the table was charged both. Up to 3.7.7 the 0% was
+	 * written into it.
+	 *
+	 * Only a row saved before the WOOTAX-416 rule and not rewritten since, limited to
+	 * exactly the address, not compound, at a priority a lookup saved it at, and with
+	 * exactly a name from get_old_row_names(). Only US rows: elsewhere the names have no
+	 * place in them, so they can't be told from a merchant's. The row keeps its id, rate
+	 * and Shipping setting. Orders keep the name and rate they were charged.
+	 *
+	 * @param array[] $rows          The address's rows, from get_rates_scoped_to_address().
+	 * @param array   $location      Location in the `to_*` shape, as written.
+	 * @param array   $answered      The answered rates, by TaxJar key, from get_answered_rates().
+	 * @param string  $to_country    Destination country.
+	 * @param array   $jurisdictions County and city names, as used in the rows' names.
+	 * @return array[] The rows, with their names now.
+	 */
+	private function rename_rows_with_old_names( array $rows, array $location, array $answered, $to_country, array $jurisdictions ) {
+		if ( 'US' !== $to_country ) {
+			return $rows;
+		}
+
+		$old = array();
+		foreach ( $rows as $index => $row ) {
+			if (
+				0 === $row['tax_rate_compound'] &&
+				in_array( $row['tax_rate_priority'], array( 1, 2, 3, 4 ), true ) &&
+				$this->gets_old_rule( $location, $row['tax_rate_id'], $row['tax_rate_name'] )
+			) {
+				$old[ $index ] = $row;
+			}
+		}
+
+		if ( empty( $old ) ) {
+			return $rows;
+		}
+
+		$names = self::get_old_row_names( $old, $jurisdictions );
+
+		// Up to 3.1.1: one row at priority 1 with all the taxes. It becomes the City row, which
+		// the answer then rewrites, or deletes for a 0% City. Only for a line the state taxes:
+		// that line's rates replace it.
+		$county   = trim( (string) ( $jurisdictions['county'] ?? '' ) );
+		$city     = trim( (string) ( $jurisdictions['city'] ?? '' ) );
+		$combined = null;
+		if ( '' !== $county . $city && self::is_taxed_by_state( $answered ) ) {
+			$state    = $this->get_rate_table_address( $location, false )->state_compact();
+			$combined = implode( '-', array_filter( array( 'US', $state, $county, $city ) ) ) . ' Tax';
+		}
+
+		foreach ( $old as $index => $row ) {
+			$key = $names[ $row['tax_rate_name'] ] ?? null;
+			if ( 1 === $row['tax_rate_priority'] && $combined === $row['tax_rate_name'] ) {
+				$key = 'city_tax_rate';
+			}
+			if ( null === $key ) {
+				continue;
+			}
+
+			$name = self::generate_itemized_tax_rate_name( $key, $to_country, $jurisdictions );
+			if ( $name === $row['tax_rate_name'] ) {
+				continue;
+			}
+
+			$this->_log( ':: Renaming Tax Rate ' . $row['tax_rate_id'] . ' From ' . $row['tax_rate_name'] . ' To ' . $name . ' ::' );
+			WC_Tax::_update_tax_rate( $row['tax_rate_id'], array( 'tax_rate_name' => $name ) );
+			$rows[ $index ]['tax_rate_name'] = $name;
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * The names older versions gave the row of one US tax at an address, with the tax's TaxJar key.
+	 *
+	 * For Denver, CO, and the same in the other languages (see OLD_TAX_WORDS):
+	 *
+	 * - 3.5.1 to 3.7.4: "DENVER DENVER : City Tax" for every tax, as now.
+	 * - 3.3.0 to 3.5.0: "DENVER : County Tax" and "State Sales Tax"; City and Special as now.
+	 * - 3.0.6 to 3.2.3: "City Tax", "County Tax", "Special Tax" and "State Sales Tax".
+	 *
+	 * A name with no place in it could be a merchant's own. It counts only when the
+	 * address's old rows are exactly the four rows one of those versions saved together,
+	 * one at each priority from 1 to 4.
+	 *
+	 * @param array[] $old           The address's old rows.
+	 * @param array   $jurisdictions County and city names, as used in the rows' names.
+	 * @return array<string, string> TaxJar keys, by row name.
+	 */
+	private static function get_old_row_names( array $old, array $jurisdictions ) {
+		$county = trim( (string) ( $jurisdictions['county'] ?? '' ) );
+		$place  = trim( $county . ' ' . trim( (string) ( $jurisdictions['city'] ?? '' ) ) );
+		$saved  = array_column( $old, 'tax_rate_priority', 'tax_rate_name' );
+
+		// Four rows, one at each priority: a set one lookup could have saved.
+		$is_set = 4 === count( $old ) && 4 === count( $saved ) && 4 === count( array_unique( $saved ) );
+
+		$names = array();
+		foreach ( '' === $place ? array() : self::OLD_TAX_WORDS as $word ) {
+			$bare  = array();
+			$now   = array();
+			$mixed = array();
+			foreach ( self::US_RATE_ORDER as $key ) {
+				$label = ucwords( str_replace( '_', ' ', str_replace( '_tax_rate', '', $key ) ) ) . ' ' . $word;
+
+				$bare[ $label ]               = $key;
+				$now[ "{$place} : {$label}" ] = $key;
+
+				if ( 'state_sales_tax_rate' === $key ) {
+					$mixed[ $label ] = $key;
+				} elseif ( 'county_tax_rate' === $key && '' !== $county ) {
+					$mixed[ "{$county} : {$label}" ] = $key;
+				} else {
+					$mixed[ "{$place} : {$label}" ] = $key;
+				}
+			}
+
+			$names += $now;
+			if ( '' !== $county ) {
+				$names[ "{$county} : County {$word}" ] = 'county_tax_rate';
+			}
+
+			foreach ( array( $bare, $mixed ) as $set ) {
+				if ( $is_set && ! array_diff_key( $set, $saved ) ) {
+					$names += $set;
+				}
+			}
+		}//end foreach
+
+		return $names;
 	}
 
 	/**
@@ -5749,6 +5912,7 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Such a row is 0% and its name ends with the label it is given. A merchant's own
 	 * 0% row has another name, and a row of ours the merchant set to a rate is theirs.
+	 * The label can be in another language, see OLD_NULLIFIED_LABELS.
 	 *
 	 * @param string|float $rate Rate percentage.
 	 * @param string       $name Row name.
@@ -5756,9 +5920,17 @@ class WC_Connect_TaxJar_Integration {
 	 * @return bool
 	 */
 	private static function is_nullified_rate( $rate, $name ) {
-		$label = self::get_nullified_rate_label();
+		if ( 0.0 !== (float) $rate ) {
+			return false;
+		}
 
-		return 0.0 === (float) $rate && substr( (string) $name, -strlen( $label ) ) === $label;
+		foreach ( array_merge( array( self::get_nullified_rate_label() ), self::OLD_NULLIFIED_LABELS ) as $label ) {
+			if ( substr( (string) $name, -strlen( $label ) ) === $label ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
