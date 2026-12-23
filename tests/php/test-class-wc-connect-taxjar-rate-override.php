@@ -48,6 +48,13 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	private $taxjar_down = false;
 
 	/**
+	 * Whether TaxJar taxes shipping. When it does not, the answer has no shipping rates.
+	 *
+	 * @var bool
+	 */
+	private $freight_taxable = true;
+
+	/**
 	 * Id of a product TaxJar answers as exempt.
 	 *
 	 * @var int
@@ -83,6 +90,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 		$this->reset_rate_table();
 		$this->rates             = self::DOLORES;
 		$this->taxjar_down       = false;
+		$this->freight_taxable   = true;
 		$this->exempt_product_id = 0;
 
 		update_option( 'woocommerce_calc_taxes', 'yes' );
@@ -206,13 +214,15 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 			);
 		}
 
+		$shipping = array_merge( $this->rates, array( 'combined_tax_rate' => $rate ) );
+
 		return array(
 			'body' => wp_json_encode(
 				array(
 					'tax' => array(
 						'rate'            => $rate,
 						'has_nexus'       => true,
-						'freight_taxable' => true,
+						'freight_taxable' => $this->freight_taxable,
 						'jurisdictions'   => array(
 							'county' => 'MONTEZUMA',
 							'city'   => 'DOLORES',
@@ -220,8 +230,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 						'breakdown'       => array(
 							'combined_tax_rate' => $rate,
 							'line_items'        => $lines,
-							'shipping'          => array_merge( $this->rates, array( 'combined_tax_rate' => $rate ) ),
-						),
+						) + ( $this->freight_taxable ? array( 'shipping' => $shipping ) : array() ),
 					),
 				)
 			),
@@ -755,13 +764,17 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	 *
 	 * @testdox A fee is taxed at the overridden rate where TaxJar's rates were saved before.
 	 *
-	 * @testWith [0, 0.0]
-	 *           [0.01, 1.2]
+	 * @testWith [0, true, 0.0]
+	 *           [0.01, true, 1.2]
+	 *           [0, false, 0.0]
+	 *           [0.01, false, 1.1]
 	 *
-	 * @param float $rate     Rate returned by the filter.
-	 * @param float $expected Tax on a $100 product, $10 shipping and a $10 fee.
+	 * @param float $rate            Rate returned by the filter.
+	 * @param bool  $freight_taxable Whether TaxJar taxes shipping.
+	 * @param float $expected        Tax on a $100 product, $10 shipping and a $10 fee.
 	 */
-	public function test_fee_is_taxed_at_the_overridden_rate( $rate, $expected ) {
+	public function test_fee_is_taxed_at_the_overridden_rate( $rate, $freight_taxable, $expected ) {
+		$this->freight_taxable = $freight_taxable;
 		$this->save_added_on_top_rows();
 		$this->override_rate( $rate );
 		add_action(
@@ -777,6 +790,33 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 
 		$this->start_new_request();
 		$this->assertEqualsWithDelta( $expected, (float) $this->recalculate( $order )->get_total_tax(), 0.001, 'Recalculate' );
+	}
+
+	/**
+	 * Only an override takes a saved rate off a fee. A 0% answer is about the product.
+	 *
+	 * @testdox Without an override, a fee beside a product answered at 0% is taxed at the saved rates.
+	 */
+	public function test_fee_keeps_the_saved_rates_without_an_override() {
+		$this->rest_create();
+		$this->start_new_request();
+		$this->rates           = array_fill_keys( array_keys( self::DOLORES ), 0.0 );
+		$this->freight_taxable = false;
+		add_action(
+			'woocommerce_cart_calculate_fees',
+			static function ( $cart ) {
+				$cart->add_fee( 'Handling', 10, true );
+			}
+		);
+
+		$this->assertSame(
+			array(
+				'City Tax'        => 0.4,
+				'Special Tax'     => 0.04,
+				'State Sales Tax' => 0.29,
+			),
+			self::tax_lines( $this->checkout() )
+		);
 	}
 
 	/**
