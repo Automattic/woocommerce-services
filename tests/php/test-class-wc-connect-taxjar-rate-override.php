@@ -927,7 +927,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The override replaces GST and PST in Canada, and their rows come back to their places.
+	 * @testdox The override replaces GST and PST in Canada, and leaves their rows to the address's other customers.
 	 */
 	public function test_override_in_canada() {
 		$this->set_store( 'CA:BC', 'V6B 1A1', 'Vancouver' );
@@ -949,12 +949,13 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 			'2 PST TAX' => 7.0,
 		);
 		$this->assertSame( $taxjar, $this->table() );
+		$ids = $this->row_ids();
 
 		$this->override_rate( 0.01 );
 		$this->start_new_request();
 		$taxes = $this->look_up( $address );
 		$this->assertSame(
-			array( '1 COUNTRY TAX' ),
+			array( '4 COUNTRY TAX' ),
 			array_map(
 				static function ( $id ) {
 					$row = WC_Tax::_get_tax_rate( $id );
@@ -968,6 +969,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Override extends WC_Unit_Test_Case {
 		$this->start_new_request();
 		$this->look_up( $address );
 		$this->assertSame( $taxjar, $this->table() );
+		$this->assertSame( $ids, $this->row_ids() );
 	}
 
 	/**

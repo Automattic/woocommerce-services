@@ -5059,8 +5059,10 @@ class WC_Connect_TaxJar_Integration {
 	 * cart could put the same tax in two rows and charge it twice from the table.
 	 *
 	 * The US taxes come first, in their usual order, so the rows saved before keep their
-	 * priorities. Any other rate follows, sorted by key. The combined rate and anything
-	 * that is not a rate are left out.
+	 * priorities. Any other rate follows, sorted by key, and the country rate is last: an
+	 * overridden rate is added as one (see replace_answered_rates()), and before GST and PST
+	 * it would take the place of their rows. The combined rate and anything that is not a
+	 * rate are left out.
 	 *
 	 * @param object|array $line A breakdown line of the answer: an item or shipping.
 	 * @return array<string, mixed> Rates by TaxJar key, such as `city_tax_rate`.
@@ -5075,6 +5077,12 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		ksort( $rates, SORT_STRING );
+
+		if ( array_key_exists( 'country_tax_rate', $rates ) ) {
+			$country_rate = $rates['country_tax_rate'];
+			unset( $rates['country_tax_rate'] );
+			$rates['country_tax_rate'] = $country_rate;
+		}
 
 		// The usual US order first, with the answer's values; the other rates after them.
 		return array_replace( array_intersect_key( array_flip( self::US_RATE_ORDER ), $rates ), $rates );
