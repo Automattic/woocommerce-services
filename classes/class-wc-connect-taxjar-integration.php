@@ -607,6 +607,15 @@ class WC_Connect_TaxJar_Integration {
 	private $unanswered_lookups = 0;
 
 	/**
+	 * How many lookups in this request the tax service refused with a 400 or 404, sent now
+	 * or cached. Not a request our own validation stopped. Compared like
+	 * $unanswered_lookups.
+	 *
+	 * @var int
+	 */
+	private $refused_lookups = 0;
+
+	/**
 	 * Whether the main cart's last lookup in this request got no answer.
 	 *
 	 * Reset before every total of the main cart. Read when an order is created from it.
@@ -616,8 +625,8 @@ class WC_Connect_TaxJar_Integration {
 	private $main_cart_lookup_unanswered = false;
 
 	/**
-	 * Orders whose Recalculate lookup got no answer, by order id. 'looked_up' until
-	 * WooCommerce starts calculating their taxes, then 'calculating'.
+	 * Orders whose Recalculate lookup got no answer, or was refused, by order id.
+	 * 'looked_up' until WooCommerce starts calculating their taxes, then 'calculating'.
 	 *
 	 * @var array<int, string>
 	 */
@@ -629,7 +638,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Taken before WooCommerce saves the posted items. 'address_before' is added then
 	 * (see find_recalculated_address_change()), and 'base_changes' once WooCommerce
-	 * starts calculating the taxes (see start_unanswered_recalculation()).
+	 * starts calculating the taxes (see start_unanswered_recalculation()). 'refused' is
+	 * whether the tax service refused the lookup with a 400 or 404: the order is then
+	 * changed only when its tax is kept.
 	 *
 	 * @var array<int, array>
 	 */
@@ -826,10 +837,10 @@ class WC_Connect_TaxJar_Integration {
 	private const TAX_BASE_EDITS_META_KEY = '_wc_connect_taxjar_tax_base_edits';
 
 	/**
-	 * Hidden order meta: a Recalculate whose lookup got no answer kept the order's tax and
-	 * said so in a note. A later Recalculate in the same outage that changes nothing adds
-	 * no second note. Holds the order's id, so a copy on another order does not count.
-	 * Taken off with LOOKUP_UNANSWERED_META_KEY.
+	 * Hidden order meta: a Recalculate whose lookup got no answer, or was refused, kept
+	 * the order's tax and said so in a note. A later Recalculate in the same outage that
+	 * changes nothing adds no second note. Holds the order's id, so a copy on another
+	 * order does not count. Taken off with LOOKUP_UNANSWERED_META_KEY, or by an answer.
 	 */
 	private const KEPT_TAX_NOTED_META_KEY = '_wc_connect_taxjar_kept_tax_noted';
 
@@ -2088,6 +2099,7 @@ class WC_Connect_TaxJar_Integration {
 			$shipping = $order->get_total_shipping();
 		}
 		$unanswered_before       = $this->unanswered_lookups;
+		$refused_before          = $this->refused_lookups;
 		$this->tax_address_order = $order instanceof WC_Order ? $order : null;
 		try {
 			$taxes = $this->calculate_tax(
@@ -2107,13 +2119,17 @@ class WC_Connect_TaxJar_Integration {
 
 		// WooCommerce then taxes the order from the rate table. If the lookup got no answer
 		// and no saved rate applies, the order keeps the tax it had, or gets no tax and a
-		// note when it had none (see note_recalculation()). Its taxes are read now, before
-		// WooCommerce saves the posted items. A locked order keeps its tax and is not noted.
+		// note when it had none (see note_recalculation()). A refused lookup (400 or 404) is
+		// no answer of "no tax" either: an order with tax keeps it. Its taxes are read now,
+		// before WooCommerce saves the posted items. A locked order keeps its tax and is not
+		// noted.
 		unset( $this->unanswered_recalculations[ (int) $order_id ], $this->unanswered_recalculation_snapshots[ (int) $order_id ] );
-		if ( $this->unanswered_lookups > $unanswered_before && doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) && ! $this->order_tax_is_locked( $order ) ) {
+		$refused = $this->refused_lookups > $refused_before;
+		if ( ( $this->unanswered_lookups > $unanswered_before || ( $refused && $order->get_taxes() ) ) && doing_action( 'wp_ajax_woocommerce_calc_line_taxes' ) && ! $this->order_tax_is_locked( $order ) ) {
 			$this->unanswered_recalculations[ (int) $order_id ] = 'looked_up';
 
 			$snapshot                   = $this->snapshot_order_taxes( $order );
+			$snapshot['refused']        = $refused;
 			$snapshot['edits']          = $this->get_order_tax_base_edits( $order );
 			$snapshot['address_before'] = $this->find_recalculated_address_change( $order, $address, $snapshot['edits']['address'] );
 
@@ -6872,6 +6888,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( in_array( $response_code, $save_error_codes ) ) {
 			$this->_log( 'Retrieved the error from the cache. Received (' . $response['response']['code'] . '): ' . $response['body'] );
 			$this->_error( 'Error retrieving the tax rates. Received (' . $response['response']['code'] . '): ' . $response['body'] );
+			++$this->refused_lookups;
 			return false;
 		}
 
@@ -10978,7 +10995,9 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * Other calculations keep them unless the tax service answered (see
 	 * forget_answered_order_tax_base_edits()): one that asks nothing keeps the tax as it
-	 * was, and one whose lookup gets no answer can't see edits made in earlier requests.
+	 * was, and one whose lookup gets no answer can't see edits made in earlier requests. A
+	 * refused Recalculate forgets them only when it keeps the order's tax (see
+	 * keep_tax_after_unanswered_recalculation()).
 	 *
 	 * Hooked to woocommerce_order_before_calculate_taxes by init(), after
 	 * start_unanswered_recalculation().
@@ -10987,7 +11006,7 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Abstract_Order|mixed $order The order whose taxes are calculated.
 	 */
 	private function forget_order_tax_base_edits( $args, $order ) {
-		if ( $order instanceof WC_Order && $order->get_id() && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
+		if ( $order instanceof WC_Order && $order->get_id() && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) && empty( $this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['refused'] ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
 			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 		}
 	}
@@ -11046,6 +11065,10 @@ class WC_Connect_TaxJar_Integration {
 	 * When the order still has tax, the note says which moved line got none, because no
 	 * saved rate applies in its new class.
 	 *
+	 * After a lookup the tax service refused (400 or 404), an order that had tax keeps it
+	 * in the same way, but is not marked: asking again gets the same answer until the
+	 * address changes. Nothing else is done for a refusal.
+	 *
 	 * See calculate_backend_totals().
 	 *
 	 * Hooked to woocommerce_order_after_calculate_totals by init().
@@ -11070,13 +11093,17 @@ class WC_Connect_TaxJar_Integration {
 			// Read before the mark below: a kept tax is noted once per outage.
 			$was_unanswered = $this->order_records_unanswered_lookup( $order );
 
-			// Its tax came from the saved rates, was kept, or is none: the next recalculation asks again.
-			$this->mark_unanswered_lookup( $order );
+			// Its tax came from the saved rates, was kept, or is none: the next recalculation
+			// asks again. Not after a refusal, which would get the same answer.
+			$refused = ! empty( $snapshot['refused'] );
+			if ( ! $refused ) {
+				$this->mark_unanswered_lookup( $order );
+			}
 
 			if ( ! $this->order_got_no_tax( $order ) ) {
 				// The order still has tax, so it gets no untaxed-order note: say which moved
 				// line got none, because no saved rate applies in its new class.
-				foreach ( array_keys( $notes ) as $item_id ) {
+				foreach ( $refused ? array() : array_keys( $notes ) as $item_id ) {
 					$item = $order->get_item( $item_id );
 					if ( $item instanceof WC_Order_Item_Product && $this->item_got_no_saved_rate( $item ) ) {
 						$notes[ $item_id ] .= ' ' . sprintf(
@@ -11193,7 +11220,7 @@ class WC_Connect_TaxJar_Integration {
 	 * one of them: it is taxed at the order's recorded rates of its new class, or gets
 	 * none and the note names it (see plan_reapplied_order_taxes()). A Recalculate that
 	 * changes nothing while the order is still marked from an earlier one that kept its
-	 * tax adds no second note.
+	 * tax, or that is refused again, adds no second note.
 	 *
 	 * @param WC_Order $order          The recalculated order.
 	 * @param array    $snapshot       Its taxes before Recalculate, with address_before and base_changes.
@@ -11242,7 +11269,13 @@ class WC_Connect_TaxJar_Integration {
 
 		// Nothing changed since an earlier Recalculate in this outage noted the kept tax.
 		$noted = (string) $order->get_id() === (string) $order->get_meta( self::KEPT_TAX_NOTED_META_KEY );
-		if ( $moved || ! ( $was_unanswered && $noted && ! $changed ) ) {
+		if ( ! empty( $snapshot['refused'] ) ) {
+			// A refusal is an answer about the address: an earlier outage's mark goes, as on a REST edit.
+			$this->unmark_unanswered_lookup( $order );
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+			$order->update_meta_data( self::KEPT_TAX_NOTED_META_KEY, (string) $order->get_id() );
+		}
+		if ( $moved || ! ( ( $was_unanswered || ! empty( $snapshot['refused'] ) ) && $noted && ! $changed ) ) {
 			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
 			// Saved with the order, which WooCommerce saves once it has totalled it.
 			$order->update_meta_data( self::KEPT_TAX_NOTED_META_KEY, (string) $order->get_id() );
@@ -12789,7 +12822,7 @@ class WC_Connect_TaxJar_Integration {
 		$this->update_no_tax_charged( $order, $answered );
 
 		// The tax service answered, so no earlier lookup is left to ask again.
-		if ( $answered && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) && ( $order->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) || $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) ) ) {
+		if ( $answered && ! isset( $this->orders_unanswered_in_request[ (int) $order->get_id() ] ) && ( $order->meta_exists( self::LOOKUP_UNANSWERED_META_KEY ) || $order->meta_exists( self::TAX_BEFORE_SAVED_RATES_META_KEY ) || $order->meta_exists( self::KEPT_TAX_NOTED_META_KEY ) ) ) {
 			$this->unmark_unanswered_lookup( $order );
 		}
 	}

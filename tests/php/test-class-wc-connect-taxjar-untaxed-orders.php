@@ -55,6 +55,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $seen_timeouts = array();
 
 	/**
+	 * The city part of the tax service's answer. The state part is 2.9%.
+	 *
+	 * @var float
+	 */
+	private $city_rate = 0.031;
+
+	/**
 	 * Failures the integration remembered with set_transient(), as name => expiration.
 	 *
 	 * @var array<string, int>
@@ -326,7 +333,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$rates      = array(
 			'state_tax_rate' => 'no_tax' === $this->taxjar ? 0 : 0.029,
-			'city_tax_rate'  => 'no_tax' === $this->taxjar ? 0 : 0.031,
+			'city_tax_rate'  => 'no_tax' === $this->taxjar ? 0 : $this->city_rate,
 		);
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
@@ -5019,5 +5026,411 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertSame( (string) $renewal->get_id(), $renewal->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal is marked' );
 		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $renewal ) );
 		$this->assertSame( (string) $subscription->get_id(), wc_get_order( $subscription->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription stays marked' );
+	}
+
+	// -------------------------------------------------------------------------
+	// Order screen edits that WooCommerce taxes from the rate table alone (WOOTAX-509).
+	// The buttons run WooCommerce's own AJAX handlers. The rate is 8.81%.
+
+	/**
+	 * Press a button of the order screen, in its own request, through WooCommerce's handler.
+	 *
+	 * @param string   $action The AJAX action, without 'woocommerce_'.
+	 * @param WC_Order $order  Order.
+	 * @param array    $post   Optional: posted fields that differ from the order's Denver address.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_button( $action, WC_Order $order, array $post = array() ) {
+		global $wp_current_filter;
+
+		$this->start_new_request();
+
+		$_POST = array_merge(
+			array(
+				'order_id' => $order->get_id(),
+				'country'  => 'US',
+				'state'    => 'CO',
+				'postcode' => '80202',
+				'city'     => 'Denver',
+				'street'   => '1 Test St',
+			),
+			// The browser sends the lines with Recalculate, and with the others only while one is being edited.
+			'calc_line_taxes' === $action ? array( 'items' => http_build_query( $this->order_screen_form( $order ) ) ) : array(),
+			$post
+		);
+
+		$_REQUEST['security'] = wp_create_nonce( 'calc_line_taxes' === $action ? 'calc-totals' : 'order-item' );
+
+		// Not an Exception: the handlers catch those.
+		$end_request = static function () {
+			return static function ( $message ) {
+				throw new Error( '-1' === (string) $message ? 'WooCommerce refused the request.' : 'End of the AJAX request.' );
+			};
+		};
+		$running     = $wp_current_filter;
+		$buffers     = ob_get_level();
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		add_filter( 'wp_die_ajax_handler', $end_request );
+		ob_start();
+		try {
+			do_action( 'wp_ajax_woocommerce_' . $action );
+		} catch ( Error $error ) {
+			$this->assertSame( 'End of the AJAX request.', $error->getMessage(), (string) $error );
+		} finally {
+			$response = '';
+			while ( ob_get_level() > $buffers ) {
+				$response .= ob_get_clean();
+			}
+			// The request ended inside the action, which WordPress still counts as running.
+			$wp_current_filter = $running; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Ends the action.
+			remove_filter( 'wp_die_ajax_handler', $end_request );
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			$_POST = array();
+			unset( $_REQUEST['security'] );
+		}
+		$this->assertStringNotContainsString( '"success":false', $response );
+		$this->start_new_request();
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * An unpaid order taxed at 8.81% by Recalculate. Then the tax service fails and, when
+	 * asked, the store's saved rates are gone.
+	 *
+	 * @param array      $lines       One [ amount, tax class ] per line.
+	 * @param string|int $outage      How the tax service fails next.
+	 * @param bool       $saved_rates Whether the saved rates stay.
+	 * @return WC_Order
+	 */
+	private function order_at_881( array $lines = array( array( 100, '' ) ), $outage = 500, $saved_rates = false ) {
+		$this->city_rate = 0.0591;
+		$this->taxjar    = 'answer';
+
+		$order = wc_create_order();
+		$order->set_address( self::address(), 'billing' );
+		$order->set_address( self::address(), 'shipping' );
+		foreach ( $lines as list( $price, $tax_class ) ) {
+			$order->add_product( $this->create_priced_product( $price, $tax_class ), 1 );
+		}
+		$order->set_status( 'pending' );
+		$order->calculate_totals( false );
+		$order->save();
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assertGreaterThan( 0.0, (float) $order->get_total_tax(), 'Taxed first.' );
+
+		if ( ! $saved_rates ) {
+			$this->reset_rate_table();
+		}
+		$this->forget_cached_answers();
+		$this->taxjar = $outage;
+
+		return $order;
+	}
+
+	/**
+	 * A product with a price and a tax class.
+	 *
+	 * @param float  $price     Price.
+	 * @param string $tax_class Tax class.
+	 * @return WC_Product
+	 */
+	private function create_priced_product( $price, $tax_class = '' ) {
+		if ( 'reduced-rate' === $tax_class && ! in_array( 'reduced-rate', WC_Tax::get_tax_class_slugs(), true ) ) {
+			WC_Tax::create_tax_class( 'Reduced rate' );
+		}
+		$product = $this->create_product();
+		$product->set_name( trim( "Product $price $tax_class" ) );
+		$product->set_regular_price( (string) $price );
+		$product->set_tax_class( $tax_class );
+		$product->save();
+
+		return $product;
+	}
+
+	/**
+	 * The notes this plugin wrote about the order's tax, newest first, as plain text.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function tax_notes( WC_Order $order ) {
+		$notes = array();
+		foreach ( $this->notes( $order ) as $note ) {
+			$note = html_entity_decode( wp_strip_all_tags( $note ), ENT_QUOTES );
+			if ( preg_match( '/\btax\b/i', $note ) ) {
+				$notes[] = $note;
+			}
+		}
+
+		return $notes;
+	}
+
+	/**
+	 * Assert an order's tax and total, on the order and on its lines, and that it is not
+	 * reported as an order with no tax.
+	 *
+	 * @param float    $tax   Expected tax.
+	 * @param float    $total Expected total.
+	 * @param WC_Order $order Order.
+	 */
+	private function assert_tax_and_total( $tax, $total, WC_Order $order ) {
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'Tax. Notes: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertEqualsWithDelta( $total, (float) $order->get_total(), 0.001, 'Total' );
+
+		$tax_lines = 0.0;
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$tax_lines += (float) $tax_line->get_tax_total() + (float) $tax_line->get_shipping_tax_total();
+		}
+		$this->assertEqualsWithDelta( $tax, $tax_lines, 0.001, 'The tax lines add up to the tax' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Not noted untaxed' );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'The admin notice lists nothing' );
+	}
+
+	/**
+	 * Assert whether an order is marked to be looked up again, and shows it.
+	 *
+	 * @param bool     $marked Whether it is marked.
+	 * @param WC_Order $order  Order.
+	 */
+	private function assert_marked( $marked, WC_Order $order ) {
+		$this->assertSame( $marked ? (string) $order->get_id() : '', $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Mark' );
+		$this->assertSame( $marked ? 1 : 0, substr_count( $this->order_totals_after_tax( $order ), 'Tax not calculated:' ), 'Row on the order screen' );
+	}
+
+	/**
+	 * Every refusal, in each order storage.
+	 *
+	 * @return array
+	 */
+	public function provide_refused_address_and_storage() {
+		$cases = array();
+		foreach ( $this->provide_refused_address() as $name => list( $refusal ) ) {
+			foreach ( $this->provide_order_storage() as $storage => list( $hpos ) ) {
+				$cases[ "$name, $storage" ] = array( $refusal, $hpos );
+			}
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * @testdox Recalculate that the tax service refuses with a 400 or 404 keeps an unpaid order's tax, says so once, and is not marked: asking again gets the same answer.
+	 *
+	 * @dataProvider provide_refused_address_and_storage
+	 *
+	 * @param string $refusal How the tax service refuses.
+	 * @param bool   $hpos    Whether orders are stored in the HPOS tables.
+	 */
+	public function test_refused_recalculate_keeps_an_unpaid_orders_tax( $refusal, $hpos ) {
+		$this->use_order_storage( $hpos );
+		$order   = $this->order_at_881( array( array( 100, '' ) ), $refusal );
+		$lookups = $this->lookups;
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked' );
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array( self::kept_tax_note() ), $this->tax_notes( $order ) );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assertCount( 1, $this->tax_notes( $order ), 'Noted once' );
+	}
+
+	/**
+	 * @testdox A refused Recalculate after the quantity was changed and saved taxes the new amount at the order's recorded rates.
+	 *
+	 * @dataProvider provide_refused_address
+	 *
+	 * @param string $refusal How the tax service refuses.
+	 */
+	public function test_refused_recalculate_after_a_saved_quantity_uses_the_recorded_rates( $refusal ) {
+		$order   = $this->order_at_881( array( array( 100, '' ) ), $refusal );
+		$item_id = current( $order->get_items() )->get_id();
+		$order   = $this->press_save(
+			$order,
+			$this->order_screen_form(
+				$order,
+				array(
+					$item_id => array(
+						'qty'   => 2,
+						'total' => 200,
+					),
+				)
+			)
+		);
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 17.62, 217.62, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array( self::failed_lookup_note() . ' ' . self::updated_note( '8.81', '17.62' ) ), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * The note for tax the order's recorded rates moved.
+	 *
+	 * @param string $from Tax before.
+	 * @param string $to   Tax after.
+	 * @return string
+	 */
+	private static function updated_note( $from, $to ) {
+		return "Tax updated from \$$from to \$$to because the order changed. The tax rates already saved on the order were used.";
+	}
+
+	/**
+	 * @testdox A refused Recalculate after a product or shipping was added taxes it at the order's recorded rates.
+	 */
+	public function test_refused_recalculate_after_a_line_was_added_uses_the_recorded_rates() {
+		$order = $this->order_at_881( array( array( 100, '' ) ), 'not_found' );
+		$this->press_add_items( $order, $this->create_priced_product( 50 ) );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 13.22, 163.22, $order );
+		$this->assert_marked( false, $order );
+		$this->assertCount( 1, $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox A refused Recalculate after shipping was added taxes it at the order's recorded rates.
+	 */
+	public function test_refused_recalculate_after_shipping_was_added_uses_the_recorded_rates() {
+		$shipping = new WC_Order_Item_Shipping();
+		$shipping->set_name( 'Flat rate' );
+		$shipping->set_method_id( 'flat_rate' );
+		$shipping->set_total( '20' );
+		$order = $this->order_at_881( array( array( 100, '' ) ), 'answer' );
+		$order->add_item( $shipping );
+		$order->save();
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assertEqualsWithDelta( 10.57, (float) $order->get_total_tax(), 0.001, 'Taxed with $20 shipping.' );
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 'not_found';
+		$shipping     = current( $order->get_shipping_methods() );
+		$shipping_id  = $shipping->get_id();
+		$form         = array_merge(
+			$this->order_screen_form( $order ),
+			array(
+				'shipping_method_id'    => array( $shipping_id ),
+				'shipping_method'       => array( $shipping_id => 'flat_rate' ),
+				'shipping_method_title' => array( $shipping_id => 'Flat rate' ),
+				'shipping_cost'         => array( $shipping_id => '10' ),
+				'shipping_taxes'        => array( $shipping_id => $shipping->get_taxes()['total'] ),
+			)
+		);
+		$order        = $this->press_save( $order, $form );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 9.69, 119.69, $order );
+		$this->assert_marked( false, $order );
+	}
+
+	/**
+	 * @testdox A refused Recalculate for a new address keeps the tax with the note about the new address, as with no answer.
+	 */
+	public function test_refused_recalculate_for_a_new_address_keeps_the_tax() {
+		$order = $this->order_at_881( array( array( 100, '' ) ), 'zip_not_in_state' );
+
+		$order = $this->press_button( 'calc_line_taxes', $order, array( 'postcode' => '90210' ) );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( false, $order );
+		$this->assertStringStartsWith( 'Tax could not be updated for the new address, because the tax service did not answer or did not accept the address.', $this->tax_notes( $order )[0] );
+	}
+
+	/**
+	 * @testdox A refused Recalculate takes off the mark an earlier outage left, and an answer after it lets the next refusal be noted again.
+	 */
+	public function test_refused_recalculate_takes_off_the_mark_of_an_earlier_outage() {
+		$order = $this->press_button( 'calc_line_taxes', $this->order_at_881() );
+		$this->assert_marked( true, $order );
+
+		$this->taxjar = 'not_found';
+		$order        = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array( self::kept_tax_note() ), $this->tax_notes( $order ), 'The same note is not added again.' );
+
+		$this->taxjar = 'answer';
+		$this->forget_cached_answers();
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = 'not_found';
+		$order        = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assertCount( 2, array_keys( $this->tax_notes( $order ), self::kept_tax_note(), true ), 'Noted again after an answer.' );
+	}
+
+	/**
+	 * @testdox A refused Recalculate the store's saved rates cover changes nothing it did not change before: no note, and an earlier mark stays.
+	 */
+	public function test_refused_recalculate_with_saved_rates_is_quiet() {
+		$order = $this->press_button( 'calc_line_taxes', $this->order_at_881( array( array( 100, '' ) ), 500, true ) );
+		$this->assert_marked( true, $order );
+		$notes = $this->notes( $order );
+
+		$this->taxjar = 'not_found';
+		$order        = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( true, $order );
+		$this->assertSame( $notes, $this->notes( $order ) );
+	}
+
+	/**
+	 * @testdox A refused Recalculate of an order that never had tax, or that is VAT exempt, stays at $0 with no note and no mark.
+	 */
+	public function test_refused_recalculate_of_an_untaxed_or_exempt_order_says_nothing() {
+		$exempt = $this->order_at_881( array( array( 100, '' ) ), 'not_found' );
+		$exempt->update_meta_data( 'is_vat_exempt', 'yes' );
+		$exempt->save();
+
+		foreach ( array( $this->admin_order(), $exempt ) as $order ) {
+			$order = $this->press_button( 'calc_line_taxes', $order );
+
+			$this->assert_tax_and_total( 0.0, 100.0, $order );
+			$this->assert_marked( false, $order );
+			$this->assertSame( array(), $this->tax_notes( $order ) );
+		}
+	}
+
+	/**
+	 * @testdox Recalculate that our own checks stop, or for a state the store has no nexus in, is not a refusal: WooCommerce's result stands.
+	 */
+	public function test_recalculate_that_sends_nothing_is_not_a_refusal() {
+		$cases = array(
+			'no ZIP code'      => array( 'postcode' => '' ),
+			'no nexus'         => array(
+				'state'    => 'NY',
+				'postcode' => '10001',
+				'city'     => 'New York',
+			),
+			'malformed ZIP'    => array( 'postcode' => '8020A' ),
+			'no store country' => array(),
+		);
+		foreach ( $cases as $name => $address ) {
+			update_option( 'woocommerce_default_country', 'US:CO' );
+			$order = $this->order_at_881( array( array( 100, '' ) ), 'not_found' );
+			if ( 'no store country' === $name ) {
+				update_option( 'woocommerce_default_country', '' );
+			}
+			$lookups = $this->lookups;
+
+			$order = $this->press_button( 'calc_line_taxes', $order, $address );
+
+			$this->assertSame( $lookups, $this->lookups, "$name: nothing sent" );
+			$this->assert_tax_and_total( 0.0, 100.0, $order );
+			$this->assert_marked( false, $order );
+			$this->assertSame( array(), $this->tax_notes( $order ), $name );
+		}
 	}
 }
