@@ -5671,7 +5671,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Deleting a line, or adding one to an order with a coupon, while a quantity is still being edited asks the tax service: with no answer the tax is kept and marked, after a refusal kept and not marked.
+	 * @testdox Deleting a line, or adding one to an order with a coupon, while a quantity is still being edited asks the tax service: with no answer or a refusal the tax is kept and the order marked.
 	 */
 	public function test_order_screen_edit_with_unsaved_quantity_keeps_the_tax_after_a_failed_lookup() {
 		$this->create_ten_dollar_coupon();
@@ -6084,6 +6084,328 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$this->assert_tax_and_total( 0.0, $net - 100, $order );
 			$this->assert_marked( false, $order );
 		}
+	}
+
+	/**
+	 * An order with a $100 Standard and a $40 Reduced rate line, each taxed at 8.81% by its
+	 * own class's rates, and an optional $10 shipping line. The first line is then set to
+	 * quantity 2 with Save, which gives every line every rate of the order, the other
+	 * class's at $0.
+	 *
+	 * @param string|int  $outage   How the tax service fails next.
+	 * @param string|null $shipping Optional: 'taxed' or 'untaxed' shipping.
+	 * @return WC_Order
+	 */
+	private function saved_order_in_two_classes( $outage = 500, $shipping = null ) {
+		$order = $this->order_at_881( array( array( 100, '' ), array( 40, 'reduced-rate' ) ), 'answer', true );
+		if ( $shipping ) {
+			$item = new WC_Order_Item_Shipping();
+			$item->set_method_id( 'flat_rate' );
+			$item->set_total( '10' );
+			if ( 'taxed' === $shipping ) {
+				$line_taxes = current( $order->get_items() )->get_taxes()['total'];
+				$item->set_taxes( array( 'total' => array_map( static fn( $tax ) => (string) ( $tax / 10 ), $line_taxes ) ) );
+			}
+			$order->add_item( $item );
+			$order->update_taxes();
+			$order->calculate_totals( false );
+			$order->save();
+		}
+		$this->reset_rate_table();
+		$this->forget_cached_answers();
+		$this->taxjar = $outage;
+
+		$form = array_merge( $this->shipping_method_form( $order, 'flat_rate' ), $this->two_of_the_first_line( $order ) );
+
+		return $this->press_save( $order, $form );
+	}
+
+	/**
+	 * Assert each line and fee of an order is taxed at 8.81% once.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function assert_each_line_taxed_once( WC_Order $order ) {
+		foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item ) {
+			$this->assertEqualsWithDelta( 0.0881 * (float) $item->get_total(), (float) $item->get_total_tax(), 0.011, $item->get_name() );
+		}
+	}
+
+	/**
+	 * @testdox Add fee after Save, on an order in two tax classes with no saved rates, taxes the fee in its own class only.
+	 */
+	public function test_fee_added_after_save_is_taxed_in_one_class() {
+		$order = $this->press_button( 'add_order_fee', $this->saved_order_in_two_classes(), array( 'amount' => '20' ) );
+
+		$this->assertCount( 1, $order->get_fees() );
+		$this->assert_each_line_taxed_once( $order );
+		$this->assert_marked( true, $order );
+	}
+
+	/**
+	 * @testdox A REST edit after Save that replaces the only Standard line with a fee taxes the fee at that line's own rates.
+	 */
+	public function test_fee_that_replaces_the_last_line_of_a_class_after_save_is_taxed_in_one_class() {
+		$order = $this->saved_order_in_two_classes();
+
+		$order = $this->rest_update(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => array_key_first( $order->get_items() ),
+						'quantity' => 0,
+					),
+				),
+				'fee_lines'  => array(
+					array(
+						'name'  => 'Service',
+						'total' => '20',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $order->get_items() );
+		$this->assertCount( 1, $order->get_fees() );
+		$this->assert_each_line_taxed_once( $order );
+	}
+
+	/**
+	 * @testdox A product added after Save to an order with a coupon, whose Reduced rate has no saved rates, is taxed in its own class only.
+	 */
+	public function test_product_added_after_save_to_a_couponed_order_is_taxed_in_one_class() {
+		if ( ! self::adding_a_product_calculates() ) {
+			$this->markTestSkipped( 'Adding a product calculates nothing before WooCommerce 11.4.' );
+		}
+		$this->create_ten_dollar_coupon();
+		$order = $this->order_at_881( array( array( 100, '' ), array( 40, 'reduced-rate' ) ), 500, true );
+		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
+		$this->delete_saved_rates_of_class( 'reduced-rate' );
+		$order = $this->press_save( $order, $this->two_of_the_first_line( $order ) );
+
+		$added = array(
+			'id'  => $this->create_priced_product( 50 )->get_id(),
+			'qty' => 1,
+		);
+		$order = $this->press_button( 'add_order_item', $order, array( 'data' => array( $added ) ) );
+
+		$this->assertCount( 3, $order->get_items() );
+		$this->assert_each_line_taxed_once( $order );
+	}
+
+	/**
+	 * @testdox A Recalculate with no answer or a refusal, after Save and after a product moved to the Reduced rate class, taxes the moved line in its new class only.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_moved_line_after_save_is_taxed_in_one_class( $failure ) {
+		$order   = $this->saved_order_in_two_classes( $failure );
+		$product = current( $order->get_items() )->get_product();
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assertSame( 'reduced-rate', current( $order->get_items() )->get_tax_class() );
+		$this->assert_each_line_taxed_once( $order );
+		$this->assert_marked( true, $order );
+	}
+
+	/**
+	 * Ways a lookup fails: no answer, and the two refusals.
+	 *
+	 * @return array
+	 */
+	public function provide_failures() {
+		return array(
+			'no answer 500'   => array( 500 ),
+			'refused 404'     => array( 'not_found' ),
+			'refused ZIP 400' => array( 'zip_not_in_state' ),
+		);
+	}
+
+	/**
+	 * @testdox A REST edit after Save taxes a new fee in one class, and new shipping as the order's shipping: at one class's rates, or not at all.
+	 *
+	 * @testWith ["taxed"]
+	 *           ["untaxed"]
+	 *
+	 * @param string $shipping Whether the order's shipping is taxed.
+	 */
+	public function test_rest_edit_after_save_taxes_new_lines_in_one_class( $shipping ) {
+		$order = $this->rest_update(
+			$this->saved_order_in_two_classes( 500, $shipping ),
+			array(
+				'fee_lines'      => array(
+					array(
+						'name'  => 'Service',
+						'total' => '20',
+					),
+				),
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Second',
+						'total'        => '30',
+					),
+				),
+			)
+		);
+
+		$this->assertCount( 1, $order->get_fees() );
+		$this->assertCount( 2, $order->get_shipping_methods() );
+		// The quantity saved before stays for the next Recalculate: only the new lines are taxed.
+		$rate         = 'untaxed' === $shipping ? 0.0 : 0.0881;
+		$new_shipping = array_values( $order->get_shipping_methods() )[1];
+		$this->assertEqualsWithDelta( 20 * 0.0881, (float) current( $order->get_fees() )->get_total_tax(), 0.011 );
+		$this->assertEqualsWithDelta( 30 * $rate, (float) $new_shipping->get_total_tax(), 0.011 );
+	}
+
+	/**
+	 * @testdox A REST edit after Save that replaces the order's untaxed shipping leaves the new shipping untaxed.
+	 */
+	public function test_shipping_that_replaces_untaxed_shipping_after_save_is_not_taxed() {
+		$order = $this->saved_order_in_two_classes( 500, 'untaxed' );
+		$order = $this->rest_update(
+			$order,
+			array(
+				'shipping_lines' => array(
+					array(
+						'id'        => array_key_first( $order->get_shipping_methods() ),
+						'method_id' => null,
+					),
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Second',
+						'total'        => '30',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( 30.0, (float) $order->get_shipping_total() );
+		$this->assertSame( 0.0, (float) $order->get_shipping_tax() );
+	}
+
+	/**
+	 * @testdox A fee added after Save, when its class holds a paid line and a free line, or only a free line, is not taxed in another class too.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $paid Whether the class also holds a paid line.
+	 */
+	public function test_fee_added_after_save_ignores_the_other_rates_a_free_line_carries( $paid ) {
+		$lines = array( array( 0, '' ), array( 40, 'reduced-rate' ) );
+		if ( $paid ) {
+			$lines[] = array( 100, '' );
+		}
+		$order = $this->order_at_881( $lines );
+		$order = $this->press_save( $order, $this->order_screen_form( $order ) );
+
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+
+		$fee = current( $order->get_fees() );
+		$this->assertInstanceOf( WC_Order_Item_Fee::class, $fee );
+		$this->assertLessThan( 1.78, (float) $fee->get_total_tax() );
+		if ( $paid ) {
+			$this->assert_each_line_taxed_once( $order );
+		}
+	}
+
+	/**
+	 * @testdox A free line given a price after Save, by Recalculate with no answer or a refusal, is taxed in its own class only.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_free_line_given_a_price_after_save_is_taxed_in_one_class( $failure ) {
+		$order = $this->order_at_881( array( array( 100, '' ), array( 0, '' ), array( 40, 'reduced-rate' ) ), $failure );
+		$order = $this->press_save( $order, $this->order_screen_form( $order ) );
+		$price = array( array_keys( $order->get_items() )[1] => array( 'total' => 50 ) );
+
+		$order = $this->press_button( 'calc_line_taxes', $order, array( 'items' => http_build_query( $this->order_screen_form( $order, $price ) ) ) );
+
+		$this->assert_each_line_taxed_once( $order );
+		$this->assertEqualsWithDelta( 16.74, (float) $order->get_total_tax(), 0.02 );
+	}
+
+	/**
+	 * @testdox Free shipping given a cost after Save, by Recalculate with no answer or a refusal, is not taxed at the rates of the order's lines.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_free_shipping_given_a_cost_after_save_is_not_taxed_at_the_lines_rates( $failure ) {
+		$order = $this->order_at_881( array( array( 100, '' ), array( 40, 'reduced-rate' ) ), $failure );
+		$item  = new WC_Order_Item_Shipping();
+		$item->set_method_id( 'flat_rate' );
+		$item->set_total( '0' );
+		$order->add_item( $item );
+		$order->save();
+		$order = $this->press_save( $order, $this->shipping_method_form( $order, 'flat_rate' ) );
+		$form  = $this->shipping_method_form( $order, 'flat_rate' );
+
+		$form['shipping_cost'][ $item->get_id() ] = '50';
+		$order                                    = $this->press_button( 'calc_line_taxes', $order, array( 'items' => http_build_query( $form ) ) );
+
+		$this->assertSame( 50.0, (float) $order->get_shipping_total() );
+		$this->assertSame( 0.0, (float) $order->get_shipping_tax() );
+		$this->assert_each_line_taxed_once( $order );
+	}
+
+	/**
+	 * @testdox A failed Recalculate after one of two products moved to a class with no saved rates says that product got no tax, marks the order, and the payment page asks.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_failed_recalculate_names_a_moved_line_with_no_saved_rate( $failure ) {
+		$this->create_priced_product( 1, 'reduced-rate' );
+		$order   = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), $failure, true );
+		$items   = $order->get_items();
+		$product = end( $items )->get_product();
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 158.81, $order );
+		$this->assert_marked( true, $order );
+		$this->assertCount( 1, $this->tax_notes( $order ) );
+		$this->assertStringContainsString( 'Product 50', $this->tax_notes( $order )[0] );
+
+		$this->taxjar = 'answer';
+		$this->forget_cached_answers();
+		$this->show_pay_page( $order );
+		$this->assert_tax_and_total( 13.22, 163.22, wc_get_order( $order->get_id() ) );
+	}
+
+	/**
+	 * @testdox A 100% coupon applied and then removed with no saved rates gives the order its tax back.
+	 */
+	public function test_full_coupon_applied_and_removed_gives_the_tax_back() {
+		WC_Helper_Coupon::create_coupon(
+			'all-off',
+			array(
+				'discount_type' => 'percent',
+				'coupon_amount' => '100',
+			)
+		);
+		$order = $this->press_button( 'add_coupon_discount', $this->order_at_881(), array( 'coupon' => 'all-off' ) );
+		$this->assert_tax_and_total( 0.0, 0.0, $order );
+		$this->assert_marked( true, $order );
+
+		$order = $this->press_button( 'remove_order_coupon', $order, array( 'coupon' => 'all-off' ) );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( true, $order );
 	}
 
 	/**
