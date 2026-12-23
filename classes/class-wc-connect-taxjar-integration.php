@@ -9926,9 +9926,10 @@ class WC_Connect_TaxJar_Integration {
 
 			// A line that was $0 after its discounts was charged no tax at any rate, which
 			// says nothing about its rates. Given an amount, it is taxed as a new line is.
-			// So are a fee and shipping that were $0.
-			if ( $is_rated && ! $this->get_charged_rate_ids( $snapshot['item_taxes'][ $key ] ?? array() ) ) {
-				$is_rated = 0.0 !== (float) $this->get_order_item_saved_base( $item )['total'] || 0.0 === (float) $item->get_total();
+			// So are a fee and shipping that were $0, and a free line that Save gave rates.
+			$saved_base = $this->get_order_item_saved_base( $item );
+			if ( $is_rated && ( empty( $snapshot['item_taxes'][ $key ]['total'] ) || 0.0 === (float) $saved_base['subtotal'] ) ) {
+				$is_rated = 0.0 !== (float) $saved_base['total'] || 0.0 === (float) $item->get_total();
 			}
 
 			// Taxable or not: WooCommerce takes tax off a negative fee whatever its tax status.
