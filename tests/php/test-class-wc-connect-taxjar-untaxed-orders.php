@@ -5115,6 +5115,17 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Whether "Add product(s)" applies the order's coupons again and so calculates its tax,
+	 * and a percent fee is a share of the lines before tax. Before WooCommerce 11.4, adding a
+	 * product calculates nothing, and the share is taken of the total with tax.
+	 *
+	 * @return bool
+	 */
+	private static function adding_a_product_calculates() {
+		return version_compare( WC_VERSION, '11.4', '>=' );
+	}
+
+	/**
 	 * An unpaid order taxed at 8.81% by Recalculate. Then the tax service fails and, when
 	 * asked, the store's saved rates are gone.
 	 *
@@ -5528,7 +5539,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'20'  => array( 10.57, 130.57 ),
 			'10'  => array( 9.69, 119.69 ),
 			'-20' => array( 7.05, 87.05 ),
-			'10%' => array( 9.69, 119.69 ),
+			'10%' => self::adding_a_product_calculates() ? array( 9.69, 119.69 ) : array( 9.77, 120.65 ),
 		);
 		foreach ( $cases as $amount => list( $tax, $total ) ) {
 			$order   = $this->order_at_881( array( array( 100, '' ) ), $service );
@@ -5583,14 +5594,20 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 				),
 			)
 		);
-		$this->assert_tax_and_total( 12.35, 152.35, $order );
-		$this->assertContains( self::updated_note( '7.93', '12.35' ), $this->tax_notes( $order ) );
-		$this->assertCount( 2, $this->tax_notes( $order ), 'One note for each edit' );
+		$notes = 1;
+		$tax   = '7.93';
+		if ( self::adding_a_product_calculates() ) {
+			$this->assert_tax_and_total( 12.35, 152.35, $order );
+			$this->assertContains( self::updated_note( '7.93', '12.35' ), $this->tax_notes( $order ) );
+			++$notes;
+			$tax = '12.35';
+		}
+		$this->assertCount( $notes, $this->tax_notes( $order ), 'One note for each edit' );
 
 		$order = $this->press_button( 'remove_order_coupon', $order, array( 'coupon' => 'ten-off' ) );
 		$this->assert_tax_and_total( 13.22, 163.22, $order );
-		$this->assertContains( self::updated_note( '12.35', '13.22' ), $this->tax_notes( $order ) );
-		$this->assertCount( 3, $this->tax_notes( $order ), 'One note for each edit' );
+		$this->assertContains( self::updated_note( $tax, '13.22' ), $this->tax_notes( $order ) );
+		$this->assertCount( $notes + 1, $this->tax_notes( $order ), 'One note for each edit' );
 		$this->assert_marked( true, $order );
 		$this->assertSame( $lookups, $this->lookups, 'Nothing asked' );
 	}
@@ -5672,6 +5689,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$this->assert_marked( 500 === $service, $order );
 			$this->assertSame( array( self::failed_lookup_note() . ' ' . self::updated_note( '13.22', '17.62' ) ), $this->tax_notes( $order ) );
 
+			if ( ! self::adding_a_product_calculates() ) {
+				continue;
+			}
 			$order = $this->press_button( 'add_coupon_discount', $this->order_at_881( array( array( 100, '' ) ), $service ), array( 'coupon' => 'ten-off' ) );
 			$form  = $this->two_of_the_first_line( $order );
 			$order = $this->press_button(
@@ -5695,13 +5715,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * The five order screen edits, on an order with a $100 and a $50 line and a coupon.
+	 * The order screen edits that calculate the order's tax, on an order with a $100 and a $50 line and a coupon.
 	 *
 	 * @param WC_Order $order Order.
 	 * @return array[] Posted fields, keyed by action.
 	 */
 	private function order_screen_edits( WC_Order $order ) {
-		return array(
+		$edits = array(
 			'add_order_fee'       => array( 'amount' => '20' ),
 			'add_order_item'      => array(
 				'data' => array(
@@ -5715,6 +5735,11 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'remove_order_coupon' => array( 'coupon' => 'ten-off' ),
 			'add_coupon_discount' => array( 'coupon' => 'five-off' ),
 		);
+		if ( ! self::adding_a_product_calculates() ) {
+			unset( $edits['add_order_item'] );
+		}
+
+		return $edits;
 	}
 
 	/**
@@ -5757,6 +5782,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'add_coupon_discount' => array( 11.89, 146.89 ),
 		);
 		foreach ( $expected as $action => list( $tax, $total ) ) {
+			if ( 'add_order_item' === $action && ! self::adding_a_product_calculates() ) {
+				continue;
+			}
 			$order   = $this->couponed_order( true );
 			$meta    = wp_list_pluck( $order->get_meta_data(), 'key' );
 			$lookups = $this->lookups;
@@ -6000,6 +6028,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$this->assertCount( 1, $this->tax_notes( $order ), 'Named once' );
 		}
 
+		if ( ! self::adding_a_product_calculates() ) {
+			return;
+		}
 		$this->create_ten_dollar_coupon();
 		$order = $this->order_at_881( array( array( 100, '' ) ), 500, true );
 		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
