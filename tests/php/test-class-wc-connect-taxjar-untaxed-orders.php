@@ -62,6 +62,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $city_rate = 0.031;
 
 	/**
+	 * The special district part of the tax service's answer, or 0 for none.
+	 *
+	 * @var float
+	 */
+	private $special_rate = 0;
+
+	/**
 	 * Failures the integration remembered with set_transient(), as name => expiration.
 	 *
 	 * @var array<string, int>
@@ -335,6 +342,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'state_tax_rate' => 'no_tax' === $this->taxjar ? 0 : 0.029,
 			'city_tax_rate'  => 'no_tax' === $this->taxjar ? 0 : $this->city_rate,
 		);
+		if ( $this->special_rate ) {
+			$rates['special_tax_rate'] = $this->special_rate;
+		}
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
 			$line_items[] = array_merge( array( 'id' => $line_item['id'] ), $rates, array( 'combined_tax_rate' => array_sum( $rates ) ) );
@@ -2714,12 +2724,22 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox The order screen's "Tax not calculated" tip says the tax may be the tax the order already had.
+	 * The "Tax not calculated" tip. It is true after a lookup with no answer and after an
+	 * edit that asked nothing.
+	 *
+	 * @return string
 	 */
-	public function test_tax_not_calculated_tip_mentions_a_kept_tax() {
+	private static function tip_text() {
+		return 'The tax on this order may be wrong, because the sales tax service did not answer or was not asked after the last change; press Recalculate to look it up again.';
+	}
+
+	/**
+	 * @testdox The order screen's "Tax not calculated" tip says the tax may be wrong, why, and what to do.
+	 */
+	public function test_tax_not_calculated_tip_says_the_tax_may_be_wrong() {
 		$order = $this->press_recalculate( $this->taxed_order_in_an_outage() );
 
-		$this->assertStringContainsString( 'so its tax is the tax the order already had, or comes from the store', html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
+		$this->assertStringContainsString( self::tip_text(), html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
 	}
 
 	/**
@@ -4615,7 +4635,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->delete_the_only_refund( $order );
 		$this->start_new_request();
 		$shown = html_entity_decode( $this->order_totals_after_tax( wc_get_order( $order->get_id() ) ), ENT_QUOTES );
-		$this->assertStringContainsString( 'did not answer the last tax lookup', $shown );
+		$this->assertStringContainsString( self::tip_text(), $shown );
 		$this->assertStringNotContainsString( 'changed while it had a refund', $shown );
 	}
 
@@ -4635,7 +4655,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
 		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_kept_for_refund' ), 'The reason is now the outage' );
-		$this->assertStringContainsString( 'did not answer the last tax lookup', html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
+		$this->assertStringContainsString( self::tip_text(), html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
 	}
 
 	/**
@@ -5104,8 +5124,9 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @return WC_Order
 	 */
 	private function order_at_881( array $lines = array( array( 100, '' ) ), $outage = 500, $saved_rates = false ) {
-		$this->city_rate = 0.0591;
-		$this->taxjar    = 'answer';
+		$this->city_rate    = 0.0481;
+		$this->special_rate = 0.011;
+		$this->taxjar       = 'answer';
 
 		$order = wc_create_order();
 		$order->set_address( self::address(), 'billing' );
@@ -5432,5 +5453,437 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$this->assert_marked( false, $order );
 			$this->assertSame( array(), $this->tax_notes( $order ), $name );
 		}
+	}
+
+	/**
+	 * Each order storage, with the tax service down, refusing and up.
+	 *
+	 * @return array
+	 */
+	public function provide_order_storage_and_service() {
+		$cases = array();
+		foreach ( $this->provide_order_storage() as $storage => list( $hpos ) ) {
+			foreach ( array( 500, 'not_found', 'answer' ) as $service ) {
+				$cases[ "$storage, $service" ] = array( $hpos, $service );
+			}
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * Assert an order screen edit with no saved rates kept the order's tax: one note says
+	 * what the recorded rates made it, and the order is marked to be looked up again.
+	 *
+	 * @param float    $before Tax before the edit.
+	 * @param float    $tax    Expected tax.
+	 * @param float    $total  Expected total.
+	 * @param WC_Order $order  Order.
+	 */
+	private function assert_edit_kept_tax( $before, $tax, $total, WC_Order $order ) {
+		$this->assert_tax_and_total( $tax, $total, $order );
+		$this->assert_marked( true, $order );
+		$this->assertSame( array( self::updated_note( number_format( $before, 2 ), number_format( $tax, 2 ) ) ), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox Deleting a line takes off that line's tax only, asks nothing, and marks the order; Recalculate then gets the tax and takes the mark off.
+	 *
+	 * @dataProvider provide_order_storage_and_service
+	 *
+	 * @param bool       $hpos    Whether orders are stored in the HPOS tables.
+	 * @param string|int $service What the tax service would do.
+	 */
+	public function test_deleting_a_line_without_saved_rates_keeps_the_other_lines_tax( $hpos, $service ) {
+		$this->use_order_storage( $hpos );
+		$order   = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), $service );
+		$lookups = $this->lookups;
+
+		$order = $this->press_button( 'remove_order_item', $order, array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ) );
+
+		$this->assertCount( 1, $order->get_items() );
+		$this->assertSame( $lookups, $this->lookups, 'Nothing asked' );
+		$this->assert_edit_kept_tax( 13.22, 8.81, 108.81, $order );
+		$this->assertStringContainsString( self::tip_text(), html_entity_decode( $this->order_totals_after_tax( $order ), ENT_QUOTES ) );
+
+		$this->taxjar = 'answer';
+		$this->forget_cached_answers();
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( false, $order );
+	}
+
+	/**
+	 * @testdox A fee gets the rates the order's lines of its class were taxed at, and the lines keep their tax.
+	 *
+	 * @dataProvider provide_order_storage_and_service
+	 *
+	 * @param bool       $hpos    Whether orders are stored in the HPOS tables.
+	 * @param string|int $service What the tax service would do.
+	 */
+	public function test_adding_a_fee_without_saved_rates_keeps_the_orders_tax( $hpos, $service ) {
+		$this->use_order_storage( $hpos );
+		$cases = array(
+			'20'  => array( 10.57, 130.57 ),
+			'10'  => array( 9.69, 119.69 ),
+			'-20' => array( 7.05, 87.05 ),
+			'10%' => array( 9.69, 119.69 ),
+		);
+		foreach ( $cases as $amount => list( $tax, $total ) ) {
+			$order   = $this->order_at_881( array( array( 100, '' ) ), $service );
+			$lookups = $this->lookups;
+
+			$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => (string) $amount ) );
+
+			$this->assertSame( $lookups, $this->lookups, 'Nothing asked' );
+			$this->assert_edit_kept_tax( 8.81, $tax, $total, $order );
+		}
+	}
+
+	/**
+	 * A coupon for $10 off the order.
+	 */
+	private function create_ten_dollar_coupon() {
+		WC_Helper_Coupon::create_coupon(
+			'ten-off',
+			array(
+				'discount_type' => 'fixed_cart',
+				'coupon_amount' => '10',
+			)
+		);
+	}
+
+	/**
+	 * @testdox Applying a coupon, adding a product to the order with it, and removing it each keep the tax with one note, although WooCommerce calculates twice.
+	 *
+	 * @dataProvider provide_order_storage_and_service
+	 *
+	 * @param bool       $hpos    Whether orders are stored in the HPOS tables.
+	 * @param string|int $service What the tax service would do.
+	 */
+	public function test_coupon_edits_without_saved_rates_keep_the_orders_tax( $hpos, $service ) {
+		$this->use_order_storage( $hpos );
+		$this->create_ten_dollar_coupon();
+		$order   = $this->order_at_881( array( array( 100, '' ) ), $service );
+		$lookups = $this->lookups;
+
+		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
+		$this->assert_edit_kept_tax( 8.81, 7.93, 97.93, $order );
+
+		$order = $this->press_button(
+			'add_order_item',
+			$order,
+			array(
+				'data' => array(
+					array(
+						'id'  => $this->create_priced_product( 50 )->get_id(),
+						'qty' => 1,
+					),
+				),
+			)
+		);
+		$this->assert_tax_and_total( 12.35, 152.35, $order );
+		$this->assertContains( self::updated_note( '7.93', '12.35' ), $this->tax_notes( $order ) );
+		$this->assertCount( 2, $this->tax_notes( $order ), 'One note for each edit' );
+
+		$order = $this->press_button( 'remove_order_coupon', $order, array( 'coupon' => 'ten-off' ) );
+		$this->assert_tax_and_total( 13.22, 163.22, $order );
+		$this->assertContains( self::updated_note( '12.35', '13.22' ), $this->tax_notes( $order ) );
+		$this->assertCount( 3, $this->tax_notes( $order ), 'One note for each edit' );
+		$this->assert_marked( true, $order );
+		$this->assertSame( $lookups, $this->lookups, 'Nothing asked' );
+	}
+
+	/**
+	 * @testdox Removing the only coupon brings the tax back to what it was without it.
+	 */
+	public function test_removing_a_coupon_without_saved_rates_taxes_the_full_price() {
+		$this->create_ten_dollar_coupon();
+		$order = $this->press_button( 'add_coupon_discount', $this->order_at_881(), array( 'coupon' => 'ten-off' ) );
+
+		$order = $this->press_button( 'remove_order_coupon', $order, array( 'coupon' => 'ten-off' ) );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( true, $order );
+		$this->assertCount( 2, $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * The order's form with its first line set to quantity 2.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array
+	 */
+	private function two_of_the_first_line( WC_Order $order ) {
+		$edit = array(
+			'qty'   => 2,
+			'total' => 200,
+		);
+
+		return $this->order_screen_form( $order, array( array_key_first( $order->get_items() ) => $edit ) );
+	}
+
+	/**
+	 * @testdox A quantity saved earlier and then a coupon: one note, from the tax before to the tax after both.
+	 */
+	public function test_coupon_after_a_saved_quantity_without_saved_rates_writes_one_note() {
+		$this->create_ten_dollar_coupon();
+		$order = $this->order_at_881();
+		$order = $this->press_save( $order, $this->two_of_the_first_line( $order ) );
+
+		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
+
+		$this->assert_edit_kept_tax( 8.81, 16.74, 206.74, $order );
+	}
+
+	/**
+	 * @testdox Deleting a line taxes a quantity saved before it at the recorded rates.
+	 */
+	public function test_deleting_a_line_after_a_saved_quantity_taxes_the_new_quantity() {
+		$order = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ) );
+		$order = $this->press_save( $order, $this->two_of_the_first_line( $order ) );
+
+		$order = $this->press_button( 'remove_order_item', $order, array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ) );
+
+		$this->assert_edit_kept_tax( 13.22, 17.62, 217.62, $order );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'The edit is taxed: nothing is left to remember.' );
+	}
+
+	/**
+	 * @testdox Deleting a line, or adding one to an order with a coupon, while a quantity is still being edited asks the tax service: with no answer the tax is kept and marked, after a refusal kept and not marked.
+	 */
+	public function test_order_screen_edit_with_unsaved_quantity_keeps_the_tax_after_a_failed_lookup() {
+		$this->create_ten_dollar_coupon();
+		foreach ( array( 500, 'not_found' ) as $service ) {
+			$order   = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), $service );
+			$lookups = $this->lookups;
+			$order   = $this->press_button(
+				'remove_order_item',
+				$order,
+				array(
+					'order_item_ids' => array( array_key_last( $order->get_items() ) ),
+					'items'          => http_build_query( $this->two_of_the_first_line( $order ) ),
+				)
+			);
+
+			$this->assertSame( $lookups + 1, $this->lookups, 'Asked once' );
+			$this->assert_tax_and_total( 17.62, 217.62, $order );
+			$this->assert_marked( 500 === $service, $order );
+			$this->assertSame( array( self::failed_lookup_note() . ' ' . self::updated_note( '13.22', '17.62' ) ), $this->tax_notes( $order ) );
+
+			$order = $this->press_button( 'add_coupon_discount', $this->order_at_881( array( array( 100, '' ) ), $service ), array( 'coupon' => 'ten-off' ) );
+			$form  = $this->two_of_the_first_line( $order );
+			$order = $this->press_button(
+				'add_order_item',
+				$order,
+				array(
+					'items' => http_build_query( $form ),
+					'data'  => array(
+						array(
+							'id'  => $this->create_priced_product( 50 )->get_id(),
+							'qty' => 1,
+						),
+					),
+				)
+			);
+
+			$this->assert_tax_and_total( 21.14, 261.14, $order );
+			$this->assertContains( self::failed_lookup_note() . ' ' . self::updated_note( '7.93', '21.14' ), $this->tax_notes( $order ) );
+			$this->assert_marked( 500 === $service, $order );
+		}
+	}
+
+	/**
+	 * The five order screen edits, on an order with a $100 and a $50 line and a coupon.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array[] Posted fields, keyed by action.
+	 */
+	private function order_screen_edits( WC_Order $order ) {
+		return array(
+			'add_order_fee'       => array( 'amount' => '20' ),
+			'add_order_item'      => array(
+				'data' => array(
+					array(
+						'id'  => $this->create_priced_product( 50 )->get_id(),
+						'qty' => 1,
+					),
+				),
+			),
+			'remove_order_item'   => array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ),
+			'remove_order_coupon' => array( 'coupon' => 'ten-off' ),
+			'add_coupon_discount' => array( 'coupon' => 'five-off' ),
+		);
+	}
+
+	/**
+	 * An order with a $100 and a $50 line and a $10 coupon, taxed at 8.81% ($12.35).
+	 *
+	 * @param bool $saved_rates Whether the saved rates stay.
+	 * @return WC_Order
+	 */
+	private function couponed_order( $saved_rates = false ) {
+		if ( ! wc_get_coupon_id_by_code( 'ten-off' ) ) {
+			$this->create_ten_dollar_coupon();
+			WC_Helper_Coupon::create_coupon(
+				'five-off',
+				array(
+					'discount_type' => 'fixed_cart',
+					'coupon_amount' => '5',
+				)
+			);
+		}
+		$order = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), 500, true );
+		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
+		$this->assert_tax_and_total( 12.35, 152.35, $order );
+		$this->assert_marked( false, $order );
+		if ( ! $saved_rates ) {
+			$this->reset_rate_table();
+		}
+
+		return $order;
+	}
+
+	/**
+	 * @testdox Order screen edits the store's saved rates cover are taxed from them, as before: no note, no mark, nothing asked, nothing written on the order.
+	 */
+	public function test_order_screen_edits_with_saved_rates_are_quiet() {
+		$expected = array(
+			'add_order_fee'       => array( 14.11, 174.11 ),
+			'add_order_item'      => array( 16.71, 206.71 ),
+			'remove_order_item'   => array( 8.38, 103.38 ),
+			'remove_order_coupon' => array( 13.22, 163.22 ),
+			'add_coupon_discount' => array( 11.89, 146.89 ),
+		);
+		foreach ( $expected as $action => list( $tax, $total ) ) {
+			$order   = $this->couponed_order( true );
+			$meta    = wp_list_pluck( $order->get_meta_data(), 'key' );
+			$lookups = $this->lookups;
+
+			$order = $this->press_button( $action, $order, $this->order_screen_edits( $order )[ $action ] );
+
+			$this->assertSame( $lookups, $this->lookups, $action );
+			$this->assert_tax_and_total( $tax, $total, $order );
+			$this->assert_marked( false, $order );
+			$this->assertSame( array(), $this->tax_notes( $order ), $action );
+			$added = array_diff( wp_list_pluck( $order->get_meta_data(), 'key' ), $meta );
+			$this->assertSame( array(), array_values( array_diff( $added, array( '_wc_connect_taxjar_tax_base_edits' ) ) ), "$action: no new meta" );
+		}
+	}
+
+	/**
+	 * @testdox Order screen edits of a paid, VAT exempt or never taxed order with no saved rates do what they did before: no mark, and no note that the recorded rates were used.
+	 */
+	public function test_order_screen_edits_of_orders_with_no_tax_to_keep_are_as_before() {
+		foreach ( array( 'paid', 'exempt', 'never taxed' ) as $kind ) {
+			foreach ( array_keys( $this->order_screen_edits( $this->couponed_order() ) ) as $action ) {
+				$order = $this->couponed_order();
+				if ( 'paid' === $kind ) {
+					$order->set_date_paid( time() );
+				} elseif ( 'exempt' === $kind ) {
+					$order->update_meta_data( 'is_vat_exempt', 'yes' );
+				} else {
+					$order->remove_order_items( 'tax' );
+					foreach ( $order->get_items() as $item ) {
+						$item->set_taxes( false );
+					}
+					$order->set_cart_tax( 0 );
+				}
+				$order->save();
+
+				$order = $this->press_button( $action, $order, $this->order_screen_edits( $order )[ $action ] );
+
+				$this->assertEqualsWithDelta( 'paid' === $kind ? 12.35 : 0.0, (float) $order->get_total_tax(), 0.001, "$kind, $action" );
+				$this->assert_marked( false, $order );
+				$this->assertStringNotContainsString( 'were used', implode( ' ', $this->tax_notes( $order ) ), "$kind, $action" );
+				$this->assertSame( array(), $this->untaxed_notes( $order ) );
+			}
+		}
+	}
+
+	/**
+	 * @testdox Only the order named in the request, and only WooCommerce's five actions, keep tax: another AJAX request, or another order calculated in the same one, is taxed as before.
+	 */
+	public function test_other_ajax_calculations_do_not_keep_tax() {
+		$calculate = static function ( $order_id ) {
+			$order = wc_get_order( $order_id );
+			$order->calculate_taxes();
+			$order->calculate_totals( false );
+		};
+		$order     = $this->order_at_881();
+		$other     = $this->order_at_881();
+		$third     = static function () use ( $calculate, $order ) {
+			$calculate( $order->get_id() );
+			wp_die();
+		};
+		$nested    = static function () use ( $calculate, $other ) {
+			$calculate( $other->get_id() );
+		};
+
+		add_action( 'wp_ajax_woocommerce_some_other_action', $third );
+		$order = $this->press_button( 'some_other_action', $order );
+		remove_action( 'wp_ajax_woocommerce_some_other_action', $third );
+		$this->assert_tax_and_total( 0.0, 100.0, $order );
+		$this->assert_marked( false, $order );
+
+		$order = $this->order_at_881();
+		add_action( 'wp_ajax_woocommerce_add_order_fee', $nested, 1 );
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+		remove_action( 'wp_ajax_woocommerce_add_order_fee', $nested, 1 );
+		$this->assert_tax_and_total( 10.57, 130.57, $order );
+		$other = wc_get_order( $other->get_id() );
+		$this->assert_tax_and_total( 0.0, 100.0, $other );
+		$this->assert_marked( false, $other );
+	}
+
+	/**
+	 * @testdox An order screen edit of an order that is now taxed at another address does not keep the old address's tax: typed in the form, saved with Update, or a pickup line that was deleted.
+	 */
+	public function test_order_screen_edits_at_a_new_address_do_not_keep_the_old_tax() {
+		$fee   = array( 'amount' => '20' );
+		$typed = $this->press_button( 'add_order_fee', $this->order_at_881(), $fee + array( 'postcode' => '80203' ) );
+
+		$saved = $this->order_at_881();
+		$saved = $this->press_update( $saved, $this->order_screen_form( $saved ), self::new_postcode_props() );
+		$saved = $this->press_button( 'add_order_fee', $saved, $fee + array( 'postcode' => '80203' ) );
+
+		foreach ( array( $typed, $saved ) as $order ) {
+			$this->assert_tax_and_total( 0.0, 120.0, $order );
+			$this->assert_marked( false, $order );
+			$this->assertSame( array(), $this->tax_notes( $order ) );
+		}
+
+		update_option( 'woocommerce_store_postcode', '80203' );
+		$pickup = $this->order_at_881( array( array( 100, '' ) ), 'answer' );
+		$line   = new WC_Order_Item_Shipping();
+		$line->set_method_id( 'local_pickup' );
+		$line->set_total( '0' );
+		$pickup->add_item( $line );
+		$pickup->save();
+		$pickup = $this->press_button( 'calc_line_taxes', $pickup );
+		$this->assert_tax_and_total( 8.81, 108.81, $pickup );
+		$this->reset_rate_table();
+
+		$pickup = $this->press_button( 'remove_order_item', $pickup, array( 'order_item_ids' => array( array_key_first( $pickup->get_shipping_methods() ) ) ) );
+
+		$this->assert_tax_and_total( 0.0, 100.0, $pickup );
+		$this->assert_marked( false, $pickup );
+	}
+
+	/**
+	 * @testdox Deleting a line of an order that does not record its rates does not keep the deleted line's tax.
+	 */
+	public function test_deleting_a_line_of_an_order_with_no_recorded_rates_does_not_keep_its_tax() {
+		$order = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ) );
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$tax_line->set_rate_percent( 0 );
+			$tax_line->save();
+		}
+
+		$order = $this->press_button( 'remove_order_item', $order, array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ) );
+
+		$this->assert_tax_and_total( 0.0, 100.0, $order );
+		$this->assert_marked( false, $order );
 	}
 }
