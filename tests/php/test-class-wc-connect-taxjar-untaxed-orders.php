@@ -5058,9 +5058,10 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @param string   $action The AJAX action, without 'woocommerce_'.
 	 * @param WC_Order $order  Order.
 	 * @param array    $post   Optional: posted fields that differ from the order's Denver address.
+	 * @param bool     $works  Optional: whether WooCommerce accepts the edit.
 	 * @return WC_Order The order read back.
 	 */
-	private function press_button( $action, WC_Order $order, array $post = array() ) {
+	private function press_button( $action, WC_Order $order, array $post = array(), $works = true ) {
 		global $wp_current_filter;
 
 		$this->start_new_request();
@@ -5108,7 +5109,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$_POST = array();
 			unset( $_REQUEST['security'] );
 		}
-		$this->assertStringNotContainsString( '"success":false', $response );
+		$this->assertSame( ! $works, is_int( strpos( $response, '"success":false' ) ), $response );
 		$this->start_new_request();
 
 		return wc_get_order( $order->get_id() );
@@ -5642,16 +5643,18 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A quantity saved earlier and then a coupon: one note, from the tax before to the tax after both.
+	 * @testdox A quantity saved earlier and then a coupon: WooCommerce calculates the tax before and after the coupon, and a note says what each made it.
 	 */
-	public function test_coupon_after_a_saved_quantity_without_saved_rates_writes_one_note() {
+	public function test_coupon_after_a_saved_quantity_without_saved_rates_notes_both_changes() {
 		$this->create_ten_dollar_coupon();
 		$order = $this->order_at_881();
 		$order = $this->press_save( $order, $this->two_of_the_first_line( $order ) );
 
 		$order = $this->press_button( 'add_coupon_discount', $order, array( 'coupon' => 'ten-off' ) );
 
-		$this->assert_edit_kept_tax( 8.81, 16.74, 206.74, $order );
+		$this->assert_tax_and_total( 16.74, 206.74, $order );
+		$this->assert_marked( true, $order );
+		$this->assertEqualsCanonicalizing( array( self::updated_note( '8.81', '17.62' ), self::updated_note( '17.62', '16.74' ) ), $this->tax_notes( $order ) );
 	}
 
 	/**
@@ -5897,6 +5900,112 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 
 		$this->assert_tax_and_total( 0.0, 100.0, $pickup );
 		$this->assert_marked( false, $pickup );
+	}
+
+	/**
+	 * @testdox Every order screen edit with a ZIP code that is typed and not saved ends as WooCommerce taxes it, with no note and no mark, whether or not that ZIP code has saved rates.
+	 */
+	public function test_order_screen_edits_with_a_typed_zip_code_are_left_to_woocommerce() {
+		// With the typed ZIP code's saved 10%. WooCommerce ends a new coupon at the saved address.
+		$expected = array(
+			'add_order_fee'       => array( 16.0, 160.0 ),
+			'add_order_item'      => array( 19.01, 190.0 ),
+			'remove_order_item'   => array( 9.5, 95.0 ),
+			'remove_order_coupon' => array( 15.0, 150.0 ),
+			'add_coupon_discount' => array( 0.0, 135.0 ),
+		);
+		foreach ( array( false, true ) as $has_rate ) {
+			foreach ( array_keys( $this->order_screen_edits( $this->couponed_order() ) ) as $action ) {
+				$order = $this->couponed_order();
+				if ( $has_rate ) {
+					$rate_id = WC_Tax::_insert_tax_rate(
+						array(
+							'tax_rate_country'  => 'US',
+							'tax_rate_state'    => 'CO',
+							'tax_rate'          => '10.0000',
+							'tax_rate_name'     => 'Tax',
+							'tax_rate_priority' => 1,
+							'tax_rate_compound' => 0,
+							'tax_rate_shipping' => 1,
+							'tax_rate_order'    => 0,
+							'tax_rate_class'    => '',
+						)
+					);
+					WC_Tax::_update_tax_rate_postcodes( $rate_id, '80203' );
+				}
+
+				$order = $this->press_button( $action, $order, array( 'postcode' => '80203' ) + $this->order_screen_edits( $order )[ $action ] );
+
+				list( $tax, $net ) = $expected[ $action ];
+				$tax               = $has_rate ? $tax : 0.0;
+				$this->assertSame( array(), $this->tax_notes( $order ), $action );
+				$this->assert_tax_and_total( $tax, $net + $tax, $order );
+				$this->assert_marked( false, $order );
+			}
+		}
+	}
+
+	/**
+	 * @testdox A Recalculate refused for a ZIP code that is typed and not saved leaves the mark of an earlier outage, so the payment page still asks about the saved address.
+	 */
+	public function test_refused_typed_zip_code_leaves_the_mark_of_an_earlier_outage() {
+		$order = $this->press_button( 'calc_line_taxes', $this->order_at_881() );
+		$this->assert_marked( true, $order );
+		$this->taxjar = 'zip_not_in_state';
+
+		$order = $this->press_button( 'calc_line_taxes', $order, array( 'postcode' => '90210' ) );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( true, $order );
+
+		$this->taxjar = 'answer';
+		$this->forget_cached_answers();
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$this->show_pay_page( $order );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked before the customer pays' );
+	}
+
+	/**
+	 * @testdox A coupon WooCommerce does not accept changes nothing: the tax stays, with no note and no mark.
+	 */
+	public function test_wrong_coupon_does_not_mark_the_order() {
+		$order = $this->press_button( 'add_coupon_discount', $this->order_at_881(), array( 'coupon' => 'no-such-coupon' ), false );
+
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox The first failed Recalculate after an order screen edit is noted, also when one before the edit was; the next one is not.
+	 */
+	public function test_first_failure_after_an_edit_is_noted() {
+		$order = $this->press_button( 'calc_line_taxes', $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), 'not_found' ) );
+		$order = $this->press_button( 'remove_order_item', $order, array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ) );
+		$this->assertCount( 2, $this->tax_notes( $order ) );
+		$this->taxjar = 500;
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assertCount( 2, array_keys( $this->tax_notes( $order ), self::kept_tax_note(), true ), 'Noted before and after the line was deleted' );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assert_tax_and_total( 8.81, 108.81, $order );
+		$this->assertCount( 3, $this->tax_notes( $order ), 'Not noted again' );
+	}
+
+	/**
+	 * @testdox An edit that moves the tax by less than a cent writes no note that it went from an amount to the same amount.
+	 */
+	public function test_edit_that_moves_the_tax_by_less_than_a_cent_is_not_noted() {
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+		$order = $this->order_at_881( array( array( 82.61, '' ) ) );
+
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '0.01' ) );
+
+		$this->assertEqualsWithDelta( 7.28, (float) $order->get_total_tax(), 0.005 );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+		$this->assert_marked( true, $order );
 	}
 
 	/**
