@@ -6314,6 +6314,94 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * Empty the tax fields of an order's first line on the order screen and press Save.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_save_with_no_tax_on_the_first_line( WC_Order $order ) {
+		$form    = $this->order_screen_form( $order );
+		$item_id = array_key_first( $order->get_items() );
+		foreach ( array( 'line_tax', 'line_subtotal_tax' ) as $field ) {
+			$form[ $field ][ $item_id ] = array_fill_keys( array_keys( $form[ $field ][ $item_id ] ), '' );
+		}
+
+		return $this->press_save( $order, $form );
+	}
+
+	/**
+	 * @testdox A product added after the tax fields of the only Standard line were emptied by hand is taxed at that line's rates.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_product_added_after_tax_fields_were_emptied_is_taxed_at_the_orders_rates( $failure ) {
+		// A refusal keeps the tax only when a line loses some: the Reduced rate line does.
+		$order = 500 === $failure ? $this->order_at_881() : $this->order_at_881( array( array( 100, '' ), array( 40, 'reduced-rate' ) ), $failure, true );
+		$this->delete_saved_rates_of_class( 'reduced-rate' );
+		$order = $this->press_save_with_no_tax_on_the_first_line( $order );
+		$added = $this->press_add_items( $order, $this->create_priced_product( 50 ) );
+		$order = $this->press_button( 'calc_line_taxes', wc_get_order( $order->get_id() ) );
+
+		$this->assertEqualsWithDelta( 4.41, (float) $order->get_item( $added )->get_total_tax(), 0.011 );
+		$this->assertEqualsWithDelta( 500 === $failure ? 4.41 : 7.93, (float) $order->get_total_tax(), 0.011 );
+	}
+
+	/**
+	 * @testdox A REST fee added to, or in place of, a line whose tax fields were emptied by hand is taxed at that line's rates only.
+	 *
+	 * @testWith [false, false]
+	 *           [false, true]
+	 *           [true, false]
+	 *           [true, true]
+	 *
+	 * @param bool $replace     Whether the fee replaces the line.
+	 * @param bool $two_classes Whether the order also has a Reduced rate line.
+	 */
+	public function test_rest_fee_after_tax_fields_were_emptied_is_taxed_at_the_orders_rates( $replace, $two_classes ) {
+		$order = $this->order_at_881( $two_classes ? array( array( 100, '' ), array( 40, 'reduced-rate' ) ) : array( array( 100, '' ) ) );
+		$order = $this->press_save_with_no_tax_on_the_first_line( $order );
+		$line  = array(
+			'id'       => array_key_first( $order->get_items() ),
+			'quantity' => 0,
+		);
+		$order = $this->rest_update(
+			$order,
+			array(
+				'line_items' => $replace ? array( $line ) : array(),
+				'fee_lines'  => array(
+					array(
+						'name'  => 'Service',
+						'total' => '20',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( 1.76, (float) current( $order->get_fees() )->get_total_tax() );
+	}
+
+	/**
+	 * @testdox A REST edit in an outage that adds a free and a paid shipping line to an order without shipping taxes neither, as the order has no shipping rates.
+	 */
+	public function test_free_shipping_added_with_paid_shipping_is_not_saved_free_shipping() {
+		$order = $this->order_at_881( array( array( 100, '' ) ), 500, true );
+		$lines = array();
+		foreach ( array( '0', '10' ) as $total ) {
+			$lines[] = array(
+				'method_id'    => 'flat_rate',
+				'method_title' => "Flat rate $total",
+				'total'        => $total,
+			);
+		}
+		$order = $this->rest_update( $order, array( 'shipping_lines' => $lines ) );
+
+		$this->assertSame( 10.0, (float) $order->get_shipping_total() );
+		$this->assertSame( 0.0, (float) $order->get_shipping_tax() );
+	}
+
+	/**
 	 * An order with a $100 and a $50 Standard line at 8.81%, and a $40 Reduced rate line that
 	 * TaxJar taxed none of. The Standard rates are saved, no Reduced rate is.
 	 *

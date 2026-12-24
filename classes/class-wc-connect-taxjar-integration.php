@@ -8876,7 +8876,8 @@ class WC_Connect_TaxJar_Integration {
 	 *                                 remember_order_item_taxed_tax_class()). On an order that is not
 	 *                                 locked they are also changed and reclassed: this edit taxes them again.
 	 *   @type array $new_item_taxes   Taxes of new items that arrived already taxed, keyed by spl_object_id().
-	 *   @type array $removed_rate_ids Rate ids of removed items: 'classes' keyed by tax class, and 'shipping';
+	 *   @type array $removed_rate_ids What removed items were taxed at: 'classes' holds their taxes, listed by
+	 *                                 tax class, and 'shipping' the rate ids of shipping;
 	 *                                 'untaxed_shipping' is true when a removed shipping line carried no tax.
 	 *   @type array $removed_items    The removed items as they were saved, keyed by item id.
 	 *   @type bool  $has_changes      Whether anything taxable changed, including additions and removals.
@@ -8972,15 +8973,15 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
-			$taxes    = $this->drop_rates_added_by_save( $saved_items[ $item_id ]->get_taxes() );
-			$rate_ids = empty( $taxes['total'] ) ? array() : array_keys( $taxes['total'] );
+			$taxes = $saved_items[ $item_id ]->get_taxes();
 
 			if ( 'shipping' === $saved_items[ $item_id ]->get_type() ) {
+				$rate_ids                             = array_keys( $this->drop_rates_added_by_save( $taxes )['total'] ?? array() );
 				$removed_rate_ids['shipping']         = array_unique( array_merge( $removed_rate_ids['shipping'], $rate_ids ) );
 				$removed_rate_ids['untaxed_shipping'] = $removed_rate_ids['untaxed_shipping'] || ( ! $rate_ids && $this->shipping_line_could_carry_tax( $saved_items[ $item_id ] ) );
-			} elseif ( $rate_ids && ! $this->is_negative_fee( $saved_items[ $item_id ] ) ) {
-				$tax_class                                 = $this->get_order_item_taxed_tax_class( $saved_items[ $item_id ] ) ?? $saved_items[ $item_id ]->get_tax_class();
-				$removed_rate_ids['classes'][ $tax_class ] = array_unique( array_merge( $removed_rate_ids['classes'][ $tax_class ] ?? array(), $rate_ids ) );
+			} elseif ( ! empty( $taxes['total'] ) && ! $this->is_negative_fee( $saved_items[ $item_id ] ) ) {
+				$tax_class                                   = $this->get_order_item_taxed_tax_class( $saved_items[ $item_id ] ) ?? $saved_items[ $item_id ]->get_tax_class();
+				$removed_rate_ids['classes'][ $tax_class ][] = $taxes;
 			}
 		}
 
@@ -9462,7 +9463,8 @@ class WC_Connect_TaxJar_Integration {
 	 * An item's taxes without the rates the order screen's Save added to it.
 	 *
 	 * Its form has a field for every rate on the order, empty for a rate the item was never
-	 * charged at, such as another tax class's. A rate that charged it nothing says 0.
+	 * charged at, such as another tax class's. A rate that charged it nothing says 0. A field
+	 * the merchant emptied looks the same (see get_order_rate_ids_by_class()).
 	 *
 	 * @param array $taxes The item's taxes ('total' and 'subtotal' by rate id).
 	 * @return array
@@ -9756,26 +9758,54 @@ class WC_Connect_TaxJar_Integration {
 	 * the order. So is one that was negative before this edit: its recorded taxes are
 	 * still split.
 	 *
+	 * The order screen's Save leaves a rate empty on an item when the item never had it, or
+	 * when the merchant emptied its field. So a class takes its empty rates only when it has
+	 * no other, and not those an item of another class was taxed at.
+	 *
 	 * @param WC_Order $order    The order.
-	 * @param array    $snapshot Snapshot with item_taxes and base_changes.
+	 * @param array    $snapshot Snapshot with item_taxes, as saved, and base_changes.
 	 * @return array Rate ids, keyed by tax class.
 	 */
 	private function get_order_rate_ids_by_class( $order, array $snapshot ) {
-		$rate_ids_by_class = array();
+		$taxes_by_class = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee' ) ) as $item_id => $item ) {
 			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) || empty( $snapshot['item_taxes'][ $item_id ]['total'] ) || $this->is_negative_fee( $item ) || $this->fee_was_negative( $item ) ) {
 				continue;
 			}
 
-			$item_rate_ids = array_keys( $snapshot['item_taxes'][ $item_id ]['total'] );
-
 			// An item moved to another class was taxed in, and leaves its rates to, the old
 			// one, also when it was moved in an earlier request and not taxed again.
-			$tax_class                       = $snapshot['base_changes']['reclassed'][ (int) $item_id ] ?? $snapshot['base_changes']['taxed_in'][ (int) $item_id ] ?? $item->get_tax_class();
-			$rate_ids_by_class[ $tax_class ] = array_unique( array_merge( $rate_ids_by_class[ $tax_class ] ?? array(), $item_rate_ids ) );
+			$tax_class                      = $snapshot['base_changes']['reclassed'][ (int) $item_id ] ?? $snapshot['base_changes']['taxed_in'][ (int) $item_id ] ?? $item->get_tax_class();
+			$taxes_by_class[ $tax_class ][] = $snapshot['item_taxes'][ $item_id ];
 		}
 
-		return $rate_ids_by_class + $snapshot['base_changes']['removed_rate_ids']['classes'];
+		$removed  = $snapshot['base_changes']['removed_rate_ids']['classes'];
+		$rate_ids = $this->list_rate_ids_by_class( $taxes_by_class, 'is_numeric' ) + $this->list_rate_ids_by_class( $removed, 'is_numeric' );
+		$charged  = array_merge( array(), ...array_values( $this->list_rate_ids_by_class( $taxes_by_class, 'floatval' ) ), ...array_values( $this->list_rate_ids_by_class( $removed, 'floatval' ) ) );
+		$all      = $this->list_rate_ids_by_class( $taxes_by_class, '__return_true' ) + $this->list_rate_ids_by_class( $removed, '__return_true' );
+		foreach ( array_diff_key( $all, $rate_ids ) as $tax_class => $empty_rate_ids ) {
+			$rate_ids[ $tax_class ] = array_diff( $empty_rate_ids, $charged );
+		}
+
+		return array_filter( $rate_ids );
+	}
+
+	/**
+	 * The rate ids items carry with an amount that passes a check, by tax class.
+	 *
+	 * @param array    $taxes_by_class Lists of item taxes ('total' and 'subtotal' by rate id), keyed by tax class.
+	 * @param callable $check          Whether an amount counts.
+	 * @return array Rate ids, keyed by tax class, without the classes that have none.
+	 */
+	private function list_rate_ids_by_class( array $taxes_by_class, $check ) {
+		$rates = array();
+		foreach ( $taxes_by_class as $tax_class => $items ) {
+			foreach ( array_merge( ...array_map( 'array_values', $items ) ) as $amounts ) {
+				$rates[ $tax_class ] = ( $rates[ $tax_class ] ?? array() ) + array_filter( (array) $amounts, $check );
+			}
+		}
+
+		return array_filter( array_map( 'array_keys', $rates ) );
 	}
 
 	/**
@@ -9909,17 +9939,19 @@ class WC_Connect_TaxJar_Integration {
 		// Free shipping that Save gave every rate has none of its own.
 		$saved_free_shipping = false;
 		foreach ( $order->get_shipping_methods() + $snapshot['base_changes']['removed_items'] as $item_id => $item ) {
-			$taxes               = $item instanceof WC_Order_Item_Shipping ? $snapshot['item_taxes'][ 'shipping_' . $item_id ] ?? $item->get_taxes() : array();
+			$is_removed          = $item instanceof WC_Order_Item_Shipping && isset( $snapshot['base_changes']['removed_items'][ $item_id ] );
+			$taxes               = $snapshot['item_taxes'][ 'shipping_' . $item_id ] ?? ( $is_removed ? $item->get_taxes() : array() );
 			$saved_free_shipping = $saved_free_shipping || ( ! empty( $taxes['total'] ) && 0.0 === (float) $this->get_order_item_saved_base( $item )['total'] );
 		}
-		$snapshot['item_taxes'] = array_map( array( $this, 'drop_rates_added_by_save' ), $snapshot['item_taxes'] );
 
 		$known_ids   = $snapshot['base_changes']['known_ids'];
 		$changed_ids = $snapshot['base_changes']['changed_ids'];
 		$reclassed   = $snapshot['base_changes']['reclassed'];
 
 		// Rates already on the order, per tax class and for shipping, for new items.
-		$rate_ids_by_class = $this->get_order_rate_ids_by_class( $order, $snapshot );
+		$rate_ids_by_class      = $this->get_order_rate_ids_by_class( $order, $snapshot );
+		$snapshot['item_taxes'] = array_map( array( $this, 'drop_rates_added_by_save' ), $snapshot['item_taxes'] );
+
 		$shipping          = $this->get_order_shipping_rate_ids( $order, $snapshot );
 		$shipping_rate_ids = $shipping['rate_ids'];
 		$untaxed_shipping  = $shipping['untaxed'];
