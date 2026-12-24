@@ -178,10 +178,10 @@ final class TaxClassCodeNotice {
 						$code,
 						$new_name
 					);
-				}
+				}//end if
 				break;
-			}
-		}
+			}//end foreach
+		}//end foreach
 
 		return $warnings;
 	}

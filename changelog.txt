@@ -18,6 +18,7 @@
 * Fix   - Back up and clear the store's tax rates when the tax task, the REST API or the old setup wizard turns automated taxes on, as the settings page does.
 * Fix   - Keep your own state-wide tax rates from adding to an address's saved rates after the one-time correction of rates saved before 3.7.8 deletes one in an order with an exempt item.
 * Fix   - Only reuse a shipping service the same carrier offers for the current package, and clear the old error when retrying a label purchase.
+* Fix   - Stop an order placed while the tax service does not answer from paying an address's tax twice after an update to 3.7.8, where an older version saved the address's rates under other names.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 
 = 3.7.8 - 2026-12-10 =

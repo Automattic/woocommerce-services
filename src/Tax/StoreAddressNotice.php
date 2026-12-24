@@ -140,7 +140,7 @@ final class StoreAddressNotice {
 			case StoreAddressVerifier::STATUS_SUGGESTION:
 				$this->render_suggestion( $result );
 				break;
-		}
+		}//end switch
 	}
 
 	/**

@@ -96,4 +96,4 @@ if ( ! class_exists( 'WC_Connect_Compatibility' ) ) {
 		 */
 		abstract public function init_theorder_object( $post_or_order_object );
 	}
-}
+}//end if
