@@ -17,6 +17,7 @@ import {
 	getShippingLabel,
 	isLoaded,
 	getFormErrors,
+	getSelectedRateCount,
 } from 'woocommerce/woocommerce-services/state/shipping-label/selectors';
 import {
 	toggleStep,
@@ -26,7 +27,7 @@ import { hasNonEmptyLeaves } from 'woocommerce/woocommerce-services/lib/utils/tr
 const ShippingSummary = props => {
 	const { translate, normalizationStatus, form, orderId, siteId } = props;
 	const { origin, rates } = form;
-	const labelCount = Object.keys( rates.values ).length;
+	const labelCount = getSelectedRateCount( rates );
 
 	return (
 		<div className="label-purchase-modal__shipping-summary-section">

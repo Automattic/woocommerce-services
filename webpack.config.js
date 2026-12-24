@@ -8,9 +8,7 @@ const TerserPlugin = require( 'terser-webpack-plugin' );
 const os = require( 'os' );
 const BundleAnalyzerPlugin = require('webpack-bundle-analyzer').BundleAnalyzerPlugin;
 const MomentTimezoneDataPlugin = require( 'moment-timezone-data-webpack-plugin' );
-const OptimizeCSSAssetsPlugin = require('optimize-css-assets-webpack-plugin');
-const safePostCssParser = require('postcss-safe-parser');
-const { webpackAlias: coreE2EAlias } = require( '@woocommerce/e2e-environment' );
+const CssMinimizerPlugin = require( 'css-minimizer-webpack-plugin' );
 
 const isProd = 'production' === process.env.NODE_ENV;
 const isI18n = 'i18n' === process.env.NODE_ENV;
@@ -20,26 +18,68 @@ const browsers = 'last 2 versions, not ie_mob 10, not ie 10';
 
 const cssLoaders = [
 	isDev ? 'style-loader' : MiniCssExtractPlugin.loader,
-	'css-loader',
+	{
+		loader: 'css-loader',
+		options: {
+			esModule: false,
+			// Preserve the absolute URLs that css-loader 3 left for the browser.
+			url: { filter: ( url ) => ! url.startsWith( '/' ) },
+		},
+	},
 	{
 		loader: 'postcss-loader',
 		options: {
-			plugins: () => [
-				autoprefixer( { browsers } ),
-				customProperties( { preserve: false } ),
-			],
+			postcssOptions: {
+				plugins: [
+					autoprefixer( { overrideBrowserslist: browsers } ),
+					customProperties( { preserve: false } ),
+					{
+						postcssPlugin: 'remove-resolved-custom-properties',
+						// postcss-custom-properties 8 removed only `:root`/`html` declarations;
+						// 15 keeps them. Remove all custom properties, including the Calypso
+						// `.color-scheme.is-*` blocks that trunk also shipped, to prevent global leaks.
+						// The bundle test checks that no unresolved var() references remain.
+						OnceExit( root ) {
+							root.walkDecls( /^--/, declaration => {
+								const rule = declaration.parent;
+								declaration.remove();
+								if ( rule.type === 'rule' && ! rule.nodes.length ) {
+									rule.remove();
+								}
+							} );
+						},
+					},
+				],
+			},
 		},
 	},
 	{
 		loader: 'sass-loader',
 		options: {
-			includePaths: [
-				path.resolve( __dirname, 'client' ),
-				path.resolve( __dirname, 'client', 'extensions' ),
-				path.resolve( __dirname, 'assets', 'stylesheets' ),
-				path.resolve( __dirname, 'wp-calypso', 'client' ),
-				path.resolve( __dirname, 'wp-calypso', 'assets', 'stylesheets' ),
-			],
+			// dart-sass; node-sass has no build for modern Node ABIs or for arm64
+			implementation: require( 'sass' ),
+			sassOptions: {
+				// These deprecations are all scheduled for Dart Sass 3.0, and `sass` is pinned to
+				// 1.x in package.json, so none of them can break this build without a deliberate
+				// major bump. They are silenced by name rather than with `quietDeps`, which would
+				// also hide every other deprecation in any stylesheet reached through includePaths
+				// - including this repo's own - so a new kind of deprecation still shows up.
+				//
+				// - import: not mechanically migratable here. The styles are scoped by nesting
+				//   `@import` inside `.wp-core-ui.wp-admin .wcc-root { ... }` (style.scss, and the
+				//   wrap-loader prelude below), and `@use` cannot be nested or share globals.
+				// - global-builtin, color-functions: the vendored Calypso partials, including the
+				//   copy of calypso-color-schemes under assets/stylesheets/vendor, call
+				//   red()/green()/blue() and friends.
+				// - legacy-js-api: sass-loader 10 drives dart-sass through it; not configurable.
+				silenceDeprecations: [ 'import', 'global-builtin', 'color-functions', 'legacy-js-api' ],
+				includePaths: [
+					path.resolve( __dirname, 'client' ),
+					path.resolve( __dirname, 'client', 'extensions' ),
+					path.resolve( __dirname, 'assets', 'stylesheets' ),
+					path.resolve( __dirname, 'client', 'calypso' ),
+				],
+			},
 		},
 	},
 ];
@@ -47,6 +87,8 @@ const cssLoaders = [
 module.exports = {
 	bail: ! isDev,
 	context: __dirname,
+	target: [ 'web', 'es5' ],
+	experiments: { css: false },
 	mode: isDev ? 'development' : 'production',
 	devtool: isDev ? 'inline-source-map' : false,
 	cache: true,
@@ -68,6 +110,7 @@ module.exports = {
 			{},
 			{
 			path: path.join( __dirname, 'dist' ),
+			hashFunction: 'sha256',
 			filename: '[name]-' + process.env.npm_package_version + '.js',
 			chunkFilename: 'chunks/[chunkhash].min.js',
 			devtoolModuleFilenameTemplate: 'app:///[resource-path]',
@@ -80,8 +123,10 @@ module.exports = {
 		minimize: ! isDev,
 		minimizer: [
 			new TerserPlugin( {
-				cache: true,
 				parallel: true,
+				// Terser extracts /*! */ comments into .LICENSE.txt sidecars by
+				// default; the previous config stripped comments outright, so keep dist/ as it was.
+				extractComments: false,
 				terserOptions: {
 					parse: {
 		              // We want terser to parse ecma 8 code. However, we don't want it
@@ -120,27 +165,23 @@ module.exports = {
 					}
 				},
 			} ),
-			new OptimizeCSSAssetsPlugin({
-	          cssProcessorOptions: {
-	            parser: safePostCssParser,
-	            map: false,
-	          },
-	          cssProcessorPluginOptions: {
-	            preset: ['default', { minifyFontValues: { removeQuotes: false } }],
-	          },
-	        }),
+			new CssMinimizerPlugin( {
+				minimizerOptions: {
+					processorOptions: { parser: 'postcss-safe-parser' },
+					preset: [ 'default', { minifyFontValues: { removeQuotes: false } } ],
+				},
+			} ),
 		],
 	},
 	performance: { hints: false },
 	devServer: {
-		contentBase: false,
-		overlay: {
-			errors: true,
-			warnings: false,
-		},
-		disableHostCheck: true,
-		headers: {
-			'Access-Control-Allow-Origin': '*'
+		static: { directory: path.join( __dirname, 'dist' ) },
+		client: { overlay: { errors: true, warnings: false } },
+		allowedHosts: [ 'localhost', '127.0.0.1' ],
+		headers: ( request ) => {
+			const origin = request.headers.origin || '';
+			return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test( origin ) ?
+				{ 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : { Vary: 'Origin' };
 		},
 		hot: true,
 		liveReload: false,
@@ -155,6 +196,7 @@ module.exports = {
 	module: {
 		rules: [
 			{
+				test: /\.jsx?$/,
 				parser: { amd: false },
 			},
 			{
@@ -177,7 +219,6 @@ module.exports = {
 				test: /\.scss$/,
 				include: [
 					path.resolve( __dirname, 'client' ),
-					path.resolve( __dirname, 'wp-calypso', 'client' ),
 				],
 				use: cssLoaders.concat( [
 					{
@@ -186,7 +227,7 @@ module.exports = {
 							before: [
 								"@import 'shared/utils';\n" +
 								"@import 'colors';\n" +
-								"@import '~@automattic/calypso-color-schemes/src/shared/color-schemes';\n" +
+								"@import 'vendor/calypso-color-schemes/shared/color-schemes';\n" +
 								"@import '~@automattic/color-studio/dist/color-variables';\n",
 								'.wp-core-ui.wp-admin .wcc-root {',
 							],
@@ -194,10 +235,6 @@ module.exports = {
 						},
 					},
 				] ),
-			},
-			{
-				test: /\.html$/,
-				use: 'html-loader',
 			},
 			{
 				test: /\.jsx?$/,
@@ -212,16 +249,15 @@ module.exports = {
 					{
 						loader: 'babel-loader',
 						options: {
-							configFile: path.resolve( __dirname, 'wp-calypso', 'babel.config.js' ),
+							configFile: path.resolve( __dirname, 'babel.config.js' ),
 							cacheDirectory: true,
-							cacheIdentifier: require( './wp-calypso/server/bundler/babel/babel-loader-cache-identifier' ),
+							cacheIdentifier: require( './tasks/babel/cache-identifier' ),
 							plugins: ["react-hot-loader/babel"]
 						},
 					}
 				],
 				include: [
 					path.resolve( __dirname, 'client' ),
-					path.resolve( __dirname, 'wp-calypso', 'client' ),
 				],
 			},
 			{
@@ -238,6 +274,7 @@ module.exports = {
 		],
 	},
 	resolve: {
+		fallback: { fs: false, util: require.resolve( 'util/' ), url: require.resolve( 'url/' ) },
 		extensions: [ '.json', '.js', '.jsx' ],
 		modules: [
 			path.resolve( __dirname, 'client' ),
@@ -245,22 +282,18 @@ module.exports = {
 			path.resolve( __dirname, 'client', 'calypso-stubs', 'extensions' ),
 			path.resolve( __dirname, 'node_modules' ),
 			path.resolve( __dirname, 'client', 'extensions' ),
-			path.resolve( __dirname, 'wp-calypso', 'client' ),
-			path.resolve( __dirname, 'wp-calypso', 'node_modules' ),
+			path.resolve( __dirname, 'client', 'calypso' ),
 		],
 		symlinks: false,
 		alias: {
-			...coreE2EAlias,
 			'react-dom': '@hot-loader/react-dom',
 			'wcs-client': path.resolve( __dirname, 'client' ),
 		},
 	},
-	node: {
-		fs: 'empty',
-	},
 	plugins: [
 		new webpack.ProvidePlugin( {
-			'fetch': 'imports-loader?this=>global!exports-loader?global.fetch!whatwg-fetch',
+			'fetch': [ path.resolve( __dirname, 'client/lib/fetch.js' ), 'default' ],
+			'process': 'process/browser',
 		} ),
 		! isDev && new MiniCssExtractPlugin( {
 			filename: '[name]-' + process.env.npm_package_version + '.css',
@@ -273,10 +306,15 @@ module.exports = {
 		} ),
 		new webpack.LoaderOptionsPlugin( { minimize: ! isDev } ),
 		new webpack.NormalModuleReplacementPlugin( /^path$/, 'path-browserify' ),
-		new webpack.IgnorePlugin( /^props$/ ),
-		new webpack.IgnorePlugin( /^\.\/locale$/, /moment$/ ),
+		new webpack.IgnorePlugin( { resourceRegExp: /^props$/ } ),
+		new webpack.IgnorePlugin( { resourceRegExp: /^\.\/locale$/, contextRegExp: /moment$/ } ),
 		new MomentTimezoneDataPlugin( {
+			// Without an endYear the plugin bundles every future transition moment-timezone
+			// ships, so a data refresh silently grows the bundle - going from 0.5.33 to
+			// 0.5.48 added ~315 KB. Labels and tax records are near-term, and zones past the
+			// cap fall back to their last known rule.
 			startYear: 2000,
+			endYear: 2040,
 		} ),
 		process.env.ANALYZE && new BundleAnalyzerPlugin(),
 	].filter(Boolean),

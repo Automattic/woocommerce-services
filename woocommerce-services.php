@@ -3,18 +3,19 @@
  * Plugin Name: WooCommerce Tax
  * Requires Plugins: woocommerce
  * Plugin URI: https://woocommerce.com/
- * Description: Automated tax calculation for WooCommerce.
+ * Description: Automated sales tax calculation for WooCommerce stores in the United States.
  * Author: WooCommerce
  * Author URI: https://woocommerce.com/
  * Text Domain: woocommerce-services
  * Domain Path: /i18n/languages/
- * Version: 3.6.11
+ * License: GPLv2 or later
+ * License URI: https://www.gnu.org/licenses/gpl-2.0.html
+ * Version: 3.7.8
  * Requires Plugins: woocommerce
  * Requires PHP: 7.4
- * Requires at least: 6.9
- * Tested up to: 7.0
- * WC requires at least: 10.8
- * WC tested up to: 11.0
+ * Requires at least: 7.1
+ * WC requires at least: 11.2
+ * WC tested up to: 11.4
  *
  * Copyright (c) 2017-2023 Automattic
  *
@@ -33,6 +34,8 @@
  *
  * WooCommerce Tax incorporates code from WooCommerce Sales Tax Plugin by TaxJar, Copyright 2014-2017 TaxJar.
  * WooCommerce Sales Tax Plugin by TaxJar is distributed under the terms of the GNU GPL, Version 2 (or later).
+ *
+ * @package WooCommerce Services
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -73,89 +76,155 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 	define( 'WCSERVICES_ASSETS_DIR', WCSERVICES_PLUGIN_DIR . '/assets/' );
 	define( 'WCSERVICES_STYLESHEETS_DIR', WCSERVICES_ASSETS_DIR . 'stylesheets/' );
 
+	/**
+	 * Main plugin bootstrap class.
+	 *
+	 * Wires up loggers, API client, REST controllers, settings stores and the
+	 * shipping/tax integrations that make up WooCommerce Tax.
+	 */
 	class WC_Connect_Loader {
 
 		/**
+		 * Nonce action prefix guarding the "dismiss this notice" links on server-supplied notices.
+		 *
+		 * The notice id is appended, so a nonce only dismisses the notice it was issued for.
+		 *
+		 * @var string
+		 */
+		const DISMISS_SERVER_NOTICE_NONCE_ACTION = 'wc_connect_dismiss_server_notice';
+
+		/**
+		 * Query argument carrying the server-notice dismissal nonce.
+		 *
+		 * A dedicated name (rather than `_wpnonce`) so the dismiss link cannot overwrite a
+		 * nonce the surrounding admin screen already put on the current URL.
+		 *
+		 * @var string
+		 */
+		const DISMISS_SERVER_NOTICE_NONCE_NAME = '_wc_connect_notice_nonce';
+
+		/**
+		 * Most bytes of a request body log_rest_api_errors() writes to the log.
+		 *
+		 * @var int
+		 */
+		private const REST_ERROR_LOG_BODY_LIMIT = 1024;
+
+		/**
+		 * Logger instance.
+		 *
 		 * @var WC_Connect_Logger
 		 */
 		protected $logger;
 
 		/**
+		 * Logger instance used for shipping-specific logging.
+		 *
 		 * @var WC_Connect_Logger
 		 */
 		protected $shipping_logger;
 
 		/**
+		 * API client for communicating with the Connect server.
+		 *
 		 * @var WC_Connect_API_Client
 		 */
 		protected $api_client;
 
 		/**
+		 * Store for cached service schemas.
+		 *
 		 * @var WC_Connect_Service_Schemas_Store
 		 */
 		protected $service_schemas_store;
 
 		/**
+		 * Store for service settings.
+		 *
 		 * @var WC_Connect_Service_Settings_Store
 		 */
 		protected $service_settings_store;
 
 		/**
+		 * Store for saved payment methods.
+		 *
 		 * @var WC_Connect_Payment_Methods_Store
 		 */
 		protected $payment_methods_store;
 
 		/**
+		 * REST controller for account settings.
+		 *
 		 * @var WC_REST_Connect_Account_Settings_Controller
 		 */
 		protected $rest_account_settings_controller;
 
 		/**
+		 * REST controller for packages.
+		 *
 		 * @var WC_REST_Connect_Packages_Controller
 		 */
 		protected $rest_packages_controller;
 
 		/**
+		 * REST controller for services.
+		 *
 		 * @var WC_REST_Connect_Services_Controller
 		 */
 		protected $rest_services_controller;
 
 		/**
+		 * REST controller for the self-help page.
+		 *
 		 * @var WC_REST_Connect_Self_Help_Controller
 		 */
 		protected $rest_self_help_controller;
 
 		/**
+		 * REST controller for shipping labels.
+		 *
 		 * @var WC_REST_Connect_Shipping_Label_Controller
 		 */
 		protected $rest_shipping_label_controller;
 
 		/**
+		 * REST controller for shipping label status.
+		 *
 		 * @var WC_REST_Connect_Shipping_Label_Status_Controller
 		 */
 		protected $rest_shipping_label_status_controller;
 
 		/**
+		 * REST controller for shipping label refunds.
+		 *
 		 * @var WC_REST_Connect_Shipping_Label_Refund_Controller
 		 */
 		protected $rest_shipping_label_refund_controller;
 
 		/**
+		 * REST controller for shipping label previews.
+		 *
 		 * @var WC_REST_Connect_Shipping_Label_Preview_Controller
 		 */
 		protected $rest_shipping_label_preview_controller;
 
 		/**
+		 * REST controller for printing shipping labels.
+		 *
 		 * @var WC_REST_Connect_Shipping_Label_Print_Controller
 		 */
 		protected $rest_shipping_label_print_controller;
 
 		/**
+		 * REST controller for shipping rates.
+		 *
 		 * @var WC_REST_Connect_Shipping_Rates_Controller
 		 */
 		protected $rest_shipping_rates_controller;
 
 		/**
+		 * REST controller for address normalization.
+		 *
 		 * @var WC_REST_Connect_Address_Normalization_Controller
 		 */
 		protected $rest_address_normalization_controller;
@@ -183,6 +252,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		protected $rest_carrier_controller;
 
 		/**
+		 * Notifier for store notices.
+		 *
 		 * @var StoreNoticesNotifier
 		 */
 		protected $store_notices_notifier;
@@ -223,66 +294,111 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		protected $rest_migration_flag_controller;
 
 		/**
+		 * Validator for service schemas.
+		 *
 		 * @var WC_Connect_Service_Schemas_Validator
 		 */
 		protected $service_schemas_validator;
 
 		/**
+		 * Settings pages handler.
+		 *
 		 * @var WC_Connect_Settings_Pages
 		 */
 		protected $settings_pages;
 
 		/**
+		 * Help view handler.
+		 *
 		 * @var WC_Connect_Help_View
 		 */
 		protected $help_view;
 
 		/**
+		 * Shipping label handler.
+		 *
 		 * @var WC_Connect_Shipping_Label
 		 */
 		protected $shipping_label;
 
 		/**
+		 * New user experience (NUX) handler.
+		 *
 		 * @var WC_Connect_Nux
 		 */
 		protected $nux;
 
 		/**
+		 * TaxJar integration handler.
+		 *
 		 * @var WC_Connect_TaxJar_Integration
 		 */
 		protected $taxjar;
 
 		/**
+		 * PayPal Express Checkout integration handler.
+		 *
 		 * @var WC_Connect_PayPal_EC
 		 */
 		protected $paypal_ec;
 
 		/**
+		 * Tracks event recorder.
+		 *
 		 * @var WC_Connect_Tracks
 		 */
 		protected $tracks;
 
 		/**
+		 * Label reports handler.
+		 *
 		 * @var WC_Connect_Label_Reports
 		 */
 		protected $label_reports;
 
 		/**
+		 * REST controller for the Terms of Service.
+		 *
 		 * @var WC_REST_Connect_Tos_Controller
 		 */
 		protected $rest_tos_controller;
 
+		/**
+		 * Registered service instances.
+		 *
+		 * @var array
+		 */
 		protected $services = array();
 
+		/**
+		 * Runtime cache of instantiated service objects.
+		 *
+		 * @var array
+		 */
 		protected $service_object_cache = array();
 
+		/**
+		 * Base URL of the WooCommerce Connect server.
+		 *
+		 * @var string
+		 */
 		protected $wc_connect_base_url;
 
+		/**
+		 * Cached plugin version string.
+		 *
+		 * @var string
+		 */
 		protected static $wcs_version;
 
 		public const MIGRATION_DISMISSAL_COOKIE_KEY        = 'wcst-wcshipping-migration-dismissed';
 		private const SIFT_FETCH_IN_PROGRESS_TRANSIENT_KEY = 'wc_connect_sift_fetch_in_progress';
 
+		/**
+		 * Handles plugin deactivation cleanup.
+		 *
+		 * @return void
+		 */
 		public static function plugin_deactivation() {
 			wp_clear_scheduled_hook( 'wc_connect_fetch_service_schemas' );
 
@@ -294,8 +410,16 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			require_once __DIR__ . '/classes/class-wc-connect-tracks.php';
 			require_once __DIR__ . '/classes/class-wc-connect-wcst-to-wcshipping-migration-state-enum.php';
 
+			/*
+			 * Deactivation can run while WooCommerce is inactive - for example through the
+			 * WordPress.com plugin management API - and recording the event needs WooCommerce:
+			 * WC_Logger here, and wc_clean() inside WC_Connect_Tracks::record_user_event().
+			 * Skip the event rather than fatal inside the deactivate_ hook, which WordPress runs
+			 * before it saves the new active-plugins list - a fatal there leaves the plugin
+			 * impossible to turn off.
+			 */
 			$migration_state = intval( get_option( 'wcshipping_migration_state' ) );
-			if ( $migration_state === WC_Connect_WCST_To_WCShipping_Migration_State_Enum::COMPLETED ) {
+			if ( WC_Connect_WCST_To_WCShipping_Migration_State_Enum::COMPLETED === $migration_state && class_exists( 'WC_Logger' ) ) {
 				$core_logger = new WC_Logger();
 				$logger      = new WC_Connect_Logger( $core_logger );
 				$tracks      = new WC_Connect_Tracks( $logger, __FILE__ );
@@ -309,6 +433,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 		}
 
+		/**
+		 * Handles plugin uninstall cleanup.
+		 *
+		 * @return void
+		 */
 		public static function plugin_uninstall() {
 			WC_Connect_Options::delete_all_options();
 			self::delete_notices();
@@ -386,6 +515,9 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 		}
 
+		/**
+		 * Constructor. Registers core hooks and feature-coexistence filters.
+		 */
 		public function __construct() {
 			$this->wc_connect_base_url = self::get_wc_connect_base_url();
 			add_action(
@@ -420,223 +552,565 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			add_filter( 'wc_services_will_disable_shipping_logic', '__return_true' );
 		}
 
+		/**
+		 * Gets the logger instance.
+		 *
+		 * @return WC_Connect_Logger
+		 */
 		public function get_logger() {
 			return $this->logger;
 		}
 
+		/**
+		 * Sets the logger instance.
+		 *
+		 * @param WC_Connect_Logger $logger Logger instance.
+		 *
+		 * @return void
+		 */
 		public function set_logger( WC_Connect_Logger $logger ) {
 			$this->logger = $logger;
 		}
 
+		/**
+		 * Gets the shipping logger instance.
+		 *
+		 * @return WC_Connect_Logger
+		 */
 		public function get_shipping_logger() {
 			return $this->shipping_logger;
 		}
 
+		/**
+		 * Sets the shipping logger instance.
+		 *
+		 * @param WC_Connect_Logger $logger Logger instance.
+		 *
+		 * @return void
+		 */
 		public function set_shipping_logger( WC_Connect_Logger $logger ) {
 			$this->shipping_logger = $logger;
 		}
 
+		/**
+		 * Gets the API client instance.
+		 *
+		 * @return WC_Connect_API_Client
+		 */
 		public function get_api_client() {
 			return $this->api_client;
 		}
 
+		/**
+		 * Sets the API client instance.
+		 *
+		 * @param WC_Connect_API_Client $api_client API client instance.
+		 *
+		 * @return void
+		 */
 		public function set_api_client( WC_Connect_API_Client $api_client ) {
 			$this->api_client = $api_client;
 		}
 
+		/**
+		 * Gets the service schemas store.
+		 *
+		 * @return WC_Connect_Service_Schemas_Store
+		 */
 		public function get_service_schemas_store() {
 			return $this->service_schemas_store;
 		}
 
+		/**
+		 * Sets the service schemas store.
+		 *
+		 * @param WC_Connect_Service_Schemas_Store $schemas_store Service schemas store.
+		 *
+		 * @return void
+		 */
 		public function set_service_schemas_store( WC_Connect_Service_Schemas_Store $schemas_store ) {
 			$this->service_schemas_store = $schemas_store;
 		}
 
+		/**
+		 * Gets the service settings store.
+		 *
+		 * @return WC_Connect_Service_Settings_Store
+		 */
 		public function get_service_settings_store() {
 			return $this->service_settings_store;
 		}
 
+		/**
+		 * Sets the service settings store.
+		 *
+		 * @param WC_Connect_Service_Settings_Store $settings_store Service settings store.
+		 *
+		 * @return void
+		 */
 		public function set_service_settings_store( WC_Connect_Service_Settings_Store $settings_store ) {
 			$this->service_settings_store = $settings_store;
 		}
 
+		/**
+		 * Gets the payment methods store.
+		 *
+		 * @return WC_Connect_Payment_Methods_Store
+		 */
 		public function get_payment_methods_store() {
 			return $this->payment_methods_store;
 		}
 
+		/**
+		 * Sets the payment methods store.
+		 *
+		 * @param WC_Connect_Payment_Methods_Store $payment_methods_store Payment methods store.
+		 *
+		 * @return void
+		 */
 		public function set_payment_methods_store( WC_Connect_Payment_Methods_Store $payment_methods_store ) {
 			$this->payment_methods_store = $payment_methods_store;
 		}
 
+		/**
+		 * Gets the Tracks event recorder.
+		 *
+		 * @return WC_Connect_Tracks
+		 */
 		public function get_tracks() {
 			return $this->tracks;
 		}
 
+		/**
+		 * Sets the Tracks event recorder.
+		 *
+		 * @param WC_Connect_Tracks $tracks Tracks event recorder.
+		 *
+		 * @return void
+		 */
 		public function set_tracks( WC_Connect_Tracks $tracks ) {
 			$this->tracks = $tracks;
 		}
 
+		/**
+		 * Gets the REST account settings controller.
+		 *
+		 * @return WC_REST_Connect_Account_Settings_Controller
+		 */
 		public function get_rest_account_settings_controller() {
 			return $this->rest_account_settings_controller;
 		}
 
+		/**
+		 * Sets the REST Terms of Service controller.
+		 *
+		 * @param WC_REST_Connect_Tos_Controller $rest_tos_controller REST ToS controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_tos_controller( WC_REST_Connect_Tos_Controller $rest_tos_controller ) {
 			$this->rest_tos_controller = $rest_tos_controller;
 		}
 
+		/**
+		 * Sets the REST assets controller.
+		 *
+		 * @param WC_REST_Connect_Assets_Controller $rest_assets_controller REST assets controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_assets_controller( WC_REST_Connect_Assets_Controller $rest_assets_controller ) {
 			$this->rest_assets_controller = $rest_assets_controller;
 		}
 
+		/**
+		 * Sets the REST carriers controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Carriers_Controller $rest_carriers_controller REST carriers controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_carriers_controller( WC_REST_Connect_Shipping_Carriers_Controller $rest_carriers_controller ) {
 			$this->rest_carriers_controller = $rest_carriers_controller;
 		}
 
+		/**
+		 * Sets the REST subscriptions controller.
+		 *
+		 * @param WC_REST_Connect_Subscriptions_Controller $rest_subscriptions_controller REST subscriptions controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_subscriptions_controller( WC_REST_Connect_Subscriptions_Controller $rest_subscriptions_controller ) {
 			$this->rest_subscriptions_controller = $rest_subscriptions_controller;
 		}
 
+		/**
+		 * Sets the REST subscription activate controller.
+		 *
+		 * @param WC_REST_Connect_Subscription_Activate_Controller $rest_subscription_activate_controller REST subscription activate controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_subscription_activate_controller( WC_REST_Connect_Subscription_Activate_Controller $rest_subscription_activate_controller ) {
 			$this->rest_subscription_activate_controller = $rest_subscription_activate_controller;
 		}
 
+		/**
+		 * Sets the REST shipping carrier controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Carrier_Controller $rest_carrier_controller REST carrier controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_carrier_controller( WC_REST_Connect_Shipping_Carrier_Controller $rest_carrier_controller ) {
 			$this->rest_carrier_controller = $rest_carrier_controller;
 		}
 
+		/**
+		 * Sets the REST shipping carrier delete controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Carrier_Delete_Controller $rest_carrier_delete_controller REST carrier delete controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_carrier_delete_controller( WC_REST_Connect_Shipping_Carrier_Delete_Controller $rest_carrier_delete_controller ) {
 			$this->rest_carrier_delete_controller = $rest_carrier_delete_controller;
 		}
 
+		/**
+		 * Sets the REST packages controller.
+		 *
+		 * @param WC_REST_Connect_Packages_Controller $rest_packages_controller REST packages controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_packages_controller( WC_REST_Connect_Packages_Controller $rest_packages_controller ) {
 			$this->rest_packages_controller = $rest_packages_controller;
 		}
 
+		/**
+		 * Sets the REST account settings controller.
+		 *
+		 * @param WC_REST_Connect_Account_Settings_Controller $rest_account_settings_controller REST account settings controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_account_settings_controller( WC_REST_Connect_Account_Settings_Controller $rest_account_settings_controller ) {
 			$this->rest_account_settings_controller = $rest_account_settings_controller;
 		}
 
+		/**
+		 * Gets the REST services controller.
+		 *
+		 * @return WC_REST_Connect_Services_Controller
+		 */
 		public function get_rest_services_controller() {
 			return $this->rest_services_controller;
 		}
 
+		/**
+		 * Sets the REST services controller.
+		 *
+		 * @param WC_REST_Connect_Services_Controller $rest_services_controller REST services controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_services_controller( WC_REST_Connect_Services_Controller $rest_services_controller ) {
 			$this->rest_services_controller = $rest_services_controller;
 		}
 
+		/**
+		 * Gets the REST self-help controller.
+		 *
+		 * @return WC_REST_Connect_Self_Help_Controller
+		 */
 		public function get_rest_self_help_controller() {
 			return $this->rest_self_help_controller;
 		}
 
+		/**
+		 * Sets the REST self-help controller.
+		 *
+		 * @param WC_REST_Connect_Self_Help_Controller $rest_self_help_controller REST self-help controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_self_help_controller( WC_REST_Connect_Self_Help_Controller $rest_self_help_controller ) {
 			$this->rest_self_help_controller = $rest_self_help_controller;
 		}
 
+		/**
+		 * Gets the REST shipping label controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Label_Controller
+		 */
 		public function get_rest_shipping_label_controller() {
 			return $this->rest_shipping_label_controller;
 		}
 
+		/**
+		 * Sets the REST shipping label controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Label_Controller $rest_shipping_label_controller REST shipping label controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_label_controller( WC_REST_Connect_Shipping_Label_Controller $rest_shipping_label_controller ) {
 			$this->rest_shipping_label_controller = $rest_shipping_label_controller;
 		}
 
+		/**
+		 * Gets the REST shipping label status controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Label_Status_Controller
+		 */
 		public function get_rest_shipping_label_status_controller() {
 			return $this->rest_shipping_label_status_controller;
 		}
 
+		/**
+		 * Sets the REST shipping label status controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Label_Status_Controller $rest_shipping_label_status_controller REST shipping label status controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_label_status_controller( WC_REST_Connect_Shipping_Label_Status_Controller $rest_shipping_label_status_controller ) {
 			$this->rest_shipping_label_status_controller = $rest_shipping_label_status_controller;
 		}
 
+		/**
+		 * Gets the REST shipping label refund controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Label_Refund_Controller
+		 */
 		public function get_rest_shipping_label_refund_controller() {
 			return $this->rest_shipping_label_refund_controller;
 		}
 
+		/**
+		 * Sets the REST shipping label refund controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Label_Refund_Controller $rest_shipping_label_refund_controller REST shipping label refund controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_label_refund_controller( WC_REST_Connect_Shipping_Label_Refund_Controller $rest_shipping_label_refund_controller ) {
 			$this->rest_shipping_label_refund_controller = $rest_shipping_label_refund_controller;
 		}
 
+		/**
+		 * Gets the REST shipping label preview controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Label_Preview_Controller
+		 */
 		public function get_rest_shipping_label_preview_controller() {
 			return $this->rest_shipping_label_preview_controller;
 		}
 
+		/**
+		 * Sets the REST shipping label preview controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Label_Preview_Controller $rest_shipping_label_preview_controller REST shipping label preview controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_label_preview_controller( WC_REST_Connect_Shipping_Label_Preview_Controller $rest_shipping_label_preview_controller ) {
 			$this->rest_shipping_label_preview_controller = $rest_shipping_label_preview_controller;
 		}
 
+		/**
+		 * Gets the REST shipping label print controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Label_Print_Controller
+		 */
 		public function get_rest_shipping_label_print_controller() {
 			return $this->rest_shipping_label_print_controller;
 		}
 
+		/**
+		 * Sets the REST shipping label print controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Label_Print_Controller $rest_shipping_label_print_controller REST shipping label print controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_label_print_controller( WC_REST_Connect_Shipping_Label_Print_Controller $rest_shipping_label_print_controller ) {
 			$this->rest_shipping_label_print_controller = $rest_shipping_label_print_controller;
 		}
 
+		/**
+		 * Sets the REST shipping rates controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Rates_Controller $rest_shipping_rates_controller REST shipping rates controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_shipping_rates_controller( WC_REST_Connect_Shipping_Rates_Controller $rest_shipping_rates_controller ) {
 			$this->rest_shipping_rates_controller = $rest_shipping_rates_controller;
 		}
 
+		/**
+		 * Sets the REST address normalization controller.
+		 *
+		 * @param WC_REST_Connect_Address_Normalization_Controller $rest_address_normalization_controller REST address normalization controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_address_normalization_controller( WC_REST_Connect_Address_Normalization_Controller $rest_address_normalization_controller ) {
 			$this->rest_address_normalization_controller = $rest_address_normalization_controller;
 		}
 
+		/**
+		 * Sets the REST shipping carrier types controller.
+		 *
+		 * @param WC_REST_Connect_Shipping_Carrier_Types_Controller $rest_carrier_types_controller REST carrier types controller.
+		 *
+		 * @return void
+		 */
 		public function set_carrier_types_controller( WC_REST_Connect_Shipping_Carrier_Types_Controller $rest_carrier_types_controller ) {
 			$this->rest_carrier_types_controller = $rest_carrier_types_controller;
 		}
 
+		/**
+		 * Sets the REST migration flag controller.
+		 *
+		 * @param WC_REST_Connect_Migration_Flag_Controller $rest_migration_flag_controller REST migration flag controller.
+		 *
+		 * @return void
+		 */
 		public function set_rest_migration_flag_controller( WC_REST_Connect_Migration_Flag_Controller $rest_migration_flag_controller ) {
 			$this->rest_migration_flag_controller = $rest_migration_flag_controller;
 		}
 
+		/**
+		 * Gets the REST shipping carrier types controller.
+		 *
+		 * @return WC_REST_Connect_Shipping_Carrier_Types_Controller
+		 */
 		public function get_carrier_types_controller() {
 			return $this->rest_carrier_types_controller;
 		}
 
+		/**
+		 * Gets the service schemas validator.
+		 *
+		 * @return WC_Connect_Service_Schemas_Validator
+		 */
 		public function get_service_schemas_validator() {
 			return $this->service_schemas_validator;
 		}
 
+		/**
+		 * Sets the service schemas validator.
+		 *
+		 * @param WC_Connect_Service_Schemas_Validator $validator Service schemas validator.
+		 *
+		 * @return void
+		 */
 		public function set_service_schemas_validator( WC_Connect_Service_Schemas_Validator $validator ) {
 			$this->service_schemas_validator = $validator;
 		}
 
+		/**
+		 * Gets the settings pages handler.
+		 *
+		 * @return WC_Connect_Settings_Pages
+		 */
 		public function get_settings_pages() {
 			return $this->settings_pages;
 		}
 
+		/**
+		 * Sets the settings pages handler.
+		 *
+		 * @param WC_Connect_Settings_Pages $settings_pages Settings pages handler.
+		 *
+		 * @return void
+		 */
 		public function set_settings_pages( WC_Connect_Settings_Pages $settings_pages ) {
 			$this->settings_pages = $settings_pages;
 		}
 
+		/**
+		 * Gets the help view handler.
+		 *
+		 * @return WC_Connect_Help_View
+		 */
 		public function get_help_view() {
 			return $this->help_view;
 		}
 
+		/**
+		 * Sets the help view handler.
+		 *
+		 * @param WC_Connect_Help_View $help_view Help view handler.
+		 *
+		 * @return void
+		 */
 		public function set_help_view( WC_Connect_Help_View $help_view ) {
 			$this->help_view = $help_view;
 		}
 
+		/**
+		 * Sets the shipping label handler.
+		 *
+		 * @param WC_Connect_Shipping_Label $shipping_label Shipping label handler.
+		 *
+		 * @return void
+		 */
 		public function set_shipping_label( WC_Connect_Shipping_Label $shipping_label ) {
 			$this->shipping_label = $shipping_label;
 		}
 
+		/**
+		 * Sets the NUX handler.
+		 *
+		 * @param WC_Connect_Nux $nux NUX handler.
+		 *
+		 * @return void
+		 */
 		public function set_nux( WC_Connect_Nux $nux ) {
 			$this->nux = $nux;
 		}
 
+		/**
+		 * Sets the TaxJar integration handler.
+		 *
+		 * @param WC_Connect_TaxJar_Integration $taxjar TaxJar integration handler.
+		 *
+		 * @return void
+		 */
 		public function set_taxjar( WC_Connect_TaxJar_Integration $taxjar ) {
 			$this->taxjar = $taxjar;
 		}
 
+		/**
+		 * Sets the PayPal Express Checkout integration handler.
+		 *
+		 * @param WC_Connect_PayPal_EC $paypal_ec PayPal Express Checkout handler.
+		 *
+		 * @return void
+		 */
 		public function set_paypal_ec( WC_Connect_PayPal_EC $paypal_ec ) {
 			$this->paypal_ec = $paypal_ec;
 		}
 
+		/**
+		 * Sets the label reports handler.
+		 *
+		 * @param WC_Connect_Label_Reports $label_reports Label reports handler.
+		 *
+		 * @return void
+		 */
 		public function set_label_reports( WC_Connect_Label_Reports $label_reports ) {
 			$this->label_reports = $label_reports;
 		}
 
 		/**
+		 * Gets the store notices notifier.
+		 *
 		 * @return StoreNoticesNotifier
 		 */
 		public function get_store_notices_notifier() {
@@ -644,7 +1118,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		/**
-		 * @param StoreNoticesNotifier $store_notices_notifier
+		 * Sets the store notices notifier.
+		 *
+		 * @param StoreNoticesNotifier $store_notices_notifier Store notices notifier.
+		 *
+		 * @return void
 		 */
 		public function set_store_notices_notifier( StoreNoticesNotifier $store_notices_notifier ) {
 			$this->store_notices_notifier = $store_notices_notifier;
@@ -659,6 +1137,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			load_plugin_textdomain( 'woocommerce-services', false, dirname( plugin_basename( __FILE__ ) ) . '/i18n/languages' );
 		}
 
+		/**
+		 * Ensures the Jetpack connection package is configured.
+		 *
+		 * @return void
+		 */
 		public function ensure_jetpack_connection() {
 			$jetpack_config = new Automattic\Jetpack\Config();
 			$jetpack_config->ensure(
@@ -670,7 +1153,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			);
 		}
 
+		/**
+		 * Initializes the plugin once all plugins are loaded.
+		 *
+		 * @return void
+		 */
 		public function on_plugins_loaded() {
+			// First, so the schemas row stops being autoloaded even where the plugin stays idle below.
+			WC_Connect_Options::maybe_disable_autoload();
 
 			/**
 			 * Allow third party logic to determine if this plugin should initiate its logic.
@@ -679,7 +1169,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			 * and WooCommerce Tax (this plugin), by letting them take over all responsibilities if all three
 			 * plugins are activated at the same time.
 			 *
-			 * @since {{next-release}}
+			 * @since 2.5.5
 			 *
 			 * @param bool $status The value will determine if we should initiate the plugins logic or not.
 			 */
@@ -734,25 +1224,55 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$this->load_textdomain();
 			$this->load_dependencies();
 
-			$tos_accepted = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted          = WC_Connect_Options::get_option( 'tos_accepted' );
+			$tos_accepted_at_start = $tos_accepted;
+
+			// Automated taxes already on while the opt-in waits (saved before the terms on 3.7.8, or
+			// on before the terms were reset) get their rates backed up once the terms are accepted.
+			// Before the acceptance below, so the request that accepts the terms remembers it too.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				$this->taxjar->remember_automated_taxes_on_while_opt_in_waits();
+			}
 
 			// Prevent presenting users with TOS they've already
 			// accepted in the core WC Setup Wizard or on WP.com.
 			if ( ! $tos_accepted &&
-			( get_option( 'woocommerce_setup_jetpack_opted_in' ) || WC_Connect_Jetpack::is_atomic_site() )
+			( $this->can_accept_tos_from_setup_opt_in() || WC_Connect_Jetpack::is_atomic_site() )
 			) {
 				WC_Connect_Options::update_option( 'tos_accepted', true );
 				delete_option( 'woocommerce_setup_jetpack_opted_in' );
 
 				$tos_accepted = true;
+
+				// Rates turned on before the terms are backed up by the next request, which starts
+				// with the terms accepted. Two requests that overlap here can lose the acceptance
+				// again, and the rates must stay then.
+				$this->taxjar->defer_backup_turned_on_before_tos();
 			}
 
 			add_action( 'admin_init', array( $this, 'admin_enqueue_scripts' ) );
 			add_action( 'admin_init', array( $this->nux, 'set_up_nux_notices' ) );
 			add_filter( 'all_plugins', array( $this, 'maybe_rename_plugin' ) );
+			// Last, so a later filter that returns null cannot discard the refusal.
+			add_filter( 'rest_dispatch_request', array( 'WC_Connect_Nux', 'restrict_tos_change_through_core_options' ), PHP_INT_MAX, 4 );
+
+			// Automated taxes turned on before the terms are accepted do not run yet, so the store's
+			// rates are backed up and cleared once the terms are accepted (the integration's init()
+			// on the first request that starts with them accepted). On the request that accepts the
+			// terms, update_option() outside the settings sanitizer leaves the note too.
+			if ( ! $tos_accepted_at_start ) {
+				add_action( 'add_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_added_before_tos' ), 10, 2 );
+				add_action( 'update_option_' . WC_Connect_TaxJar_Integration::OPTION_NAME, array( $this->taxjar, 'remember_automated_taxes_updated_before_tos' ), 10, 2 );
+			}
 
 			if ( WC_Connect_Nux::JETPACK_NOT_CONNECTED === $this->nux->get_jetpack_install_status() ) {
 				return;
+			}
+
+			// Below the return: on a store that is not connected (or has a site-only connection), a
+			// saved choice would turn automated taxes on at the owner's first request after connecting.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
 			}
 
 			add_action( 'rest_api_init', array( $this, 'tos_rest_init' ) );
@@ -765,6 +1285,86 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			add_action( 'woocommerce_init', array( $this, 'after_wc_init' ) );
 		}
 
+		/**
+		 * Whether the WooCommerce setup opt-in may be stored as an accepted ToS on this request.
+		 *
+		 * Any shop manager can set the opt-in, and WooCommerce sets it when Jetpack registers the
+		 * site, so only a user who can manage WooCommerce and may accept the terms (the connection
+		 * owner, or any such user in offline mode) turns it into an accepted ToS. Every other
+		 * request leaves it for that user.
+		 *
+		 * This runs on before_woocommerce_init, during init. A user logged in with a cookie, and
+		 * WP-CLI's --user, are set by then. A REST request authenticated with an application
+		 * password or a WooCommerce API key, and an XML-RPC request, still run as user 0 here,
+		 * so they leave the opt-in.
+		 *
+		 * @since 3.7.8
+		 *
+		 * @return bool
+		 */
+		private function can_accept_tos_from_setup_opt_in() {
+			return get_option( 'woocommerce_setup_jetpack_opted_in' )
+				&& current_user_can( 'manage_woocommerce' )
+				&& WC_Connect_Nux::current_user_can_accept_tos();
+		}
+
+		/**
+		 * Let the REST settings API save the automated taxes choice while the setup opt-in waits
+		 * for a user who may accept the terms.
+		 *
+		 * WooCommerce's tax task treats a waiting opt-in as accepted terms, so it offers "Yes
+		 * please" and saves wc_connect_taxes_enabled through the REST settings API. The automated
+		 * taxes setting is normally registered only once the terms are accepted, so without this
+		 * the save is dropped and automated taxes stay off after the owner accepts. Only REST
+		 * requests get the field: the settings page is unchanged, and nothing is sent to the tax
+		 * service until the terms are accepted. Like the integration's own field, it is added
+		 * only for a store in a country get_supported_countries() lists.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.8
+		 *
+		 * @param mixed $tax_settings Settings of the WooCommerce tax section.
+		 * @return mixed The settings, with the automated taxes field added on a REST request.
+		 */
+		public function add_automated_taxes_setting_while_opt_in_waits( $tax_settings ) {
+			// The integration does not add the field when the TaxJar plugin is active, so neither does this.
+			if ( ! is_array( $tax_settings ) || ! wp_is_rest_endpoint() || class_exists( 'WC_Taxjar' ) ) {
+				return $tax_settings;
+			}
+
+			// Like the integration, only for a store in a country where automated taxes can be turned on.
+			$store_settings = $this->taxjar->get_store_settings();
+			if ( ! $this->taxjar->is_supported_country( $store_settings['country'] ) ) {
+				return $tax_settings;
+			}
+
+			foreach ( $tax_settings as $setting ) {
+				if ( is_array( $setting ) && isset( $setting['id'] ) && WC_Connect_TaxJar_Integration::OPTION_NAME === $setting['id'] ) {
+					return $tax_settings;
+				}
+			}
+
+			$tax_settings[] = array(
+				'title'   => __( 'Automated taxes', 'woocommerce-services' ),
+				'id'      => WC_Connect_TaxJar_Integration::OPTION_NAME,
+				'default' => 'no',
+				'type'    => 'select',
+				'options' => array(
+					'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
+					'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
+				),
+			);
+
+			return $tax_settings;
+		}
+
+		/**
+		 * Gets the default values from a service schema, nested objects included.
+		 *
+		 * @param object $schema Service schema, or one of its object properties.
+		 * @return array Default values by property ID. Empty when the schema has no properties.
+		 */
 		public function get_service_schema_defaults( $schema ) {
 			$defaults = array();
 
@@ -788,6 +1388,15 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $defaults;
 		}
 
+		/**
+		 * Saves schema default settings to a shipping method instance.
+		 *
+		 * @param int    $instance_id Shipping method instance ID.
+		 * @param string $service_id  Service ID.
+		 * @param int    $zone_id     Shipping zone ID.
+		 *
+		 * @return void
+		 */
 		public function save_defaults_to_shipping_method( $instance_id, $service_id, $zone_id ) {
 			$shipping_method = WC_Shipping_Zones::get_shipping_method( $instance_id );
 			$schema          = $shipping_method->get_service_schema();
@@ -795,6 +1404,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			WC_Connect_Options::update_shipping_method_option( 'form_settings', $defaults, $service_id, $instance_id );
 		}
 
+		/**
+		 * Adds a shipping method to a shipping zone.
+		 *
+		 * @param int    $zone_id   Shipping zone ID.
+		 * @param string $method_id Service/method ID to add.
+		 *
+		 * @return void
+		 */
 		protected function add_method_to_shipping_zone( $zone_id, $method_id ) {
 			$method = $this->get_service_schemas_store()->get_service_schema_by_id( $method_id );
 			if ( empty( $method ) ) {
@@ -925,8 +1542,16 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$settings_pages = new WC_Connect_Settings_Pages( $this->api_client, $this->get_service_schemas_store() );
 			$this->set_settings_pages( $settings_pages );
 
-			// Add WC Admin Notices.
-			if ( ! self::is_wc_shipping_activated() && self::can_add_wc_admin_notice() ) {
+			/*
+			 * Add WC Admin Notices.
+			 *
+			 * Skipped while serving admin-ajax.php: `is_admin()` is also true there, so without
+			 * this check every admin AJAX request pays for a service-schema read and an Inbox
+			 * note lookup that nothing in an AJAX response can display. Ordinary wp-admin page
+			 * loads are unaffected, so eligible legacy stores still get the note the first time
+			 * they open the admin.
+			 */
+			if ( ! wp_doing_ajax() && ! self::is_wc_shipping_activated() && self::can_add_wc_admin_notice() ) {
 				require_once __DIR__ . '/classes/class-wc-connect-note-dhl-live-rates-available.php';
 				WC_Connect_Note_DHL_Live_Rates_Available::init( $schema );
 			}
@@ -1072,7 +1697,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		public function init_shipping_labels() {
 			add_filter( 'woocommerce_admin_reports', array( $this, 'reports_tabs' ) );
 
-			// Initialize migration survey
+			// Initialize migration survey.
 			require_once __DIR__ . '/classes/class-wc-connect-migration-survey.php';
 			new WC_Connect_Migration_Survey();
 
@@ -1101,9 +1726,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function init_live_rates() {
 			$schemas_store = $this->get_service_schemas_store();
-			$schemas       = $schemas_store->get_service_schemas();
 
-			if ( $schemas ) {
+			if ( $schemas_store->has_service_schemas() ) {
 				add_filter( 'woocommerce_shipping_methods', array( $this, 'woocommerce_shipping_methods' ) );
 				add_action( 'woocommerce_load_shipping_methods', array( $this, 'woocommerce_load_shipping_methods' ) );
 				add_filter( 'woocommerce_payment_gateways', array( $this, 'woocommerce_payment_gateways' ) );
@@ -1133,6 +1757,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			add_action( 'shutdown', array( $schemas_store, 'fetch_service_schemas_from_connect_server' ) );
 		}
 
+		/**
+		 * Registers the Terms of Service REST controller.
+		 *
+		 * @return void
+		 */
 		public function tos_rest_init() {
 			$settings_store = $this->get_service_settings_store();
 			$logger         = $this->get_logger();
@@ -1162,6 +1791,9 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				return;
 			}
 
+			// Read once: on a disconnected store this runs an uncached query on every REST request.
+			$has_only_tax_functionality = self::has_only_tax_functionality();
+
 			require_once __DIR__ . '/classes/class-wc-rest-connect-base-controller.php';
 
 			require_once __DIR__ . '/classes/class-wc-rest-connect-account-settings-controller.php';
@@ -1184,7 +1816,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$rest_service_data_refresh_controller->set_service_schemas_store( $this->get_service_schemas_store() );
 			$rest_service_data_refresh_controller->register_routes();
 
-			if ( ! self::is_wc_shipping_activated() ) {
+			// Same as should_load_shipping_features(), reusing the value read above.
+			if ( ! self::is_wc_shipping_activated() && ! $has_only_tax_functionality ) {
 
 				require_once __DIR__ . '/classes/class-wc-rest-connect-packages-controller.php';
 				$rest_packages_controller = new WC_REST_Connect_Packages_Controller( $this->api_client, $settings_store, $logger, $this->service_schemas_store );
@@ -1250,21 +1883,25 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				$rest_carrier_types_controller = new WC_REST_Connect_Shipping_Carrier_Types_Controller( $this->api_client, $settings_store, $logger );
 				$this->set_carrier_types_controller( $rest_carrier_types_controller );
 				$rest_carrier_types_controller->register_routes();
+			}//end if
+
+			// Kept outside the WC Shipping check: the migration posts its flag after it activates WC Shipping.
+			if ( ! $has_only_tax_functionality ) {
+				require_once __DIR__ . '/classes/class-wc-rest-connect-migration-flag-controller.php';
+				$rest_migration_flag_controller = new WC_REST_Connect_Migration_Flag_Controller( $this->api_client, $settings_store, $logger, $this->tracks );
+				$this->set_rest_migration_flag_controller( $rest_migration_flag_controller );
+				$rest_migration_flag_controller->register_routes();
+
+				require_once __DIR__ . '/classes/class-wc-rest-connect-shipping-carriers-controller.php';
+				$rest_carriers_controller = new WC_REST_Connect_Shipping_Carriers_Controller( $this->api_client, $settings_store, $logger );
+				$this->set_rest_carriers_controller( $rest_carriers_controller );
+				$rest_carriers_controller->register_routes();
+
+				require_once __DIR__ . '/classes/class-wc-rest-connect-subscriptions-controller.php';
+				$rest_subscriptions_controller = new WC_REST_Connect_Subscriptions_Controller( $this->api_client, $settings_store, $logger );
+				$this->set_rest_subscriptions_controller( $rest_subscriptions_controller );
+				$rest_subscriptions_controller->register_routes();
 			}
-			require_once __DIR__ . '/classes/class-wc-rest-connect-migration-flag-controller.php';
-			$rest_migration_flag_controller = new WC_REST_Connect_Migration_Flag_Controller( $this->api_client, $settings_store, $logger, $this->tracks );
-			$this->set_rest_migration_flag_controller( $rest_migration_flag_controller );
-			$rest_migration_flag_controller->register_routes();
-
-			require_once __DIR__ . '/classes/class-wc-rest-connect-shipping-carriers-controller.php';
-			$rest_carriers_controller = new WC_REST_Connect_Shipping_Carriers_Controller( $this->api_client, $settings_store, $logger );
-			$this->set_rest_carriers_controller( $rest_carriers_controller );
-			$rest_carriers_controller->register_routes();
-
-			require_once __DIR__ . '/classes/class-wc-rest-connect-subscriptions-controller.php';
-			$rest_subscriptions_controller = new WC_REST_Connect_Subscriptions_Controller( $this->api_client, $settings_store, $logger );
-			$this->set_rest_subscriptions_controller( $rest_subscriptions_controller );
-			$rest_subscriptions_controller->register_routes();
 
 			require_once __DIR__ . '/classes/class-wc-rest-connect-shipping-label-eligibility-controller.php';
 			$rest_shipping_label_eligibility_controller = new WC_REST_Connect_Shipping_Label_Eligibility_Controller(
@@ -1273,7 +1910,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				$logger,
 				$this->shipping_label,
 				$this->payment_methods_store,
-				self::has_only_tax_functionality()
+				$has_only_tax_functionality
 			);
 
 			$rest_shipping_label_eligibility_controller->register_routes();
@@ -1287,6 +1924,10 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			 * passing the `WC_Connect_Loader` as an argument.
 			 *
 			 * @see WC_Connect_Compatibility_WCShipping_Packages::register_rest_controller_hooks
+			 *
+			 * @since 2.8.2
+			 *
+			 * @param WC_Connect_Loader $this The plugin loader instance.
 			 */
 			do_action( 'wcservices_rest_api_init', $this );
 
@@ -1298,9 +1939,27 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 * Delete this when the "v3" REST API is included in all the WC versions we support.
 		 */
 		public function wc_api_dev_init() {
+			/*
+			 * Ask whether WooCommerce *provides* the endpoint, not whether it happens to be in the
+			 * route table for this request.
+			 *
+			 * Since WooCommerce 9.2 the wc/v3 namespace is registered lazily: Server::get_rest_namespaces()
+			 * consults wc_rest_should_load_namespace(), which returns false whenever the current request
+			 * targets a different known namespace (wc/store, wc-analytics, wc-admin, ...). On all of those
+			 * requests /wc/v3/data/continents is legitimately absent even though core supplies it, so
+			 * registering our bundled copy there is dead work: the request cannot dispatch to the route,
+			 * and route registrations do not outlive the request that made them.
+			 */
+			if ( $this->core_provides_continents_controller() ) {
+				return;
+			}
+
 			$rest_server     = rest_get_server();
 			$existing_routes = $rest_server->get_routes();
 			if ( ! isset( $existing_routes['/wc/v3/data/continents'] ) ) {
+				// The controller below constructs WC_Connect_Continents; keep the fallback self-contained
+				// rather than relying on load_dependencies() having already required it.
+				require_once __DIR__ . '/classes/class-wc-connect-continents.php';
 				require_once __DIR__ . '/classes/wc-api-dev/class-wc-rest-dev-data-controller.php';
 				require_once __DIR__ . '/classes/wc-api-dev/class-wc-rest-dev-data-continents-controller.php';
 				$continents = new WC_REST_Dev_Data_Continents_Controller();
@@ -1309,39 +1968,131 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		/**
+		 * Whether WooCommerce core supplies the /wc/v3/data/continents controller.
+		 *
+		 * Answered with class_exists(), which resolves through WooCommerce's autoloader — its
+		 * wc_rest_ branch searches includes/rest-api/Controllers/Version{1,2,3}/ — so the answer
+		 * does not depend on what the current request has loaded so far. Core has shipped this
+		 * controller since WC 3.5.
+		 *
+		 * Kept as its own method so the fallback branch of wc_api_dev_init() is reachable from a
+		 * test: on any supported WooCommerce the class does exist, and class_exists() cannot be
+		 * made to answer otherwise within a process.
+		 *
+		 * @return bool
+		 */
+		protected function core_provides_continents_controller() {
+			return class_exists( 'WC_REST_Data_Continents_Controller' );
+		}
+
+		/**
 		 * Log any WP_Errors encountered before our REST API callbacks
 		 *
 		 * Note: intended to be hooked into 'rest_request_before_callbacks'
 		 *
-		 * @param WP_HTTP_Response $response Result to send to the client. Usually a WP_REST_Response.
-		 * @param WP_REST_Server   $handler  ResponseHandler instance (usually WP_REST_Server).
-		 * @param WP_REST_Request  $request  Request used to generate the response.
+		 * WordPress applies that filter before the route's permission check, and skips the
+		 * check when the request already failed (invalid JSON, missing or invalid params).
+		 * So only requests the route itself allows are logged. The error line is always
+		 * written; the request body only when debug logging is on, shortened and escaped.
+		 * The admin error notice is not touched.
+		 *
+		 * @param WP_REST_Response|WP_HTTP_Response|WP_Error|mixed $response Result to send to the client. Usually a WP_REST_Response.
+		 * @param array                                            $handler  Route handler used for the request.
+		 * @param WP_REST_Request                                  $request  Request used to generate the response.
 		 *
 		 * @return mixed - pass through value of $response.
 		 */
 		public function log_rest_api_errors( $response, $handler, $request ) {
-			if ( ! is_wp_error( $response ) ) {
+			if ( ! is_wp_error( $response ) || ! $request instanceof WP_REST_Request ) {
 				return $response;
 			}
 
-			if ( 0 === strpos( $request->get_route(), '/wc/v1/connect/' ) ) {
-				$route_info = $request->get_method() . ' ' . $request->get_route();
+			if ( 0 !== strpos( $request->get_route(), '/wc/v1/connect/' ) || ! $this->rest_route_allows_request( $handler, $request ) ) {
+				return $response;
+			}
 
-				$this->get_logger()->error( $response, $route_info );
-				$this->get_logger()->error( $route_info, $request->get_body() );
+			$logger     = $this->get_logger();
+			$route_info = $request->get_method() . ' ' . $this->encode_for_log( $request->get_route() );
+
+			// log() rather than error(): a REST error must not replace the admin error notice.
+			$logger->log( $response, $route_info, true );
+
+			// A request with no body has nothing to add.
+			if ( $logger->is_logging_enabled() && '' !== (string) $request->get_body() ) {
+				$logger->log( $route_info, $this->format_rest_body_for_log( $request->get_body() ) );
 			}
 
 			return $response;
 		}
 
 		/**
+		 * Whether the route's own permission check allows a request.
+		 *
+		 * WordPress skips its own check for a request that failed validation. It still
+		 * calls the callback afterwards to build the Allow header, which does not decide
+		 * access. A missing or non-callable check counts as denied.
+		 *
+		 * @param array|mixed     $handler Route handler used for the request.
+		 * @param WP_REST_Request $request Request used to generate the response.
+		 *
+		 * @return bool
+		 */
+		private function rest_route_allows_request( $handler, $request ) {
+			if ( ! is_array( $handler ) || empty( $handler['permission_callback'] ) || ! is_callable( $handler['permission_callback'] ) ) {
+				return false;
+			}
+
+			$permission = call_user_func( $handler['permission_callback'], $request );
+
+			return ! is_wp_error( $permission ) && false !== $permission && null !== $permission;
+		}
+
+		/**
+		 * JSON-encode request text for the log.
+		 *
+		 * ASCII line breaks and control characters are escaped, so the text cannot add lines
+		 * of its own to the log. Invalid UTF-8 is replaced rather than dropping the text.
+		 *
+		 * @param string $text Text taken from the request.
+		 *
+		 * @return string The quoted, escaped text.
+		 */
+		private function encode_for_log( $text ) {
+			$encoded = wp_json_encode( (string) $text, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE );
+
+			return false === $encoded ? '""' : $encoded;
+		}
+
+		/**
+		 * Describe a request body for the log: its length and an encoded excerpt.
+		 *
+		 * @param string $body Raw request body.
+		 *
+		 * @return string
+		 */
+		private function format_rest_body_for_log( $body ) {
+			$body    = (string) $body;
+			$length  = strlen( $body );
+			$is_long = $length > self::REST_ERROR_LOG_BODY_LIMIT;
+			$excerpt = $body;
+
+			if ( $is_long ) {
+				$excerpt = function_exists( 'mb_strcut' )
+					? mb_strcut( $body, 0, self::REST_ERROR_LOG_BODY_LIMIT, 'UTF-8' )
+					: substr( $body, 0, self::REST_ERROR_LOG_BODY_LIMIT );
+			}
+
+			return sprintf( 'body, %d bytes: %s%s', $length, $this->encode_for_log( $excerpt ), $is_long ? '...' : '' );
+		}
+
+		/**
 		 * Added to the wc_connect_shipping_service_settings filter, returns service settings
 		 *
-		 * @param $settings
-		 * @param $method_id
-		 * @param $instance_id
+		 * @param array     $settings    Existing service settings.
+		 * @param string    $method_id   Shipping method ID.
+		 * @param int|false $instance_id Shipping method instance ID, or false.
 		 *
-		 * @return array
+		 * @return array Augmented service settings.
 		 */
 		public function shipping_service_settings( $settings, $method_id, $instance_id ) {
 			$settings_store = $this->get_service_settings_store();
@@ -1379,12 +2130,25 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 * (see attach_hooks) and then that action is fired by WC_Connect_Shipping_Method::admin_options
 		 * to get the service instance form layout and settings bundled inside wcConnectData
 		 * as the form container is emitted into the body's HTML
+		 *
+		 * @param string    $method_id   Shipping method ID.
+		 * @param int|false $instance_id Shipping method instance ID, or false.
+		 *
+		 * @return void
 		 */
 		public function localize_and_enqueue_service_script( $method_id, $instance_id = false ) {
 			if ( ! function_exists( 'get_rest_url' ) ) {
 				return;
 			}
 
+			/**
+			 * Enqueues the WC Connect admin script with the given root view and arguments.
+			 *
+			 * @since 1.5.0
+			 *
+			 * @param string $root_view  The root view identifier to render.
+			 * @param array  $extra_args Extra arguments passed to the script.
+			 */
 			do_action(
 				'enqueue_wc_connect_script',
 				'wc-connect-service-settings',
@@ -1466,7 +2230,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 						);
 					}
 				}
-			}
+			}//end foreach
 
 			if ( empty( $services ) ) {
 				return;
@@ -1488,11 +2252,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		/**
-		 * Add tracking info (if available) to completed emails using the woocommerce_email_after_order_table hook
+		 * Add tracking info (if available) to completed emails using the woocommerce_email_after_order_table hook.
 		 *
-		 * @param bool|\WC_Order|\WC_Order_Refund $order
-		 * @param $sent_to_admin
-		 * @param $plain_text
+		 * @param bool|\WC_Order|\WC_Order_Refund $order         Order object the email is for.
+		 * @param bool                            $sent_to_admin Whether the email is sent to the admin.
+		 * @param bool                            $plain_text    Whether the email is plain text.
+		 *
+		 * @return void
 		 */
 		public function add_tracking_info_to_emails( $order, $sent_to_admin, $plain_text ) {
 
@@ -1555,7 +2321,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				$markup .= '<a href="' . esc_url( $tracking_url ) . '" style="color: ' . esc_attr( $link_color ) . '">' . esc_html( $tracking ) . '</a>';
 				$markup .= '</td>';
 				$markup .= '</tr>';
-			}
+			}//end foreach
 
 			// Abort if all labels are refunded.
 			if ( empty( $markup ) ) {
@@ -1592,10 +2358,11 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function schedule_service_schemas_fetch() {
 			$schemas_store     = $this->get_service_schemas_store();
-			$schemas           = $schemas_store->get_service_schemas();
+			$has_schemas       = $schemas_store->has_service_schemas();
 			$last_fetch_result = $schemas_store->get_last_fetch_result_code();
 
-			if ( ! $schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
+			if ( ! $has_schemas && '401' !== $last_fetch_result ) {
+				// Don't retry auth failures wait for next scheduled time.
 				$schemas_store->fetch_service_schemas_from_connect_server();
 			} elseif ( defined( 'WOOCOMMERCE_CONNECT_FREQUENT_FETCH' ) && WOOCOMMERCE_CONNECT_FREQUENT_FETCH ) {
 				$schemas_store->fetch_service_schemas_from_connect_server();
@@ -1607,12 +2374,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		/**
 		 * Inject API Client and Logger into WC Connect shipping method instances.
 		 *
-		 * @param WC_Connect_Shipping_Method $method
-		 * @param int|string                 $id_or_instance_id
+		 * @param WC_Connect_Shipping_Method $method            Shipping method instance to initialize.
+		 * @param int|string                 $id_or_instance_id Service ID or shipping method instance ID.
+		 *
+		 * @return void
 		 */
 		public function init_service( WC_Connect_Shipping_Method $method, $id_or_instance_id ) {
 
-			// TODO - make more generic - allow things other than WC_Connect_Shipping_Method to work here
+			// TODO - make more generic - allow things other than WC_Connect_Shipping_Method to work here.
 
 			$method->set_api_client( $this->get_api_client() );
 			$method->set_logger( $this->get_shipping_logger() );
@@ -1629,8 +2398,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 * Returns a reference to a service (e.g. WC_Connect_Shipping_Method) of
 		 * a particular id so we can avoid instantiating them multiple times
 		 *
-		 * @param string $class_name Class name of service to create (e.g. WC_Connect_Shipping_Method)
-		 * @param string $service_id Service id of service to create (e.g. usps)
+		 * @param string $class_name Class name of service to create (e.g. WC_Connect_Shipping_Method).
+		 * @param string $service_id Service id of service to create (e.g. usps).
 		 * @return mixed
 		 */
 		protected function get_service_object_by_id( $class_name, $service_id ) {
@@ -1644,8 +2413,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		/**
 		 * Filters in shipping methods for things like WC_Shipping::get_shipping_method_class_names
 		 *
-		 * @param $shipping_methods
-		 * @return mixed
+		 * @param array $shipping_methods Registered shipping methods keyed by ID.
+		 * @return mixed Shipping methods including WC Connect services.
 		 */
 		public function woocommerce_shipping_methods( $shipping_methods ) {
 			$shipping_service_ids = $this->get_service_schemas_store()->get_all_shipping_method_ids();
@@ -1670,10 +2439,22 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 		}
 
+		/**
+		 * Filters the registered WooCommerce payment gateways.
+		 *
+		 * @param array $payment_gateways Registered payment gateways.
+		 *
+		 * @return array Payment gateways.
+		 */
 		public function woocommerce_payment_gateways( $payment_gateways ) {
 			return $payment_gateways;
 		}
 
+		/**
+		 * Reads the localized i18n JSON file for the current locale.
+		 *
+		 * @return string Locale JSON data, or '{}' when unavailable.
+		 */
 		private function get_i18n_json() {
 			$i18n_json = plugin_dir_path( __FILE__ ) . 'i18n/languages/woocommerce-services-' . get_locale() . '.json';
 			if ( is_file( $i18n_json ) && is_readable( $i18n_json ) ) {
@@ -1711,12 +2492,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 
 			// Order list page doesn't have the action parameter in the querystring.
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only: distinguishes WooCommerce's order list screen from the single order screen, which is the only one that carries the action arg. It only gates which assets are enqueued.
 			if ( isset( $_GET['action'] ) ) {
 				return false;
 			}
 
-			// All WC settings pages
-			if ( $screen->id === 'woocommerce_page_wc-settings' ) {
+			// All WC settings pages.
+			if ( 'woocommerce_page_wc-settings' === $screen->id ) {
 				return true;
 			}
 
@@ -1729,13 +2511,18 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			*   $screen->id = "woocommerce_page_wc-orders"
 			*   $$wc_order_screen_id = "woocommerce_page_wc-orders"
 			*/
-			if ( $screen->id !== 'edit-shop_order' && $screen->id !== 'woocommerce_page_wc-orders' ) {
+			if ( 'edit-shop_order' !== $screen->id && 'woocommerce_page_wc-orders' !== $screen->id ) {
 				return false;
 			}
 
 			return true;
 		}
 
+		/**
+		 * Conditionally registers the WCShipping migration upgrade banner.
+		 *
+		 * @return void
+		 */
 		public function maybe_render_upgrade_banner() {
 			if ( ! $this->should_render_upgrade_banner() ) {
 				// If this is not on the order list page, then don't add any action.
@@ -1767,9 +2554,9 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				);
 			}
 
-			wp_register_script( 'wc_services_admin_pointers', $this->wc_connect_base_url . 'woocommerce-services-admin-pointers-' . $plugin_version . '.js', array( 'wp-pointer', 'jquery' ), null );
-			wp_register_style( 'wc_connect_banner', $this->wc_connect_base_url . 'woocommerce-services-banner-' . $plugin_version . '.css', array(), null );
-			wp_register_script( 'wc_connect_banner', $this->wc_connect_base_url . 'woocommerce-services-banner-' . $plugin_version . '.js', array(), null );
+			wp_register_script( 'wc_services_admin_pointers', $this->wc_connect_base_url . 'woocommerce-services-admin-pointers-' . $plugin_version . '.js', array( 'wp-pointer', 'jquery' ), null ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion, WordPress.WP.EnqueuedResourceParameters.NotInFooter -- Served from the Connect Server and the version is already in the file name, so no ?ver= is wanted. Registered in the head because the wp-pointer it drives runs before the footer.
+			wp_register_style( 'wc_connect_banner', $this->wc_connect_base_url . 'woocommerce-services-banner-' . $plugin_version . '.css', array(), null ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion -- Served from the Connect Server and the version is already in the file name, so no ?ver= is wanted.
+			wp_register_script( 'wc_connect_banner', $this->wc_connect_base_url . 'woocommerce-services-banner-' . $plugin_version . '.js', array(), null ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion, WordPress.WP.EnqueuedResourceParameters.NotInFooter -- Served from the Connect Server and the version is already in the file name, so no ?ver= is wanted. Registered in the head so the banner is styled and wired before first paint.
 
 			$i18n_json = $this->get_i18n_json();
 			// JS translations loaded from i18n/languages/woocommerce-services-{LOCALE}.json via get_i18n_json().
@@ -1791,12 +2578,18 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			);
 		}
 
+		/**
+		 * Returns the IDs of shipping services that are active in any zone.
+		 *
+		 * @return array List of active shipping service IDs.
+		 */
 		public function get_active_shipping_services() {
 			global $wpdb;
 			$active_shipping_services = array();
 			$shipping_service_ids     = $this->get_service_schemas_store()->get_all_shipping_method_ids();
 
 			foreach ( $shipping_service_ids as $shipping_service_id ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Asks only whether an enabled zone method row exists for this method id; WC_Shipping_Zones has no such reader and would instantiate every shipping method to answer it. Not cached because zone methods are enabled and disabled from WooCommerce's own screens with no hook this plugin could invalidate on, and a stale answer would misreport the store's active services to the Connect server.
 				$is_active = $wpdb->get_var(
 					$wpdb->prepare(
 						"SELECT instance_id FROM {$wpdb->prefix}woocommerce_shipping_zone_methods WHERE is_enabled = 1 AND method_id = %s LIMIT 1;",
@@ -1812,34 +2605,109 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $active_shipping_services;
 		}
 
+		/**
+		 * Returns the IDs of active shipping services.
+		 *
+		 * @return array List of active shipping service IDs.
+		 */
 		public function get_active_services() {
 			return $this->get_active_shipping_services();
 		}
 
+		/**
+		 * Determines whether a service ID belongs to a WC Connect shipping service.
+		 *
+		 * @param string $service_id Service ID to check.
+		 *
+		 * @return bool True when the service is a WC Connect shipping service.
+		 */
 		public function is_wc_connect_shipping_service( $service_id ) {
 			$shipping_service_ids = $this->get_service_schemas_store()->get_all_shipping_method_ids();
 			return in_array( $service_id, $shipping_service_ids );
 		}
 
+		/**
+		 * Fires when a WC Connect shipping method is added to a zone.
+		 *
+		 * @param int    $instance_id Shipping method instance ID.
+		 * @param string $service_id  Service/method ID.
+		 * @param int    $zone_id     Shipping zone ID.
+		 *
+		 * @return void
+		 */
 		public function shipping_zone_method_added( $instance_id, $service_id, $zone_id ) {
 			if ( $this->is_wc_connect_shipping_service( $service_id ) ) {
+				/**
+				 * Fires after a WC Connect shipping method is added to a zone.
+				 *
+				 * @since 0.3
+				 *
+				 * @param int    $instance_id Shipping method instance ID.
+				 * @param string $service_id  Service/method ID.
+				 * @param int    $zone_id     Shipping zone ID.
+				 */
 				do_action( 'wc_connect_shipping_zone_method_added', $instance_id, $service_id, $zone_id );
 			}
 		}
 
+		/**
+		 * Fires when a WC Connect shipping method is deleted from a zone.
+		 *
+		 * @param int    $instance_id Shipping method instance ID.
+		 * @param string $service_id  Service/method ID.
+		 * @param int    $zone_id     Shipping zone ID.
+		 *
+		 * @return void
+		 */
 		public function shipping_zone_method_deleted( $instance_id, $service_id, $zone_id ) {
 			if ( $this->is_wc_connect_shipping_service( $service_id ) ) {
 				WC_Connect_Options::delete_shipping_method_options( $service_id, $instance_id );
+				/**
+				 * Fires after a WC Connect shipping method is deleted from a zone.
+				 *
+				 * @since 0.3
+				 *
+				 * @param int    $instance_id Shipping method instance ID.
+				 * @param string $service_id  Service/method ID.
+				 * @param int    $zone_id     Shipping zone ID.
+				 */
 				do_action( 'wc_connect_shipping_zone_method_deleted', $instance_id, $service_id, $zone_id );
 			}
 		}
 
+		/**
+		 * Fires when a WC Connect shipping method's enabled status is toggled.
+		 *
+		 * @param int    $instance_id Shipping method instance ID.
+		 * @param string $service_id  Service/method ID.
+		 * @param int    $zone_id     Shipping zone ID.
+		 * @param bool   $enabled     Whether the method is now enabled.
+		 *
+		 * @return void
+		 */
 		public function shipping_zone_method_status_toggled( $instance_id, $service_id, $zone_id, $enabled ) {
 			if ( $this->is_wc_connect_shipping_service( $service_id ) ) {
+				/**
+				 * Fires after a WC Connect shipping method's status is toggled.
+				 *
+				 * @since 0.3
+				 *
+				 * @param int    $instance_id Shipping method instance ID.
+				 * @param string $service_id  Service/method ID.
+				 * @param int    $zone_id     Shipping zone ID.
+				 * @param bool   $enabled     Whether the method is now enabled.
+				 */
 				do_action( 'wc_connect_shipping_zone_method_status_toggled', $instance_id, $service_id, $zone_id, $enabled );
 			}
 		}
 
+		/**
+		 * Determines whether the shipping debug meta box should be shown for a post.
+		 *
+		 * @param int|WP_Post $post Post ID or post object for the order.
+		 *
+		 * @return bool True when packing log data is present.
+		 */
 		public function should_show_shipping_debug_meta_box( $post ) {
 			$order = WC_Connect_Compatibility::instance()->init_theorder_object( $post );
 
@@ -1858,6 +2726,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return false;
 		}
 
+		/**
+		 * Registers WC Connect order meta boxes.
+		 *
+		 * @param string      $screen_id Current admin screen ID.
+		 * @param int|WP_Post $post      Post ID or post object for the order.
+		 *
+		 * @return void
+		 */
 		public function add_meta_boxes( $screen_id, $post ) {
 
 			if ( $this->shipping_label->should_show_meta_box( $post ) ) {
@@ -1872,6 +2748,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 		}
 
+		/**
+		 * Renders the shipping rate packaging debug log meta box.
+		 *
+		 * @param int|WP_Post $post Post ID or post object for the order.
+		 *
+		 * @return void
+		 */
 		public function shipping_rate_packaging_debug_log_meta_box( $post ) {
 			$order            = wc_get_order( $post );
 			$shipping_methods = $order->get_shipping_methods();
@@ -1909,15 +2792,31 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				</p>
 				<pre class="packing-log"><?php echo esc_html( implode( "\n", $method['wc_connect_packing_log'] ) ); ?></pre>
 				<?php
-			}
+			}//end foreach
 		}
 
+		/**
+		 * Hides WC Connect package meta data keys from the order item meta display.
+		 *
+		 * @param array $hidden_keys Existing hidden meta keys.
+		 *
+		 * @return array Hidden meta keys including WC Connect keys.
+		 */
 		public function hide_wc_connect_package_meta_data( $hidden_keys ) {
 			$hidden_keys[] = 'wc_connect_packages';
 			$hidden_keys[] = 'wc_connect_packing_log';
 			return $hidden_keys;
 		}
 
+		/**
+		 * Marks WC Connect order meta data as protected.
+		 *
+		 * @param bool   $protected Whether the meta key is protected.
+		 * @param string $meta_key  Meta key being checked.
+		 * @param string $meta_type Type of object meta is for.
+		 *
+		 * @return bool Whether the meta key is protected.
+		 */
 		public function hide_wc_connect_order_meta_data( $protected, $meta_key, $meta_type ) {
 			if ( in_array( $meta_key, array( 'wc_connect_labels', 'wc_connect_destination_normalized' ), true ) ) {
 				$protected = true;
@@ -1926,6 +2825,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $protected;
 		}
 
+		/**
+		 * Adds a shipping phone field to the checkout shipping fields.
+		 *
+		 * @param array $fields Existing checkout shipping fields.
+		 *
+		 * @return array Shipping fields including the phone field.
+		 */
 		public function add_shipping_phone_to_checkout( $fields ) {
 			$defaults = array(
 				'label'        => __( 'Phone', 'woocommerce-services' ),
@@ -1954,6 +2860,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $fields;
 		}
 
+		/**
+		 * Adds a phone field to the order shipping address fields.
+		 *
+		 * @param array $fields Existing order address fields.
+		 *
+		 * @return array Address fields including the phone field.
+		 */
 		public function add_shipping_phone_to_order_fields( $fields ) {
 			$fields['phone'] = array(
 				'label' => __( 'Phone', 'woocommerce-services' ),
@@ -1961,6 +2874,15 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $fields;
 		}
 
+		/**
+		 * Returns the shipping phone, falling back to the billing phone, for an order.
+		 *
+		 * @param array    $fields       Existing formatted address fields.
+		 * @param string   $address_type Address type being formatted (e.g. 'shipping').
+		 * @param WC_Order $order        Order the address belongs to.
+		 *
+		 * @return array Address fields, including the phone for shipping addresses.
+		 */
 		public function get_shipping_or_billing_phone_from_order( $fields, $address_type, WC_Order $order ) {
 			if ( 'shipping' !== $address_type ) {
 				return $fields;
@@ -1971,6 +2893,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $fields;
 		}
 
+		/**
+		 * Adds plugin action links shown on the Plugins screen.
+		 *
+		 * @param array $links Existing plugin action links.
+		 *
+		 * @return array Action links including the Support link.
+		 */
 		public function add_plugin_action_links( $links ) {
 			$links[] = sprintf(
 				wp_kses(
@@ -1999,6 +2928,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 
 			$meta_table_to_check = OrderUtil::get_table_for_order_meta();
 
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Indexed EXISTS probe on the order meta table; core offers no "does any order carry this meta key" API, and wc_get_orders() cannot run this early (the check is reachable from the all_plugins filter). Left uncached deliberately: the answer decides whether the plugin's shipping features load at all, and the meta is also written by the WooCommerce Shipping migration, so there is no write this plugin could hang invalidation on, and serving a stale "no labels" would hide shipping from a store that has it.
 			return (bool) $wpdb->get_var(
 				$wpdb->prepare(
 					'SELECT EXISTS (
@@ -2026,7 +2956,15 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			$result = ( WC_Connect_Jetpack::is_connected() && '1' === WC_Connect_Options::get_option( 'only_tax' ) ) ||
 						( ! WC_Connect_Jetpack::is_connected() && ! self::_has_any_labels_db_check() );
 
-			// Allow tests to override this functionality.
+			/**
+			 * Filters whether the store is configured for tax-only functionality.
+			 *
+			 * Allows tests to override this functionality.
+			 *
+			 * @since 3.0.8
+			 *
+			 * @param bool $result Whether the store is tax-only.
+			 */
 			return apply_filters( 'wc_connect_has_only_tax_functionality', $result );
 		}
 
@@ -2042,6 +2980,13 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return ! self::is_wc_shipping_activated() && ! self::has_only_tax_functionality();
 		}
 
+		/**
+		 * Renames the plugin entry shown on the Plugins screen based on functionality.
+		 *
+		 * @param array $plugins Installed plugins data keyed by basename.
+		 *
+		 * @return array Plugins data with updated name and description.
+		 */
 		public function maybe_rename_plugin( $plugins ) {
 			$plugin_basename = 'woocommerce-services/woocommerce-services.php';
 
@@ -2057,20 +3002,40 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			return $plugins;
 		}
 
+		/**
+		 * Returns the plugin name used on legacy (shipping-enabled) sites.
+		 *
+		 * @return string Translated plugin name.
+		 */
 		private function get_plugin_name_for_legacy_sites() {
 			return __( 'WooCommerce Tax (previously WooCommerce Shipping & Tax)', 'woocommerce-services' );
 		}
 
+		/**
+		 * Returns the plugin description used on legacy (shipping-enabled) sites.
+		 *
+		 * @return string Translated plugin description.
+		 */
 		private function get_plugin_description_for_legacy_sites() {
-			return __( 'Hosted services for WooCommerce: automated tax calculation, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
+			return __( 'Hosted services for WooCommerce: automated sales tax calculation for US stores, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
 		}
 
+		/**
+		 * Returns the plugin name used on new (tax-only) sites.
+		 *
+		 * @return string Translated plugin name.
+		 */
 		private function get_plugin_name_for_new_sites() {
 			return __( 'WooCommerce Tax', 'woocommerce-services' );
 		}
 
+		/**
+		 * Returns the plugin description used on new (tax-only) sites.
+		 *
+		 * @return string Translated plugin description.
+		 */
 		private function get_plugin_description_for_new_sites() {
-			return __( 'Automated tax calculation for WooCommerce.', 'woocommerce-services' );
+			return __( 'Automated sales tax calculation for WooCommerce stores in the United States.', 'woocommerce-services' );
 		}
 
 		/**
@@ -2096,7 +3061,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				'sift-science',
 				'https://cdn.sift.com/s.js',
 				array(),
-				null,
+				null, // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion -- Third-party script served from Sift's CDN, which versions it server side; a ?ver= we invent would be wrong.
 				array(
 					'strategy'  => 'defer',
 					'in_footer' => true,
@@ -2147,6 +3112,14 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 		}
 
+		/**
+		 * Enqueues the WC Connect admin React bundle and bootstrap data.
+		 *
+		 * @param string $root_view  Root view identifier to render in the bundle.
+		 * @param array  $extra_args Extra arguments merged into the bootstrap data.
+		 *
+		 * @return void
+		 */
 		public function enqueue_wc_connect_script( $root_view, $extra_args = array() ) {
 			$is_alive = $this->api_client->is_alive_cached();
 
@@ -2180,14 +3153,22 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 
 			$encoded_arguments = wp_json_encode( $extra_args );
 			?>
-				<div class="wcc-root woocommerce <?php echo esc_attr( $root_view ); ?>" data-args="<?php echo wc_esc_json( $encoded_arguments ); ?>">
+				<div class="wcc-root woocommerce <?php echo esc_attr( $root_view ); ?>" data-args="<?php echo wc_esc_json( $encoded_arguments ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- wc_esc_json() escapes JSON for use in an HTML attribute. ?>">
 					<span class="form-troubles" style="opacity: 0">
-						<?php printf( esc_html__( 'Section not loading? Visit the <a href="%s">status page</a> for troubleshooting steps.', 'woocommerce-services' ), esc_url( $debug_page_uri ) ); ?>
+						<?php
+						/* translators: %s: URL of the status page */
+						printf( esc_html__( 'Section not loading? Visit the <a href="%s">status page</a> for troubleshooting steps.', 'woocommerce-services' ), esc_url( $debug_page_uri ) );
+						?>
 					</span>
 				</div>
 			<?php
 		}
 
+		/**
+		 * Renders admin notices supplied by the service schemas.
+		 *
+		 * @return void
+		 */
 		public function render_schema_notices() {
 			$schemas = $this->get_service_schemas_store()->get_service_schemas();
 			if ( empty( $schemas ) || ! property_exists( $schemas, 'notices' ) || empty( $schemas->notices ) ) {
@@ -2202,8 +3183,21 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				$dismissible = false;
 				// check if the notice is dismissible.
 				if ( property_exists( $notice, 'id' ) && ! empty( $notice->id ) && property_exists( $notice, 'dismissible' ) && $notice->dismissible ) {
-					// check if the notice is being dismissed right now.
-					if ( isset( $_GET['wc-connect-dismiss-server-notice'] ) && $_GET['wc-connect-dismiss-server-notice'] === $notice->id ) {
+					$dismiss_nonce_action = self::DISMISS_SERVER_NOTICE_NONCE_ACTION . '_' . $notice->id;
+					$dismiss_requested    = isset( $_GET['wc-connect-dismiss-server-notice'] )
+						? sanitize_text_field( wp_unslash( $_GET['wc-connect-dismiss-server-notice'] ) )
+						: '';
+					$dismiss_nonce        = isset( $_GET[ self::DISMISS_SERVER_NOTICE_NONCE_NAME ] )
+						? sanitize_text_field( wp_unslash( $_GET[ self::DISMISS_SERVER_NOTICE_NONCE_NAME ] ) )
+						: '';
+
+					// Check if the notice is being dismissed right now. A dismissal without a valid
+					// nonce, or from a user who cannot manage the store, is ignored so the notice stays.
+					if (
+						$dismiss_requested === $notice->id
+						&& current_user_can( 'manage_woocommerce' )
+						&& wp_verify_nonce( $dismiss_nonce, $dismiss_nonce_action )
+					) {
 						set_transient( 'wcc_notice_dismissed_' . $notice->id, true, MONTH_IN_SECONDS );
 						continue;
 					}
@@ -2213,8 +3207,12 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 					}
 
 					$dismissible  = true;
-					$link_dismiss = add_query_arg( array( 'wc-connect-dismiss-server-notice' => $notice->id ) );
-				}
+					$link_dismiss = wp_nonce_url(
+						add_query_arg( array( 'wc-connect-dismiss-server-notice' => $notice->id ) ),
+						$dismiss_nonce_action,
+						self::DISMISS_SERVER_NOTICE_NONCE_NAME
+					);
+				}//end if
 				?>
 				<div class='<?php echo esc_attr( 'notice notice-' . $notice->type ); ?>' style="position: relative;">
 					<?php if ( $dismissible ) : ?>
@@ -2223,7 +3221,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 					<p><?php echo wp_kses( $notice->message, $allowed_html ); ?></p>
 				</div>
 				<?php
-			}
+			}//end foreach
 		}
 
 		/**
@@ -2263,7 +3261,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 * @return bool
 		 */
 		public function display_wcst_to_wcshipping_migration_notice() {
-			if ( isset( $_COOKIE[ self::MIGRATION_DISMISSAL_COOKIE_KEY ] ) && (int) $_COOKIE[ self::MIGRATION_DISMISSAL_COOKIE_KEY ] === 1 ) {
+			if ( isset( $_COOKIE[ self::MIGRATION_DISMISSAL_COOKIE_KEY ] ) && 1 === (int) $_COOKIE[ self::MIGRATION_DISMISSAL_COOKIE_KEY ] ) {
 				return;
 			}
 			$schema = $this->get_service_schemas_store();
@@ -2300,7 +3298,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				) .
 				sprintf(
 					/* translators: %s: documentation URL */
-					__( $banner->message, 'woocommerce-services' ),
+					__( $banner->message, 'woocommerce-services' ), // phpcs:ignore WordPress.WP.I18n.NonSingularStringLiteralText -- The message is supplied by the WooCommerce Tax server.
 					'https://woocommerce.com/document/woocommerce-shipping-and-tax/woocommerce-shipping/#how-do-i-migrate-from-wcst'
 				) .
 				sprintf(
@@ -2315,10 +3313,15 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			);
 		}
 
+		/**
+		 * Registers assets and data for the WCShipping migration modal.
+		 *
+		 * @return void
+		 */
 		public function register_wcshipping_migration_modal() {
 			$plugin_version = self::get_wcs_version();
 			wp_register_style( 'wcst_wcshipping_migration_admin_notice', $this->wc_connect_base_url . 'woocommerce-services-wcshipping-migration-admin-notice-' . $plugin_version . '.css', array(), null ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion
-			wp_register_script( 'wcst_wcshipping_migration_admin_notice', $this->wc_connect_base_url . 'woocommerce-services-wcshipping-migration-admin-notice-' . $plugin_version . '.js', array(), null );
+			wp_register_script( 'wcst_wcshipping_migration_admin_notice', $this->wc_connect_base_url . 'woocommerce-services-wcshipping-migration-admin-notice-' . $plugin_version . '.js', array(), null ); // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion, WordPress.WP.EnqueuedResourceParameters.NotInFooter -- Served from the Connect Server and the version is already in the file name, so no ?ver= is wanted. Registered in the head alongside the stylesheet above, which carries the same note.
 			wp_localize_script(
 				'wcst_wcshipping_migration_admin_notice',
 				'wcsPluginData',
@@ -2332,7 +3335,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			wp_enqueue_style( 'wcst_wcshipping_migration_admin_notice' );
 		}
 	}
-}
+}//end if
 
 register_deactivation_hook( __FILE__, array( 'WC_Connect_Loader', 'plugin_deactivation' ) );
 register_uninstall_hook( __FILE__, array( 'WC_Connect_Loader', 'plugin_uninstall' ) );
