@@ -196,7 +196,7 @@ final class DamagedRatesNotice {
 				'class'    => (string) $result['tax_rate_class'],
 				'priority' => (int) $result['tax_rate_priority'],
 			);
-		}
+		}//end foreach
 
 		return $rows;
 	}
@@ -315,7 +315,8 @@ final class DamagedRatesNotice {
 			return false;
 		}
 
-		$stored              = $this->get_stored(); // After the check, which can store a new result.
+		// After the check, which can store a new result.
+		$stored              = $this->get_stored();
 		$stored['dismissed'] = array_values( array_unique( array_merge( $stored['dismissed'], array_map( array( self::class, 'row_key' ), $rows ) ) ) );
 
 		update_option( self::OPTION_NAME, $stored, false );

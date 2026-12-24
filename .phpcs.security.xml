@@ -4,9 +4,6 @@
 
 	<rule ref="./.phpcs.common.xml"/>
 
-	<!-- Do not fail PHPCS CI over warnings -->
-	<config name="ignore_warnings_on_exit" value="1"/>
-
 	<rule ref="WordPress.Security.EscapeOutput"/>
 	<rule ref="WordPress.Security.ValidatedSanitizedInput.InputNotSanitized"/>
 	<rule ref="WordPress.Security.EscapeOutput">

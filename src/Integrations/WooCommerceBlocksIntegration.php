@@ -113,8 +113,11 @@ class WooCommerceBlocksIntegration implements IntegrationInterface {
 		$script_name       = "$handle-$plugin_version.js";
 		$script_url        = Utils::get_enqueue_base_url() . $script_name;
 		$script_asset_path = $this->get_script_asset_path( $handle );
-		$script_asset      = file_exists( $script_asset_path )
+		// The nosemgrep annotation must stay on the require line, so keep PHPCBF from moving it.
+		// phpcs:disable Squiz.Commenting.PostStatementComment.Found
+		$script_asset = file_exists( $script_asset_path )
 			? require $script_asset_path : array();  // nosemgrep: audit.php.lang.security.file.inclusion-arg --- Safe: the path is the plugin's dist directory plus a handle hardcoded in get_script_handles(); no user input reaches it.
+		// phpcs:enable Squiz.Commenting.PostStatementComment.Found
 
 		// The webpack build does not emit asset files, so the defaults below are
 		// the live dependency list; keep them in sync with the globals the script

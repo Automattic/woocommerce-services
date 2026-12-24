@@ -169,9 +169,10 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 	 *
 	 * @param callable   $answer_for Returns the rates for one request line, by TaxJar key.
 	 * @param array|null $shipping   Rates for shipping, by TaxJar key; null when shipping is not taxed.
+	 * @param string     $county     County TaxJar names in the answer.
 	 * @return WC_Connect_TaxJar_Integration
 	 */
-	private function albany_integration( callable $answer_for, $shipping = null ) {
+	private function albany_integration( callable $answer_for, $shipping = null, $county = 'ALBANY' ) {
 		$integration = $this->getMockBuilder( 'WC_Connect_TaxJar_Integration' )
 			->disableOriginalConstructor()
 			->onlyMethods( array( 'smartcalcs_cache_request', 'get_store_settings', '_log' ) )
@@ -188,7 +189,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 		);
 
 		$integration->method( 'smartcalcs_cache_request' )->willReturnCallback(
-			function ( $json ) use ( $answer_for, $shipping ) {
+			function ( $json ) use ( $answer_for, $shipping, $county ) {
 				++$this->requests;
 				$body  = json_decode( $json, true );
 				$lines = array();
@@ -215,7 +216,7 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 								'freight_taxable' => null !== $shipping,
 								'has_nexus'       => true,
 								'jurisdictions'   => array(
-									'county' => 'ALBANY',
+									'county' => $county,
 									'city'   => 'ALBANY',
 								),
 								'breakdown'       => $breakdown,
@@ -1217,5 +1218,387 @@ class WP_Test_WC_Connect_TaxJar_Rate_Row_Names extends WC_Unit_Test_Case {
 			)
 		);
 		$this->assertSame( $taxes['rate_ids'][ $this->line_id( 'coat' ) ], $taxes['rate_ids']['shipping'] );
+	}
+
+	/**
+	 * Save rows limited to exactly Albany 12207, in the Standard class.
+	 *
+	 * @param array[] $rows Rows as name, priority and rate, then other columns to set, if any.
+	 * @return int[] Row ids, in the order given.
+	 */
+	private function save_rows( array $rows ) {
+		$ids = array();
+		foreach ( $rows as $row ) {
+			$id = (int) WC_Tax::_insert_tax_rate(
+				array_merge(
+					array(
+						'tax_rate_country'  => 'US',
+						'tax_rate_state'    => 'NY',
+						'tax_rate_name'     => $row[0],
+						'tax_rate_priority' => $row[1],
+						'tax_rate_compound' => 0,
+						'tax_rate_shipping' => 1,
+						'tax_rate'          => $row[2],
+						'tax_rate_class'    => '',
+					),
+					$row[3] ?? array()
+				)
+			);
+			WC_Tax::_update_tax_rate_postcodes( $id, '12207' );
+			WC_Tax::_update_tax_rate_cities( $id, 'ALBANY' );
+
+			$ids[] = $id;
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Record rows as 3.7.8 does those a lookup rewrote above 0%.
+	 *
+	 * @param int[] $ids  Every row saved before the update.
+	 * @param int[] $done Rows rewritten since, by index in $ids.
+	 */
+	private function record_done( array $ids, array $done ) {
+		if ( empty( $done ) ) {
+			return;
+		}
+
+		update_option(
+			'wc_connect_taxes_rows_saved_before_zero_rate_rule',
+			array(
+				'max_id' => max( $ids ),
+				'done'   => array_values( array_intersect_key( $ids, array_flip( $done ) ) ),
+			),
+			false
+		);
+	}
+
+	/**
+	 * Look up the coat, answered in the usual order with City and Special at 0%.
+	 */
+	private function look_up_coat() {
+		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => self::coat_in_the_usual_order() ) ) ), array( 'coat' ) );
+	}
+
+	/**
+	 * Rows as older versions named them, for Albany's 8% (County 4%, State 4%).
+	 *
+	 * The second value lists the rows 3.7.8 rewrote above 0% and recorded as done, by index.
+	 *
+	 * @return array<string, array{0: array[], 1?: int[]}>
+	 */
+	public function data_rows_with_old_names() {
+		$data = array(
+			'2.8.9, all taxes in one row'          => array( array( array( 'US-NY-ALBANY-ALBANY Tax', 1, 8.0 ) ) ),
+			'3.2.0, County listed first'           => array( array( array( 'County Tax', 1, 4.0 ), array( 'City Tax', 2, 0.0 ), array( 'Special Tax', 3, 0.0 ), array( 'State Sales Tax', 4, 4.0 ) ) ),
+			'3.2.0, a Special tax that ended'      => array( array( array( 'City Tax', 1, 0.0 ), array( 'County Tax', 2, 4.0 ), array( 'Special Tax', 3, 1.0 ), array( 'State Sales Tax', 4, 4.0 ) ) ),
+			'3.2.0 in Spanish, County first'       => array( array( array( 'County Impuesto', 1, 4.0 ), array( 'City Impuesto', 2, 0.0 ), array( 'Special Impuesto', 3, 0.0 ), array( 'State Sales Impuesto', 4, 4.0 ) ) ),
+			'3.4.0, County listed first'           => array( array( array( 'ALBANY : County Tax', 1, 4.0 ), array( 'ALBANY ALBANY : City Tax', 2, 0.0 ), array( 'ALBANY ALBANY : Special Tax', 3, 0.0 ), array( 'State Sales Tax', 4, 4.0 ) ) ),
+			'3.4.0, State listed first'            => array( array( array( 'State Sales Tax', 1, 4.0 ), array( 'ALBANY : County Tax', 2, 4.0 ), array( 'ALBANY ALBANY : City Tax', 3, 0.0 ), array( 'ALBANY ALBANY : Special Tax', 4, 0.0 ) ) ),
+			'3.7.4, looked up by 3.7.8 since then' => array( array( array( 'ALBANY ALBANY : County Impuesto', 1, 4.0 ), array( 'ALBANY ALBANY : County Tax', 2, 4.0 ), array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 ) ) ),
+			'2.8.9, looked up by 3.7.8 since then' => array( array( array( 'US-NY-ALBANY-ALBANY Tax', 1, 8.0 ), array( 'ALBANY ALBANY : County Tax', 2, 4.0 ), array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 ) ) ),
+			'3.2.0, County first, looked up by 3.7.8 since then' => array( array( array( 'County Tax', 1, 4.0 ), array( 'ALBANY ALBANY : County Tax', 2, 4.0 ), array( 'Special Tax', 3, 0.0 ), array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 ) ), array( 1, 3 ) ),
+			'3.2.0, a Special tax that ended, looked up by 3.7.8 since then' => array( array( array( 'City Tax', 1, 0.0 ), array( 'ALBANY ALBANY : County Tax', 2, 4.0 ), array( 'Special Tax', 3, 1.0 ), array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 ) ), array( 1, 3 ) ),
+			'3.4.0, State first, looked up by 3.7.8 since then' => array( array( array( 'State Sales Tax', 1, 4.0 ), array( 'ALBANY ALBANY : County Tax', 2, 4.0 ), array( 'ALBANY ALBANY : City Tax', 3, 0.0 ), array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 ) ), array( 1, 3 ) ),
+		);
+
+		foreach ( array( 'Impuesto', 'Belasting', 'Daň', 'Порез', 'Impostos', 'مالیات', 'Moms', 'Налоги' ) as $word ) {
+			$data[ "3.7.4 with \"$word\", County listed first" ] = array(
+				array(
+					array( "ALBANY ALBANY : County $word", 1, 4.0 ),
+					array( "ALBANY ALBANY : City $word", 2, 0.0 ),
+					array( "ALBANY ALBANY : Special $word", 3, 0.0 ),
+					array( "ALBANY ALBANY : State Sales $word", 4, 4.0 ),
+				),
+			);
+		}
+
+		return $data;
+	}
+
+	/**
+	 * WOOTAX-450: rows under the names older versions gave them end at the address's rate
+	 * with the first lookup of a line the state taxes, as rows under today's names do.
+	 *
+	 * Taken for a merchant's own, a row answered at 0% stayed beside the rows the lookup
+	 * added: the 2.8.9 row left the table at 16% for Albany's 8%.
+	 *
+	 * @dataProvider data_rows_with_old_names
+	 *
+	 * @param array[] $rows Rows an older version saved.
+	 * @param int[]   $done Rows 3.7.8 rewrote since, by index.
+	 */
+	public function test_rows_with_old_names_end_at_the_address_rate( array $rows, array $done = array() ) {
+		$this->record_done( $this->save_rows( $rows ), $done );
+
+		for ( $lookup = 1; $lookup <= 2; $lookup++ ) {
+			$this->look_up_coat();
+
+			$this->assertSame(
+				array(
+					'ALBANY ALBANY : County Tax'      => array( 2, 4.0 ),
+					'ALBANY ALBANY : State Sales Tax' => array( 4, 4.0 ),
+				),
+				array_map(
+					function ( $row ) {
+						return array( $row['priority'], $row['rate'] );
+					},
+					$this->rows_by_name()
+				),
+				"After lookup $lookup"
+			);
+			$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+		}
+		$this->assertSame( 2, $this->requests, 'One request per lookup.' );
+	}
+
+	/**
+	 * A 0% row an admin's Recalculate saved in another language is known as one: a lookup
+	 * removes it where no state-wide rate needs it. A tax written into it is marked for
+	 * shipping as TaxJar answered, not left off shipping as the 0% row was.
+	 */
+	public function test_zero_rate_row_saved_in_another_language_is_known() {
+		$label = 'ALBANY ALBANY : Tipo manual anulado (impuestos automatizados)';
+		$ids   = $this->save_rows(
+			array(
+				array( $label, 4, 0.0, array( 'tax_rate_shipping' => 0 ) ),
+				array( $label, 5, 0.0, array( 'tax_rate_shipping' => 0 ) ),
+				array( 'ALBANY ALBANY : exento', 6, 0.0 ),
+			)
+		);
+
+		$coat = self::coat_in_the_usual_order();
+		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => $coat ) ), $coat ), array( 'coat' ), 10 );
+
+		$state = WC_Tax::_get_tax_rate( $ids[0] );
+		$this->assertSame( 'ALBANY ALBANY : State Sales Tax', $state['tax_rate_name'] );
+		$this->assertSame( 1, (int) $state['tax_rate_shipping'] );
+		$this->assertNull( WC_Tax::_get_tax_rate( $ids[1] ) );
+		$this->assertNotNull( WC_Tax::_get_tax_rate( $ids[2] ), 'A 0% row the merchant made stays.' );
+	}
+
+	/**
+	 * A renamed row keeps its id, which old orders refer to, and its Shipping setting.
+	 */
+	public function test_row_with_an_old_name_keeps_its_id_and_shipping_setting() {
+		$ids = $this->save_rows(
+			array(
+				array( 'ALBANY ALBANY : County Impuesto', 1, 4.0, array( 'tax_rate_shipping' => 0 ) ),
+				array( 'ALBANY ALBANY : State Sales Impuesto', 4, 4.0 ),
+			)
+		);
+
+		$this->look_up_coat();
+
+		$rows = $this->rows_by_name();
+		$this->assertSame( $ids[0], $rows['ALBANY ALBANY : County Tax']['id'] );
+		$this->assertSame( $ids[1], $rows['ALBANY ALBANY : State Sales Tax']['id'] );
+		$this->assertSame( 0, (int) WC_Tax::_get_tax_rate( $ids[0] )['tax_rate_shipping'] );
+	}
+
+	/**
+	 * The one row 2.8.9 saved goes only with rates to replace it. An order the state
+	 * exempts (the shirt) leaves it, and the next taxed one replaces it.
+	 */
+	public function test_row_with_all_taxes_stays_until_a_line_the_state_taxes() {
+		$ids    = $this->save_rows( array( array( 'US-NY-ALBANY-ALBANY Tax', 1, 8.0 ) ) );
+		$before = WC_Tax::_get_tax_rate( $ids[0] );
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'shirt' => self::shirt_as_answered() ) ) ), array( 'shirt' ) );
+		$this->assertSame( $before, WC_Tax::_get_tax_rate( $ids[0] ) );
+
+		$this->look_up_coat();
+		$this->assertNull( WC_Tax::_get_tax_rate( $ids[0] ) );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * Rows a merchant made by hand that look like an older version's.
+	 *
+	 * @return array<string, array>
+	 */
+	public function data_rows_made_by_hand() {
+		$combined = 'US-NY-ALBANY-ALBANY Tax';
+		$spanish  = 'ALBANY ALBANY : Special Impuesto';
+
+		return array(
+			'a similar name'                           => array( array( 'ALBANY ALBANY : City Surtax', 1, 1.0 ) ),
+			'City Tax on its own'                      => array( array( 'City Tax', 1, 1.0 ) ),
+			'Special Tax on its own'                   => array( array( 'Special Tax', 3, 1.0 ) ),
+			'the state only'                           => array( array( 'US-NY Tax', 1, 1.0 ) ),
+			'old name, compound'                       => array( array( $spanish, 3, 1.0, array( 'tax_rate_compound' => 1 ) ) ),
+			'old name, its own priority'               => array( array( $spanish, 5, 1.0 ) ),
+			'one row for all taxes, compound'          => array( array( $combined, 1, 1.0, array( 'tax_rate_compound' => 1 ) ) ),
+			'one row for all taxes, its own priority'  => array( array( $combined, 3, 1.0 ) ),
+			'one row for all taxes, another tax class' => array( array( $combined, 1, 1.0, array( 'tax_rate_class' => 'reduced-rate' ) ) ),
+			'one row for all taxes, another ZIP'       => array( array( $combined, 1, 1.0 ), '12208' ),
+			'one row for all taxes, a ZIP range'       => array( array( $combined, 1, 1.0 ), '12207;12208' ),
+			'one row for all taxes, the whole city'    => array( array( $combined, 1, 1.0 ), '' ),
+			'City Tax for the whole city'              => array( array( 'City Tax', 1, 1.0 ), '' ),
+		);
+	}
+
+	/**
+	 * A row a merchant made by hand stays exactly as it is.
+	 *
+	 * @dataProvider data_rows_made_by_hand
+	 *
+	 * @param array  $row       Name, priority, rate and other columns.
+	 * @param string $postcodes Postcodes the row is limited to, separated by semicolons.
+	 */
+	public function test_rows_made_by_hand_stay_as_they_are( array $row, $postcodes = '12207' ) {
+		$id = $this->save_rows( array( $row ) )[0];
+		WC_Tax::_update_tax_rate_postcodes( $id, $postcodes );
+		$before = WC_Tax::_get_tax_rate( $id );
+
+		$this->look_up_coat();
+
+		$this->assertSame( $before, WC_Tax::_get_tax_rate( $id ) );
+	}
+
+	/**
+	 * Names with no place in them count only for the four rows a version saved together.
+	 * With a row of the merchant's own among them, nothing tells which one that is.
+	 */
+	public function test_names_without_a_place_are_left_when_the_merchant_added_a_row() {
+		$ids = $this->save_rows(
+			array(
+				array( 'City Tax', 1, 0.0 ),
+				array( 'County Tax', 2, 4.0 ),
+				array( 'Special Tax', 3, 0.0 ),
+				array( 'State Sales Tax', 4, 4.0 ),
+				array( 'Special Tax', 3, 1.0 ),
+			)
+		);
+
+		$this->look_up_coat();
+
+		$this->assertSame( 'Special Tax', WC_Tax::_get_tax_rate( $ids[4] )['tax_rate_name'] );
+		$this->assertSame( 1.0, (float) WC_Tax::_get_tax_rate( $ids[4] )['tax_rate'] );
+	}
+
+	/**
+	 * After 3.7.8 removed a 0% row, a merchant's own row can stand at its priority beside
+	 * the rows 3.7.8 rewrote. It was not saved in one lookup with them, so it stays.
+	 *
+	 * @dataProvider data_own_row_beside_rewritten_rows
+	 *
+	 * @param array[] $rows Rows, in the order they were saved.
+	 * @param int[]   $done Rows 3.7.8 rewrote, by index.
+	 * @param int[]   $own  The merchant's rows, by index.
+	 */
+	public function test_own_row_beside_rows_a_lookup_rewrote_stays( array $rows, array $done, array $own ) {
+		$ids = $this->save_rows( $rows );
+		$this->record_done( $ids, $done );
+		$before = array();
+		foreach ( $own as $index ) {
+			$before[ $index ] = WC_Tax::_get_tax_rate( $ids[ $index ] );
+		}
+
+		$this->look_up_coat();
+
+		foreach ( $before as $index => $row ) {
+			$this->assertSame( $row, WC_Tax::_get_tax_rate( $ids[ $index ] ) );
+		}
+	}
+
+	/**
+	 * A merchant's own rows beside the rows 3.7.8 rewrote.
+	 *
+	 * @return array<string, array{0: array[], 1: int[], 2: int[]}>
+	 */
+	public function data_own_row_beside_rewritten_rows() {
+		$city    = array( 'ALBANY ALBANY : City Tax', 1, 1.0 );
+		$county  = array( 'ALBANY ALBANY : County Tax', 2, 4.0 );
+		$state   = array( 'ALBANY ALBANY : State Sales Tax', 4, 4.0 );
+		$special = array( 'Special Tax', 3, 1.0 );
+
+		return array(
+			'Special Tax, saved after them'     => array( array( $city, $county, $state, $special ), array( 0, 1, 2 ), array( 3 ) ),
+			'Special Tax, saved before them'    => array( array( $special, $city, $county, $state ), array( 1, 2, 3 ), array( 0 ) ),
+			'City and Special Tax, saved after' => array( array( $county, $state, array( 'City Tax', 1, 1.0 ), $special ), array( 0, 1 ), array( 2, 3 ) ),
+		);
+	}
+
+	/**
+	 * Without a county in the answer, 3.3.0 to 3.5.0 named the County row "County Tax".
+	 */
+	public function test_rows_saved_without_a_county_end_at_the_address_rate() {
+		$this->save_rows( array( array( 'County Tax', 1, 4.0 ), array( 'ALBANY : City Tax', 2, 0.0 ), array( 'ALBANY : Special Tax', 3, 0.0 ), array( 'State Sales Tax', 4, 4.0 ) ) );
+
+		$this->look_up( $this->albany_integration( $this->answer_by_product( array( 'coat' => self::coat_in_the_usual_order() ) ), null, '' ), array( 'coat' ) );
+
+		$this->assertSame( array( 'ALBANY : County Tax', 'ALBANY : State Sales Tax' ), array_keys( $this->rows_by_name() ) );
+		$this->assertEqualsWithDelta( 8.0, $this->table_rate(), 0.0001 );
+	}
+
+	/**
+	 * A row saved after the update is no older version's, whatever its name.
+	 */
+	public function test_row_added_since_the_update_keeps_its_name() {
+		$this->look_up_coat();
+		$id = $this->save_rows( array( array( 'US-NY-ALBANY-ALBANY Tax', 1, 1.0 ) ) )[0];
+
+		$this->look_up_coat();
+
+		$this->assertSame( 'US-NY-ALBANY-ALBANY Tax', WC_Tax::_get_tax_rate( $id )['tax_rate_name'] );
+	}
+
+	/**
+	 * Rows outside the US are left alone: their names have no place in them.
+	 */
+	public function test_canadian_rows_keep_their_names() {
+		$ids = $this->save_rows(
+			array(
+				array(
+					'ON Tax',
+					1,
+					13.0,
+					array(
+						'tax_rate_country' => 'CA',
+						'tax_rate_state'   => 'ON',
+					),
+				),
+				array(
+					'PST',
+					2,
+					8.0,
+					array(
+						'tax_rate_country' => 'CA',
+						'tax_rate_state'   => 'ON',
+					),
+				),
+			)
+		);
+		foreach ( $ids as $id ) {
+			WC_Tax::_update_tax_rate_postcodes( $id, 'M5V3L9' );
+			WC_Tax::_update_tax_rate_cities( $id, 'TORONTO' );
+		}
+		$before = array_map( array( 'WC_Tax', '_get_tax_rate' ), $ids );
+
+		$method = new ReflectionMethod( 'WC_Connect_TaxJar_Integration', 'seat_rows_by_tax' );
+		$method->setAccessible( true );
+		$method->invoke(
+			$this->albany_integration( '__return_empty_array' ),
+			array(
+				'to_country' => 'CA',
+				'to_state'   => 'ON',
+				'to_zip'     => 'M5V 3L9',
+				'to_city'    => 'Toronto',
+			),
+			'',
+			array(
+				'gst_tax_rate' => 0.05,
+				'pst_tax_rate' => 0.08,
+			),
+			'CA',
+			array(
+				'county' => null,
+				'city'   => 'TORONTO',
+			)
+		);
+
+		$this->assertSame( $before, array_map( array( 'WC_Tax', '_get_tax_rate' ), $ids ) );
 	}
 }
