@@ -69,6 +69,13 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	private $special_rate = 0;
 
 	/**
+	 * Parts of the tax service's answer that differ for Clothing (tax code 20010).
+	 *
+	 * @var array<string, float>
+	 */
+	private $clothing_rates = array();
+
+	/**
 	 * Failures the integration remembered with set_transient(), as name => expiration.
 	 *
 	 * @var array<string, int>
@@ -347,7 +354,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		}
 		$line_items = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
-			$line_items[] = array_merge( array( 'id' => $line_item['id'] ), $rates, array( 'combined_tax_rate' => array_sum( $rates ) ) );
+			$line_rates   = '20010' === ( $line_item['product_tax_code'] ?? '' ) ? array_merge( $rates, $this->clothing_rates ) : $rates;
+			$line_items[] = array_merge( array( 'id' => $line_item['id'] ), $line_rates, array( 'combined_tax_rate' => array_sum( $line_rates ) ) );
 		}
 
 		return array(
@@ -7054,6 +7062,149 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$this->assert_marked( false, $order );
 			$this->assertSame( array(), $this->tax_notes( $order ) );
 		}
+	}
+
+	/**
+	 * An order with $40 and $80 of Clothing taxed at 2.9%, whose saved rates were cleared.
+	 * Another order at the address then saved the Standard rates of 8.81%.
+	 *
+	 * @param string|int $failure How the tax service fails next, or 'answer'.
+	 * @return WC_Order
+	 */
+	private function clothing_order_with_saved_standard_rates( $failure ) {
+		if ( ! in_array( 'clothing-20010', WC_Tax::get_tax_class_slugs(), true ) ) {
+			WC_Tax::create_tax_class( 'Clothing 20010', 'clothing-20010' );
+		}
+		$this->clothing_rates = array(
+			'city_tax_rate'    => 0,
+			'special_tax_rate' => 0,
+		);
+
+		$order = $this->order_at_881( array( array( 40, 'clothing-20010' ), array( 80, 'clothing-20010' ) ) );
+		$this->assert_tax_and_total( 3.48, 123.48, $order );
+		$this->order_at_881( array( array( 100, '' ) ), $failure, true );
+
+		return $order;
+	}
+
+	/**
+	 * The note's sentence for lines taxed from the store's saved rates.
+	 *
+	 * @param string $names Line names.
+	 * @return string
+	 */
+	private static function saved_rates_used_note( $names ) {
+		return "The store's saved tax rates were used for $names, because the order has no recorded tax rate for it.";
+	}
+
+	/**
+	 * @testdox A product and a fee added in a class the order records no rate for keep the tax of the store's saved rates, while the lines whose class lost its saved rates keep the recorded tax. The lookup before the customer pays gives the same tax.
+	 *
+	 * @dataProvider provide_order_storage_and_service
+	 *
+	 * @param bool       $hpos    Whether orders are stored in the HPOS tables.
+	 * @param string|int $service What the tax service would do.
+	 */
+	public function test_new_lines_keep_the_saved_rates_when_the_order_records_none_for_them( $hpos, $service ) {
+		$this->use_order_storage( $hpos );
+		$order = $this->clothing_order_with_saved_standard_rates( $service );
+		$this->press_add_items( $order, $this->create_priced_product( 100 ) );
+
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+
+		$this->assert_tax_and_total( 14.05, 254.05, $order );
+		$this->assert_marked( true, $order );
+		$notes = $this->tax_notes( $order );
+		$this->assertCount( 1, $notes );
+		$this->assertStringStartsWith( self::updated_note( '3.48', '14.05' ) . " The store's saved tax rates were used for Product 100, ", $notes[0] );
+
+		$this->taxjar = 'answer';
+		$this->forget_cached_answers();
+		$this->start_new_request();
+		$lookups = $this->lookups;
+		$this->show_pay_page( wc_get_order( $order->get_id() ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked before the customer pays' );
+		$this->assert_tax_and_total( 14.05, 254.05, $order );
+		$this->assert_marked( false, $order );
+	}
+
+	/**
+	 * @testdox A failed Recalculate also keeps the tax of the store's saved rates on a new line the order records no rate for.
+	 *
+	 * @dataProvider provide_failures
+	 *
+	 * @param string|int $failure How the tax service fails.
+	 */
+	public function test_failed_recalculate_keeps_the_saved_rates_on_a_new_line( $failure ) {
+		$order = $this->clothing_order_with_saved_standard_rates( $failure );
+		$this->press_add_items( $order, $this->create_priced_product( 100 ) );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+
+		$this->assert_tax_and_total( 12.29, 232.29, $order );
+		$this->assert_marked( true, $order );
+		$this->assertSame( array( self::failed_lookup_note() . ' ' . self::updated_note( '3.48', '12.29' ) . ' ' . self::saved_rates_used_note( 'Product 100' ) ), $this->tax_notes( $order ) );
+
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assert_tax_and_total( 12.29, 232.29, $order );
+		$this->assertCount( 1, $this->tax_notes( $order ), 'Noted once' );
+	}
+
+	/**
+	 * @testdox A REST edit whose lookup fails, and an edit of a paid order, still take no rate from the store's saved rates for a line the order records none for.
+	 */
+	public function test_rest_and_paid_orders_take_no_saved_rate_for_a_new_line() {
+		$order = $this->rest_update(
+			$this->clothing_order_with_saved_standard_rates( 500 ),
+			array(
+				'fee_lines' => array(
+					array(
+						'name'  => 'Service',
+						'total' => '20',
+					),
+				),
+			)
+		);
+		$this->assert_tax_and_total( 3.48, 143.48, $order );
+		$this->assert_marked( true, $order );
+		$this->assertStringContainsString( self::no_recorded_rate_note( 'Service' ), implode( ' ', $this->tax_notes( $order ) ) );
+
+		$order = $this->clothing_order_with_saved_standard_rates( 500 );
+		$order->set_date_paid( time() );
+		$order->save();
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+		$this->assert_tax_and_total( 3.48, 143.48, $order );
+		$this->assert_marked( false, $order );
+		$this->assertStringNotContainsString( "The store's saved tax rates were used", implode( ' ', $this->notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox A failed Recalculate for a new address that keeps the old tax still names a new line whose class has only a saved 0% rate there.
+	 */
+	public function test_new_address_with_a_saved_zero_rate_still_names_the_new_line() {
+		$order = $this->order_at_881( array( array( 100, '' ) ) );
+		$this->press_add_items( $order, $this->create_priced_product( 40, 'reduced-rate' ) );
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate'          => '0.0000',
+				'tax_rate_name'     => 'None',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate_order'    => 0,
+				'tax_rate_class'    => 'reduced-rate',
+			)
+		);
+
+		$order = $this->press_button( 'calc_line_taxes', $order, array( 'postcode' => '80203' ) );
+
+		$this->assert_tax_and_total( 8.81, 148.81, $order );
+		$this->assert_marked( true, $order );
+		$this->assertStringContainsString( self::no_recorded_rate_note( 'Product 40 reduced-rate' ), $this->tax_notes( $order )[0] );
 	}
 
 	/**

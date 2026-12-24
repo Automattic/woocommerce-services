@@ -9901,7 +9901,10 @@ class WC_Connect_TaxJar_Integration {
 	 * whose shipping was not taxed either.
 	 * A new item that arrives with its tax already set keeps it.
 	 * Percentages, labels and codes come from the order's tax lines, never from the
-	 * rate table, which may have changed since the order was placed.
+	 * rate table, which may have changed since the order was placed. One exception: on
+	 * Recalculate and the edits of ORDER_SCREEN_EDIT_ACTIONS, an item the order has no
+	 * rate for keeps the tax WooCommerce just gave it from the store's saved rates, unless
+	 * the address changed.
 	 *
 	 * Writes no note: the caller writes one note for the whole recalculation.
 	 *
@@ -9912,6 +9915,7 @@ class WC_Connect_TaxJar_Integration {
 	 *   @type float    $new_tax Tax after.
 	 *   @type bool     $moved   Whether the tax changed.
 	 *   @type string[] $untaxed Names of items left untaxed for want of a rate: new ones, and ones moved to another class or made taxable.
+	 *   @type string[] $saved   Names of items that keep the tax of the store's saved rates.
 	 * }
 	 */
 	private function reapply_order_tax_rates( $order, $snapshot ) {
@@ -9943,6 +9947,7 @@ class WC_Connect_TaxJar_Integration {
 			// As shown in a note.
 			'moved'   => wc_format_decimal( $old_tax, wc_get_price_decimals() ) !== wc_format_decimal( $new_tax, wc_get_price_decimals() ),
 			'untaxed' => $plan['untaxed'],
+			'saved'   => $plan['saved'],
 		);
 	}
 
@@ -10120,6 +10125,7 @@ class WC_Connect_TaxJar_Integration {
 	 *   @type array    $items   One entry per item: 'item', the 'taxes' to set (an array, or false for
 	 *                           none), and 'run_hook', whether its after-calculate-taxes hook runs again.
 	 *   @type string[] $untaxed Names of items left untaxed for want of a rate, by spl_object_id().
+	 *   @type string[] $saved   Names of items that keep the tax of the store's saved rates.
 	 * }
 	 */
 	private function plan_reapplied_order_taxes( $order, $snapshot ) {
@@ -10157,7 +10163,12 @@ class WC_Connect_TaxJar_Integration {
 			$shipping_rate_ids = $rate_ids_by_class[ get_option( 'woocommerce_shipping_tax_class' ) ] ?? $rate_ids_by_class[''] ?? (array) reset( $rate_ids_by_class );
 		}
 
+		// Only Recalculate and an order screen edit set 'only_if_kept'. A new address's saved
+		// rates are not mixed with the tax kept from the old one.
+		$keeps_saved_rates = isset( $snapshot['only_if_kept'] ) && null === $snapshot['address_before'];
+
 		$untaxed       = array();
+		$saved         = array();
 		$planned       = array();
 		$negative_fees = array();
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
@@ -10248,6 +10259,16 @@ class WC_Connect_TaxJar_Integration {
 
 			if ( empty( $item_rates ) && empty( $zero_rates ) ) {
 				if ( ! $is_rated && 'taxable' === $item->get_tax_status() && ! ( $is_shipping && $untaxed_shipping ) ) {
+					// WooCommerce has just taxed it from the saved rates of its class.
+					if ( $keeps_saved_rates && ! empty( $item->get_taxes()['total'] ) ) {
+						$saved[]   = $item->get_name();
+						$planned[] = array(
+							'item'     => $item,
+							'taxes'    => $item->get_taxes(),
+							'run_hook' => false,
+						);
+						continue;
+					}
 					$untaxed[ spl_object_id( $item ) ] = $item->get_name();
 				}
 				$planned[] = array(
@@ -10284,6 +10305,7 @@ class WC_Connect_TaxJar_Integration {
 		return array(
 			'items'   => $planned,
 			'untaxed' => $untaxed,
+			'saved'   => $saved,
 		);
 	}
 
@@ -11652,8 +11674,9 @@ class WC_Connect_TaxJar_Integration {
 	 * Changes include those Add item(s), Save and Update made in earlier requests since
 	 * the tax was last calculated (see TAX_BASE_EDITS_META_KEY), so the kept tax follows
 	 * what the order holds now. A line Recalculate moved to its product's tax class is
-	 * one of them: it is taxed at the order's recorded rates of its new class, or gets
-	 * none and the note names it (see plan_reapplied_order_taxes()). A Recalculate that
+	 * one of them: it is taxed at the order's recorded rates of its new class, or else at
+	 * the store's saved rates of it, or gets none and the note names it (see
+	 * plan_reapplied_order_taxes()). A Recalculate that
 	 * changes nothing while the order is still marked from an earlier one that kept its
 	 * tax adds no second note.
 	 *
@@ -11695,6 +11718,13 @@ class WC_Connect_TaxJar_Integration {
 					wc_price( $reapplied['old_tax'], array( 'currency' => $order->get_currency() ) ),
 					wc_price( $reapplied['new_tax'], array( 'currency' => $order->get_currency() ) )
 				);
+				if ( $reapplied['saved'] ) {
+					$notes[] = sprintf(
+						/* translators: %s: comma-separated names of order items. */
+						__( 'The store\'s saved tax rates were used for %s, because the order has no recorded tax rate for it.', 'woocommerce-services' ),
+						implode( ', ', array_map( 'wp_strip_all_tags', $reapplied['saved'] ) )
+					);
+				}
 			}
 		}
 
