@@ -6514,6 +6514,42 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox After Save, a REST edit that replaces the only Standard line with a fee in a class the order was charged nothing in does not tax the fee at the removed line's rates.
+	 */
+	public function test_rest_fee_in_an_exempt_class_is_not_taxed_at_the_removed_lines_rates() {
+		$order = $this->order_with_an_exempt_class( 500, false );
+		$order = $this->press_save( $order, $this->order_screen_form( $order ) );
+
+		$removed = array();
+		foreach ( $order->get_items() as $item_id => $item ) {
+			if ( '' === $item->get_tax_class() ) {
+				$removed[] = array(
+					'id'       => $item_id,
+					'quantity' => 0,
+				);
+			}
+		}
+
+		$order = $this->rest_update(
+			$order,
+			array(
+				'line_items' => $removed,
+				'fee_lines'  => array(
+					array(
+						'name'      => 'Service',
+						'tax_class' => 'reduced-rate',
+						'total'     => '20',
+					),
+				),
+			)
+		);
+
+		$this->assertSame( 0.0, (float) current( $order->get_fees() )->get_total_tax() );
+		$this->assertSame( 0.0, (float) $order->get_total_tax() );
+		$this->assert_marked( true, $order );
+	}
+
+	/**
 	 * @testdox After Save, a REST edit that replaces a charged and a free line of one class with a fee, and the free shipping, taxes the new ones in one class.
 	 */
 	public function test_rest_edit_after_save_that_replaces_free_items_taxes_in_one_class() {
