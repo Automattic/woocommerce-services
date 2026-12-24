@@ -711,6 +711,33 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A street another callback adds to a pickup location in the store's town is kept.
+	 */
+	public function test_street_from_another_callback_is_kept() {
+		$this->set_location(
+			array(
+				'address_1' => '2 Dock Rd',
+				'city'      => 'Littleton',
+				'state'     => 'CO',
+				'postcode'  => '80120',
+				'country'   => 'US',
+			)
+		);
+		add_filter(
+			self::TAXABLE_ADDRESS_HOOK,
+			static function ( $address ) {
+				$address[4] = '2 Dock Rd';
+
+				return $address;
+			},
+			20
+		);
+		$this->choose( 'pickup_location:0' );
+
+		$this->assertSame( array( '2 Dock Rd', 'LITTLETON', '80120' ), $this->asked_at() );
+	}
+
+	/**
 	 * @testdox A customer in the store's own town keeps their own street for a delivery.
 	 *
 	 * @dataProvider provide_customer_address_types
