@@ -3855,9 +3855,11 @@ class WC_Connect_TaxJar_Integration {
 	 * The rate the woocommerce_services_override_tax_rate filter returns replaces the whole
 	 * rate TaxJar answered. It becomes the country rate, and the others (city, county, special,
 	 * state, GST, PST, ...) become 0%: the saved rate rows and the order's tax lines are made
-	 * from those rates, not from the combined one. So a filter returns 0 for no tax, `$rate`
-	 * to keep TaxJar's rates, and `$rate + 0.01` to charge 1% more than TaxJar. From 3.2.0 to
-	 * 3.7.8 the returned rate was charged on top of TaxJar's. A negative rate is ignored.
+	 * from those rates, not from the combined one. So a filter returns 0 for no tax, and `$rate`
+	 * to keep TaxJar's rates. The filter gets the order's rate, not each line's, and the rate it
+	 * returns is charged on every taxable line: `$rate + 0.01` adds 1% to lines taxed at the
+	 * order's rate, and a line TaxJar taxes lower (groceries, clothing) gets the returned rate too.
+	 * From 3.2.0 to 3.7.8 the returned rate was charged on top of TaxJar's. A negative rate is ignored.
 	 *
 	 * @param mixed $taxjar_resp_tax TaxJar response tax node. Expected to be an object.
 	 * @param array $body            Body of TaxJar request, with the customer's address as
