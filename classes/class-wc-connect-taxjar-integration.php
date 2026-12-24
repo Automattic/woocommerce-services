@@ -10277,7 +10277,7 @@ class WC_Connect_TaxJar_Integration {
 					'run_hook' => true,
 				);
 				continue;
-			}
+			}//end if
 
 			$taxes = array( 'total' => ( $item_rates ? WC_Tax::calc_tax( $item->get_total(), $item_rates, false ) : array() ) + $zero_rates );
 			if ( is_callable( array( $item, 'get_subtotal' ) ) ) {
@@ -11430,7 +11430,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * When WooCommerce's result stands and the order still has tax, the note names a product
 	 * that got none because its new class, or the new address, has no saved rate, and any
-	 * line with no saved rate and no rate recorded on the order. Not a fee or shipping that
+	 * line with no saved rate and no rate recorded on the order, unless the order shows its
+	 * class is taxed at 0%. Not a fee or shipping that
 	 * lost its tax at a new address.
 	 *
 	 * After a refusal (400 or 404), or an order screen edit that asks nothing (see
@@ -11544,7 +11545,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @param array    $moved    The lines an unanswered Recalculate moved to another class, keyed by item id.
 	 * @return array {
 	 *   @type string[] $lost    Names of the lines the order has recorded rates for, by item id.
-	 *   @type string[] $untaxed Names of new or changed lines it has no recorded rate for.
+	 *   @type string[] $untaxed Names of new or changed lines it has no recorded rate for, except
+	 *                           in a class TaxJar taxed at 0% (see class_was_answered_with_no_tax()).
 	 * }
 	 */
 	private function find_lines_without_saved_rate( WC_Order $order, array $snapshot, array $moved ) {
@@ -11570,12 +11572,45 @@ class WC_Connect_TaxJar_Integration {
 
 			if ( is_array( $planned['taxes'] ) && ( array_filter( array_map( 'floatval', $planned['taxes']['total'] ?? array() ) ) || array_filter( array_map( 'floatval', $planned['taxes']['subtotal'] ?? array() ) ) ) ) {
 				$lines['lost'][ $item->get_id() ] = $item->get_name();
-			} elseif ( isset( $plan['untaxed'][ spl_object_id( $item ) ] ) && $this->item_got_no_saved_rate( $item ) ) {
+			} elseif ( isset( $plan['untaxed'][ spl_object_id( $item ) ] ) && $this->item_got_no_saved_rate( $item ) && ! $this->class_was_answered_with_no_tax( $order, $snapshot, $item ) ) {
 				$lines['untaxed'][] = $item->get_name();
 			}
 		}
 
 		return $lines;
+	}
+
+	/**
+	 * Whether the order shows that TaxJar taxes a product's class at 0%, which saves no rate:
+	 * another product in the class had an amount and no tax. Only for an order screen edit
+	 * that asked nothing, on an order that is not marked: otherwise the $0 can be missing tax.
+	 *
+	 * Some classes are exempt up to a price, as clothing is in New York, so the other product
+	 * must cost at least as much per unit.
+	 *
+	 * @param WC_Order      $order    The recalculated order.
+	 * @param array         $snapshot Its taxes before, with base_changes and lookup.
+	 * @param WC_Order_Item $item     The item that got no tax.
+	 * @return bool
+	 */
+	private function class_was_answered_with_no_tax( WC_Order $order, array $snapshot, WC_Order_Item $item ) {
+		if ( ! $item instanceof WC_Order_Item_Product || 'not_asked' !== $snapshot['lookup'] || $this->order_records_unanswered_lookup( $order ) ) {
+			return false;
+		}
+
+		foreach ( $order->get_items() as $item_id => $other ) {
+			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) || isset( $snapshot['base_changes']['reclassed'][ (int) $item_id ] ) || 'taxable' !== $other->get_tax_status() || $other->get_tax_class() !== $item->get_tax_class() ) {
+				continue;
+			}
+
+			$base = $this->get_order_item_saved_base( $other );
+			// The item has an amount, so a line that was free never costs as much.
+			if ( 0.0 < $base['quantity'] && ! array_filter( array_map( 'floatval', $snapshot['item_taxes'][ $item_id ]['total'] ?? array() ) ) && $base['total'] * (float) $item->get_quantity() >= (float) $item->get_total() * $base['quantity'] ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -11726,7 +11761,7 @@ class WC_Connect_TaxJar_Integration {
 					);
 				}
 			}
-		}
+		}//end if
 
 		if ( ! empty( $reapplied['untaxed'] ) ) {
 			$notes[] = $this->get_unrated_lines_note( $reapplied['untaxed'] );

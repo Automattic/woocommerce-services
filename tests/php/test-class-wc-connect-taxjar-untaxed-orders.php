@@ -7208,6 +7208,117 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * An unmarked order with a $100 Standard line taxed at 8.81% and one Reduced rate line that
+	 * TaxJar answered with no tax. The Standard rates are saved. TaxJar's 0% saves no rate.
+	 *
+	 * @param float $exempt_price Unit price of the Reduced rate line.
+	 * @return WC_Order
+	 */
+	private function order_with_a_line_answered_with_no_tax( $exempt_price ) {
+		$order  = $this->order_at_881( array( array( 100, '' ), array( $exempt_price, 'reduced-rate' ) ), 'answer', true );
+		$items  = $order->get_items();
+		$exempt = end( $items );
+		$exempt->set_taxes( false );
+		$exempt->save();
+		$order->update_taxes();
+		$order->calculate_totals( false );
+		$this->delete_saved_rates_of_class( 'reduced-rate' );
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * @testdox With the tax service working, a product added to a class the order was charged nothing in, and then a fee, adds no note and no mark.
+	 */
+	public function test_new_line_in_a_class_answered_with_no_tax_is_not_named() {
+		$order = $this->order_with_a_line_answered_with_no_tax( 40 );
+		$this->press_add_items( $order, $this->create_priced_product( 40, 'reduced-rate' ) );
+
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+
+		$this->assert_tax_and_total( 10.57, 210.57, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
+	 * @testdox A new line in a class the order was charged nothing in is still named, and the order marked, when it costs more per unit than the untaxed line, the order was marked before, or a lookup failed.
+	 */
+	public function test_new_line_in_a_class_answered_with_no_tax_is_named_when_it_can_be_taxed() {
+		// A class can be exempt up to a price, as clothing is in New York.
+		$dearer = $this->order_with_a_line_answered_with_no_tax( 50 );
+		$this->press_add_items( $dearer, $this->create_priced_product( 300, 'reduced-rate' ) );
+		$dearer = $this->press_button( 'add_order_fee', $dearer, array( 'amount' => '20' ) );
+		$this->assert_tax_and_total( 10.57, 480.57, $dearer );
+		$this->assert_marked( true, $dearer );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 300 reduced-rate' ) ), $this->tax_notes( $dearer ) );
+
+		// The $300 line is two of $150: its unit price counts, not its amount.
+		$dearer   = $this->order_with_a_line_answered_with_no_tax( 300 );
+		$items    = $dearer->get_items();
+		$two_of_a = end( $items );
+		$two_of_a->set_quantity( 2 );
+		$two_of_a->save();
+		$this->press_add_items( $dearer, $this->create_priced_product( 200, 'reduced-rate' ) );
+		$dearer = $this->press_button( 'add_order_fee', $dearer, array( 'amount' => '20' ) );
+		$this->assert_marked( true, $dearer );
+
+		$marked = $this->order_with_a_line_answered_with_no_tax( 40 );
+		$marked->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', (string) $marked->get_id() );
+		$marked->save();
+		$this->press_add_items( $marked, $this->create_priced_product( 40, 'reduced-rate' ) );
+		$marked = $this->press_button( 'add_order_fee', $marked, array( 'amount' => '20' ) );
+		$this->assert_tax_and_total( 10.57, 210.57, $marked );
+		$this->assert_marked( true, $marked );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 40 reduced-rate' ) ), $this->tax_notes( $marked ) );
+
+		$refused      = $this->order_with_a_line_answered_with_no_tax( 40 );
+		$this->taxjar = 'not_found';
+		$this->press_add_items( $refused, $this->create_priced_product( 40, 'reduced-rate' ) );
+		$refused = $this->press_button( 'calc_line_taxes', $refused );
+		$this->assert_marked( true, $refused );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 40 reduced-rate' ) ), $this->tax_notes( $refused ) );
+	}
+
+	/**
+	 * @testdox An untaxed line that had no amount, is not taxable, or was moved to the class, says nothing about the class: a new line in it is still named.
+	 */
+	public function test_free_not_taxable_or_moved_line_does_not_make_its_class_untaxed() {
+		$free = $this->order_with_a_line_answered_with_no_tax( 0 );
+		$this->press_add_items( $free, $this->create_priced_product( 40, 'reduced-rate' ) );
+		$free = $this->press_button( 'add_order_fee', $free, array( 'amount' => '20' ) );
+		$this->assert_marked( true, $free );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 40 reduced-rate' ) ), $this->tax_notes( $free ) );
+
+		$not_taxable = $this->order_with_a_line_answered_with_no_tax( 40 );
+		$items       = $not_taxable->get_items();
+		$item        = end( $items );
+		$product     = $item->get_product();
+		$product->set_tax_status( 'none' );
+		$product->save();
+		$this->assertSame( 'none', wc_get_order( $not_taxable->get_id() )->get_item( $item->get_id() )->get_tax_status() );
+		$this->press_add_items( $not_taxable, $this->create_priced_product( 30, 'reduced-rate' ) );
+		$not_taxable = $this->press_button( 'add_order_fee', $not_taxable, array( 'amount' => '20' ) );
+		$this->assert_marked( true, $not_taxable );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 30 reduced-rate' ) ), $this->tax_notes( $not_taxable ) );
+
+		$moved = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), 'answer', true );
+		$items = $moved->get_items();
+		$item  = end( $items );
+		$item->set_taxes( false );
+		$item->save();
+		$moved->update_taxes();
+		$moved->calculate_totals( false );
+		$this->press_add_items( $moved, $this->create_priced_product( 40, 'reduced-rate' ) );
+		$moved = wc_get_order( $moved->get_id() );
+		$moved = $this->press_save( $moved, array_merge( $this->order_screen_form( $moved ), array( 'order_item_tax_class' => array( $item->get_id() => 'reduced-rate' ) ) ) );
+		$this->assertSame( 'reduced-rate', $moved->get_item( $item->get_id() )->get_tax_class() );
+		$moved = $this->press_button( 'add_order_fee', $moved, array( 'amount' => '20' ) );
+		$this->assert_marked( true, $moved );
+		$this->assertStringContainsString( 'Product 40 reduced-rate', $this->tax_notes( $moved )[0] );
+	}
+
+	/**
 	 * @testdox A VAT exempt order that some classes have no saved rates for gets no tax and no note.
 	 */
 	public function test_vat_exempt_order_with_some_saved_rates_is_left_alone() {
