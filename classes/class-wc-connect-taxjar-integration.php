@@ -9898,7 +9898,8 @@ class WC_Connect_TaxJar_Integration {
 	 * If the edit removed the last item of that class (or all the shipping), the rates
 	 * the removed items were taxed at are used. With no such rate on the order, such an
 	 * item is left untaxed and the note says so, unless it is shipping on an order
-	 * whose shipping was not taxed either.
+	 * whose shipping was not taxed either, or a product whose class TaxJar taxes at 0%
+	 * (see class_was_answered_with_no_tax()).
 	 * A new item that arrives with its tax already set keeps it.
 	 * Percentages, labels and codes come from the order's tax lines, never from the
 	 * rate table, which may have changed since the order was placed. One exception: on
@@ -9914,7 +9915,8 @@ class WC_Connect_TaxJar_Integration {
 	 *   @type float    $old_tax Tax before the order changed.
 	 *   @type float    $new_tax Tax after.
 	 *   @type bool     $moved   Whether the tax changed.
-	 *   @type string[] $untaxed Names of items left untaxed for want of a rate: new ones, and ones moved to another class or made taxable.
+	 *   @type string[] $untaxed Names of items left untaxed for want of a rate: new ones, and ones moved to another class or made taxable. Not a
+	 *                           product whose class TaxJar taxes at 0%.
 	 *   @type string[] $saved   Names of items that keep the tax of the store's saved rates.
 	 * }
 	 */
@@ -11548,7 +11550,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @param array    $moved    The lines an unanswered Recalculate moved to another class, keyed by item id.
 	 * @return array {
 	 *   @type string[] $lost    Names of the lines the order has recorded rates for, by item id.
-	 *   @type string[] $untaxed Names of new or changed lines it has no recorded rate for.
+	 *   @type string[] $untaxed Names of new or changed lines it has no recorded rate for. Not a
+	 *                           product whose class TaxJar taxes at 0%.
 	 * }
 	 */
 	private function find_lines_without_saved_rate( WC_Order $order, array $snapshot, array $moved ) {
