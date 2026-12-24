@@ -5718,6 +5718,30 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox Deleting a line while a quantity is still being edited, when the tax service answers with no tax, takes the order's tax off, with no note and no mark.
+	 */
+	public function test_order_screen_edit_with_unsaved_quantity_takes_an_answer_of_no_tax() {
+		$order   = $this->order_at_881( array( array( 100, '' ), array( 50, '' ) ), 'no_tax' );
+		$lookups = $this->lookups;
+
+		$this->special_rate = 0;
+
+		$order = $this->press_button(
+			'remove_order_item',
+			$order,
+			array(
+				'order_item_ids' => array( array_key_last( $order->get_items() ) ),
+				'items'          => http_build_query( $this->two_of_the_first_line( $order ) ),
+			)
+		);
+
+		$this->assertSame( $lookups + 1, $this->lookups, 'Asked once' );
+		$this->assert_tax_and_total( 0, 200, $order );
+		$this->assert_marked( false, $order );
+		$this->assertSame( array(), $this->tax_notes( $order ) );
+	}
+
+	/**
 	 * The order screen edits that calculate the order's tax, on an order with a $100 and a $50 line and a coupon.
 	 *
 	 * @param WC_Order $order Order.
