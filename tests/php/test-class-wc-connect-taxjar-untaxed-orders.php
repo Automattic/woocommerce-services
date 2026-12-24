@@ -7319,6 +7319,82 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * A line TaxJar answered with no tax, and a new line of its class. The stored total of
+	 * the first is rounded to the store's decimals.
+	 *
+	 * @return array
+	 */
+	public function provide_unit_prices() {
+		return array(
+			// Decimals, quantity and total of the untaxed line, quantity and price of the new one, whether it is named.
+			'1 and 3 at 64.99'               => array( 2, 1, 64.99, 3, 64.99, false ),
+			'1 and 3 at 9.95'                => array( 2, 1, 9.95, 3, 9.95, false ),
+			'3 and 1 at 64.99'               => array( 2, 3, 194.97, 1, 64.99, false ),
+			'1 and 1, a cent more'           => array( 2, 1, 64.99, 1, 65, true ),
+			'1 and 3, a cent more each'      => array( 2, 1, 64.99, 3, 65, true ),
+			'3 and 1, a cent more'           => array( 2, 3, 29.85, 1, 9.96, true ),
+			'3 and 3, a cent more each'      => array( 2, 3, 29.85, 3, 9.96, true ),
+			'rounded total'                  => array( 2, 3, 10, 1, 3.334, false ),
+			'rounded total, no decimals'     => array( 0, 3, 100, 1, 33.4, false ),
+			'no decimals, one more'          => array( 0, 1, 33, 1, 34, true ),
+			'rounded total, 3 decimals'      => array( 3, 3, 10, 1, 3.3334, false ),
+			'3 decimals, a thousandth more'  => array( 3, 1, 3.333, 1, 3.334, true ),
+		);
+	}
+
+	/**
+	 * @testdox A new line in a class the order was charged nothing in is named only when it costs more per unit, not when a line total was rounded.
+	 *
+	 * @dataProvider provide_unit_prices
+	 *
+	 * @param int   $decimals     The store's price decimals.
+	 * @param int   $exempt_qty   Quantity of the untaxed line.
+	 * @param float $exempt_total Its total.
+	 * @param int   $new_qty      Quantity of the new line.
+	 * @param float $new_price    Its unit price.
+	 * @param bool  $is_named     Whether a note names it.
+	 */
+	public function test_unit_price_comparison_allows_for_rounded_totals( $decimals, $exempt_qty, $exempt_total, $new_qty, $new_price, $is_named ) {
+		update_option( 'woocommerce_price_num_decimals', $decimals );
+		$order  = $this->order_with_a_line_answered_with_no_tax( $exempt_total );
+		$items  = $order->get_items();
+		$exempt = end( $items );
+		$exempt->set_quantity( $exempt_qty );
+		$exempt->save();
+		$product = $this->create_priced_product( $new_price, 'reduced-rate' );
+		$data    = array(
+			array(
+				'id'  => $product->get_id(),
+				'qty' => $new_qty,
+			),
+		);
+		$order   = $this->press_button( 'add_order_item', $order, array( 'data' => $data ) );
+
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+
+		$this->assertSame( $is_named ? array( self::no_recorded_rate_note( $product->get_name() ) ) : array(), $this->tax_notes( $order ) );
+		$this->assert_marked( $is_named, $order );
+	}
+
+	/**
+	 * @testdox When the edit keeps the order's tax, a new line in a class the order was charged nothing in is not named either, and the order is marked as before. A dearer one is named.
+	 */
+	public function test_kept_tax_does_not_name_a_new_line_in_a_class_answered_with_no_tax() {
+		foreach ( array( 40, 41 ) as $price ) {
+			$order = $this->order_with_a_line_answered_with_no_tax( 40 );
+			$this->reset_rate_table();
+			$this->press_add_items( $order, $this->create_priced_product( $price, 'reduced-rate' ) );
+
+			$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+
+			$this->assert_tax_and_total( 10.57, 170.57 + $price, $order );
+			$this->assert_marked( true, $order );
+			$note = self::updated_note( '8.81', '10.57' );
+			$this->assertSame( array( 40 === $price ? $note : $note . ' ' . self::no_recorded_rate_note( 'Product 41 reduced-rate' ) ), $this->tax_notes( $order ) );
+		}
+	}
+
+	/**
 	 * @testdox A VAT exempt order that some classes have no saved rates for gets no tax and no note.
 	 */
 	public function test_vat_exempt_order_with_some_saved_rates_is_left_alone() {
