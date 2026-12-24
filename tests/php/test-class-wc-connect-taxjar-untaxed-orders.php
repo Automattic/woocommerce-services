@@ -7319,6 +7319,35 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox When the order was charged nothing in one class, a cheaper new product in another class with no rate, and a cheaper new fee in the same class, are still named.
+	 */
+	public function test_untaxed_line_says_nothing_about_another_class_or_a_fee() {
+		if ( ! in_array( 'clothing-20010', WC_Tax::get_tax_class_slugs(), true ) ) {
+			WC_Tax::create_tax_class( 'Clothing 20010', 'clothing-20010' );
+		}
+		$order = $this->order_with_a_line_answered_with_no_tax( 40 );
+		$this->press_add_items( $order, $this->create_priced_product( 30, 'clothing-20010' ) );
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+		$this->assert_tax_and_total( 10.57, 200.57, $order );
+		$this->assert_marked( true, $order );
+		$this->assertSame( array( self::no_recorded_rate_note( 'Product 30 clothing-20010' ) ), $this->tax_notes( $order ) );
+
+		// The order was charged nothing in the Standard class, which the new fee is in.
+		$order    = $this->order_at_881( array( array( 100, 'reduced-rate' ), array( 40, '' ) ), 'answer', true );
+		$items    = $order->get_items();
+		$standard = end( $items );
+		$standard->set_taxes( false );
+		$standard->save();
+		$order->update_taxes();
+		$order->calculate_totals( false );
+		$this->delete_saved_rates_of_class( '' );
+		$order = $this->press_button( 'add_order_fee', $order, array( 'amount' => '20' ) );
+		$this->assert_tax_and_total( 8.81, 168.81, $order );
+		$this->assert_marked( true, $order );
+		$this->assertSame( array( self::no_recorded_rate_note( '$20.00 fee' ) ), $this->tax_notes( $order ) );
+	}
+
+	/**
 	 * A line TaxJar answered with no tax, and a new line of its class. The stored total of
 	 * the first is rounded to the store's decimals.
 	 *
@@ -7335,6 +7364,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'3 and 1, a cent more'           => array( 2, 3, 29.85, 1, 9.96, true ),
 			'3 and 3, a cent more each'      => array( 2, 3, 29.85, 3, 9.96, true ),
 			'rounded total'                  => array( 2, 3, 10, 1, 3.334, false ),
+			'rounded total, 3 and 3'         => array( 2, 3, 10, 3, 3.334, false ),
 			'rounded total, no decimals'     => array( 0, 3, 100, 1, 33.4, false ),
 			'no decimals, one more'          => array( 0, 1, 33, 1, 34, true ),
 			'rounded total, 3 decimals'      => array( 3, 3, 10, 1, 3.3334, false ),
