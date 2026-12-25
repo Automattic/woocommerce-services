@@ -346,9 +346,10 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * Ids of the rate rows TaxJar's answers were stored under in this request, as keys.
-	 * See drop_untaxed_shipping_taxes().
+	 * False for a row whose rate an overridden rate replaced in the last answer: the row
+	 * stays for the address's other customers. See drop_untaxed_shipping_taxes().
 	 *
-	 * @var array<int, true>
+	 * @var array<int, bool>
 	 */
 	private $rate_ids_written_in_request = array();
 
@@ -580,7 +581,8 @@ class WC_Connect_TaxJar_Integration {
 	 * The override filter's third argument holds the address as typed; this is its fourth.
 	 * It is passed this way so calculate_tax() still calls the public method, which
 	 * subclasses can override, with its two arguments. maybe_override_taxjar_tax() clears it
-	 * before the filter runs, so a direct call from a filter callback uses its own body.
+	 * only while the filter runs, so a direct call from a filter callback uses its own body,
+	 * and a subclass that calls the parent more than once gets the sent body each time.
 	 *
 	 * @var array|null
 	 */
@@ -3928,6 +3930,15 @@ class WC_Connect_TaxJar_Integration {
 	 * this method exists to prevent. Malformed *inner* members (a missing/null
 	 * breakdown or shipping, a non-object line item) are tolerated further down.
 	 *
+	 * The rate the woocommerce_services_override_tax_rate filter returns replaces the whole
+	 * rate TaxJar answered. It becomes the country rate, and the others (city, county, special,
+	 * state, GST, PST, ...) become 0%: the saved rate rows and the order's tax lines are made
+	 * from those rates, not from the combined one. So a filter returns 0 for no tax, and `$rate`
+	 * to keep TaxJar's rates. The filter gets the order's rate, not each line's, and the rate it
+	 * returns is charged on every taxable line: `$rate + 0.01` adds 1% to lines taxed at the
+	 * order's rate, and a line TaxJar taxes lower (groceries, clothing) gets the returned rate too.
+	 * From 3.2.0 to 3.7.8 the returned rate was charged on top of TaxJar's. A negative rate is ignored.
+	 *
 	 * @param mixed $taxjar_resp_tax TaxJar response tax node. Expected to be an object.
 	 * @param array $body            Body of TaxJar request, with the customer's address as
 	 *                               typed. Called from outside calculate_tax(), the filter
@@ -3941,31 +3952,42 @@ class WC_Connect_TaxJar_Integration {
 			return $taxjar_resp_tax;
 		}
 
-		$original_rate = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
-		$sent_body     = is_array( $this->override_sent_body ) ? $this->override_sent_body : $body;
+		$original_rate    = isset( $taxjar_resp_tax->rate ) ? floatval( $taxjar_resp_tax->rate ) : 0.0;
+		$lookup_sent_body = $this->override_sent_body;
+		$sent_body        = is_array( $lookup_sent_body ) ? $lookup_sent_body : $body;
 
-		// The stashed body belongs to this call only. Clear it before the filter runs, so a
-		// callback that calls this method again directly gets its own body as the fourth
-		// argument. calculate_tax() puts the outer value back once this call returns.
+		// Clear the stashed body while the filter runs, so a callback that calls this method
+		// again directly gets its own body as the fourth argument. Put it back afterwards: a
+		// subclass can call this method more than once for the same lookup.
 		$this->override_sent_body = null;
-
-		/**
-		 * Filter the tax rate TaxJar answered for a lookup.
-		 *
-		 * @since 3.7.9 The fourth argument, `$sent_body`.
-		 *
-		 * @param float|string $rate      Rate TaxJar answered.
-		 * @param object       $tax       TaxJar response tax node.
-		 * @param array        $body      Request body, with the customer's address as typed
-		 *                                in its `to_*` fields.
-		 * @param array        $sent_body Request body as sent to TaxJar. Its `to_zip`,
-		 *                                `to_city` and `to_street` can hold the address
-		 *                                TaxJar's address validation checked (a ZIP+4, a
-		 *                                corrected city or street) instead of the typed one.
-		 */
-		$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body, $sent_body ) );
+		try {
+			/**
+			 * Filter the tax rate TaxJar answered for a lookup.
+			 *
+			 * @since 3.7.9 The fourth argument, `$sent_body`.
+			 *
+			 * @param float|string $rate      Rate TaxJar answered.
+			 * @param object       $tax       TaxJar response tax node.
+			 * @param array        $body      Request body, with the customer's address as typed
+			 *                                in its `to_*` fields.
+			 * @param array        $sent_body Request body as sent to TaxJar. Its `to_zip`,
+			 *                                `to_city` and `to_street` can hold the address
+			 *                                TaxJar's address validation checked (a ZIP+4, a
+			 *                                corrected city or street) instead of the typed one.
+			 */
+			$new_tax_rate = floatval( apply_filters( 'woocommerce_services_override_tax_rate', $taxjar_resp_tax->rate ?? 0, $taxjar_resp_tax, $body, $sent_body ) );
+		} finally {
+			$this->override_sent_body = $lookup_sent_body;
+		}
 
 		if ( $new_tax_rate === $original_rate ) {
+			return $taxjar_resp_tax;
+		}
+
+		// It is the whole rate now, so a negative one would pay the customer tax.
+		if ( 0.0 > $new_tax_rate ) {
+			$this->_log( 'Ignoring a negative rate from the woocommerce_services_override_tax_rate filter: ' . $new_tax_rate );
+
 			return $taxjar_resp_tax;
 		}
 
@@ -3985,8 +4007,7 @@ class WC_Connect_TaxJar_Integration {
 						$country_taxable_amount = isset( $line_item->country_taxable_amount ) ? $line_item->country_taxable_amount : 0;
 						$taxable_amount         = isset( $line_item->taxable_amount ) ? $line_item->taxable_amount : 0;
 
-						$line_item->combined_tax_rate       = $new_tax_rate;
-						$line_item->country_tax_rate        = $new_tax_rate;
+						self::replace_answered_rates( $line_item, $new_tax_rate );
 						$line_item->country_tax_collectable = $country_taxable_amount * $new_tax_rate;
 						$line_item->tax_collectable         = $taxable_amount * $new_tax_rate;
 
@@ -3996,18 +4017,34 @@ class WC_Connect_TaxJar_Integration {
 				);
 			}
 
-			$breakdown->combined_tax_rate = $new_tax_rate;
-			$breakdown->country_tax_rate  = $new_tax_rate;
+			self::replace_answered_rates( $breakdown, $new_tax_rate );
 
 			if ( isset( $breakdown->shipping ) && is_object( $breakdown->shipping ) ) {
-				$breakdown->shipping->combined_tax_rate = $new_tax_rate;
-				$breakdown->shipping->country_tax_rate  = $new_tax_rate;
+				self::replace_answered_rates( $breakdown->shipping, $new_tax_rate );
 			}
 		}//end if
 
 		$taxjar_resp_tax->rate = $new_tax_rate;
 
 		return $taxjar_resp_tax;
+	}
+
+	/**
+	 * Put one rate in place of every rate in a part of TaxJar's answer.
+	 *
+	 * The other rates are set to 0% rather than removed, so each tax keeps its place, and
+	 * so the priority of its row (see get_answered_rates()).
+	 *
+	 * @param object $line A breakdown line, shipping, or the breakdown itself.
+	 * @param float  $rate The rate.
+	 */
+	private static function replace_answered_rates( $line, $rate ) {
+		foreach ( array_keys( self::get_answered_rates( $line ) ) as $name ) {
+			$line->$name = 0.0;
+		}
+
+		$line->combined_tax_rate = $rate;
+		$line->country_tax_rate  = $rate;
 	}
 
 	/**
@@ -4325,12 +4362,13 @@ class WC_Connect_TaxJar_Integration {
 		$typed_body               = $destination_for_tax !== $destination ? array_merge( $body, $destination->to_taxjar_body( 'to_' ) ) : $body;
 		$outer_sent_body          = $this->override_sent_body;
 		$this->override_sent_body = $body;
+		$answered_rate            = (float) ( $taxjar_response->tax->rate ?? 0 );
 		try {
 			$taxjar_taxes = $this->maybe_override_taxjar_tax( $taxjar_response->tax, $typed_body );
 		} finally {
 			$this->override_sent_body = $outer_sent_body;
 		}
-		$taxes = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options );
+		$taxes = $this->get_itemized_tax_rates( $taxes, $taxjar_taxes, $options, (float) ( $taxjar_taxes->rate ?? 0 ) !== $answered_rate );
 
 		return $taxes;
 	} // End calculate_tax().
@@ -4475,13 +4513,14 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Get itemized tax rates from TaxJar response.
 	 *
-	 * @param array  $taxes        The tax data array that will be modified and returned.
-	 * @param object $taxjar_taxes TaxJar response object.
-	 * @param array  $options      Cart data used for tax calculation.
+	 * @param array  $taxes           The tax data array that will be modified and returned.
+	 * @param object $taxjar_taxes    TaxJar response object.
+	 * @param array  $options         Cart data used for tax calculation.
+	 * @param bool   $rate_overridden Whether the rate is not the one TaxJar answered, see maybe_override_taxjar_tax().
 	 *
 	 * @return array
 	 */
-	private function get_itemized_tax_rates( $taxes, $taxjar_taxes, $options ): array {
+	private function get_itemized_tax_rates( $taxes, $taxjar_taxes, $options, $rate_overridden = false ): array {
 
 		// Normalize options and safely map to local variables.
 		$options = is_array( $options ) ? $options : array();
@@ -4594,7 +4633,7 @@ class WC_Connect_TaxJar_Integration {
 					// The row kept for a 0% rate too: its $0 shipping and fee taxes are left out
 					// (see drop_untaxed_shipping_taxes()).
 					if ( null !== $stored['row_id'] ) {
-						$this->rate_ids_written_in_request[ $stored['row_id'] ] = true;
+						$this->rate_ids_written_in_request[ $stored['row_id'] ] = ! $rate_overridden || null !== $stored['rate_id'];
 						$this->record_written_priority( $written, $tax_class, $priority, $rate_name );
 					}
 					++$priority;
@@ -4635,7 +4674,7 @@ class WC_Connect_TaxJar_Integration {
 					$rate_ids[ $priority - 1 ] = $stored['rate_id'];
 				}
 				if ( null !== $stored['row_id'] ) {
-					$this->rate_ids_written_in_request[ $stored['row_id'] ] = true;
+					$this->rate_ids_written_in_request[ $stored['row_id'] ] = ! $rate_overridden || null !== $stored['rate_id'];
 					$this->record_written_priority( $written, '', $priority, $rate_name );
 				}
 				++$priority;
@@ -5292,8 +5331,10 @@ class WC_Connect_TaxJar_Integration {
 	 * cart could put the same tax in two rows and charge it twice from the table.
 	 *
 	 * The US taxes come first, in their usual order, so the rows saved before keep their
-	 * priorities. Any other rate follows, sorted by key. The combined rate and anything
-	 * that is not a rate are left out.
+	 * priorities. Any other rate follows, sorted by key, and the country rate is last: an
+	 * overridden rate is added as one (see replace_answered_rates()), and before GST and PST
+	 * it would take the place of their rows. The combined rate and anything that is not a
+	 * rate are left out.
 	 *
 	 * @param object|array $line A breakdown line of the answer: an item or shipping.
 	 * @return array<string, mixed> Rates by TaxJar key, such as `city_tax_rate`.
@@ -5308,6 +5349,12 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		ksort( $rates, SORT_STRING );
+
+		if ( array_key_exists( 'country_tax_rate', $rates ) ) {
+			$country_rate = $rates['country_tax_rate'];
+			unset( $rates['country_tax_rate'] );
+			$rates['country_tax_rate'] = $country_rate;
+		}
 
 		// The usual US order first, with the answer's values; the other rates after them.
 		return array_replace( array_intersect_key( array_flip( self::US_RATE_ORDER ), $rates ), $rates );
@@ -12938,6 +12985,8 @@ class WC_Connect_TaxJar_Integration {
 	 * every rate it names, at 0% too. A $0 entry becomes a tax line saying the rate
 	 * applied. A rate a merchant entered keeps its entry.
 	 *
+	 * A tax under a row whose rate an overridden rate replaced is left out at any amount.
+	 *
 	 * @internal Hooked to woocommerce_calc_shipping_tax.
 	 *
 	 * @param array $taxes Shipping taxes by rate id.
@@ -12951,7 +13000,8 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		foreach ( $taxes as $rate_id => $tax ) {
-			if ( is_numeric( $tax ) && 0.0 === (float) $tax && isset( $this->rate_ids_written_in_request[ absint( $rate_id ) ] ) ) {
+			$charged = $this->rate_ids_written_in_request[ absint( $rate_id ) ] ?? null;
+			if ( false === $charged || ( $charged && is_numeric( $tax ) && 0.0 === (float) $tax ) ) {
 				unset( $taxes[ $rate_id ] );
 			}
 		}

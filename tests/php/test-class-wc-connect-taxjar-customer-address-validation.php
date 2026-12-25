@@ -924,6 +924,212 @@ class WP_Test_WC_Connect_TaxJar_Customer_Address_Validation extends WC_Unit_Test
 		$this->assertSame( '81323-9733', $calls[1][1]['to_zip'], 'the outer lookup still passes the body it sent after the nested lookup' );
 	}
 
+	/**
+	 * @testdox A subclass that calls the parent maybe_override_taxjar_tax() twice in one lookup gives the filter the body that lookup sent both times (WOOTAX-535).
+	 */
+	public function test_override_filter_second_parent_call_gets_the_sent_body() {
+		$this->use_integration_with_override(
+			function ( $tax, $body, $call_parent ) {
+				$call_parent( $tax, $body );
+				return $call_parent( $tax, $body );
+			}
+		);
+		$calls = $this->record_override_filter_calls();
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '81323', $calls[0][0]['to_zip'], 'the first call passes the ZIP as typed' );
+		$this->assertSame( '81323-9733', $calls[0][1]['to_zip'], 'the first call passes the body the lookup sent' );
+		$this->assertSame( $calls[0], $calls[1], 'the second call passes the same two bodies' );
+	}
+
+	/**
+	 * @testdox A subclass that calls the parent maybe_override_taxjar_tax() again with another body gives the filter that body as the third argument, and still the body the lookup sent as the fourth (WOOTAX-535).
+	 */
+	public function test_override_filter_second_parent_call_with_another_body_gets_the_sent_body() {
+		$other_body = array( 'to_zip' => '80202' );
+		$this->use_integration_with_override(
+			function ( $tax, $body, $call_parent ) use ( $other_body ) {
+				$call_parent( $tax, $body );
+				return $call_parent( $tax, $other_body );
+			}
+		);
+		$calls = $this->record_override_filter_calls();
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '81323-9733', $calls[0][1]['to_zip'], 'the first call passes the body the lookup sent' );
+		$this->assertSame( $other_body, $calls[1][0], 'the second call passes the body it was given' );
+		$this->assertSame( $calls[0][1], $calls[1][1], 'the second call still passes the body the lookup sent' );
+	}
+
+	/**
+	 * @testdox When an override filter callback throws and a subclass calls the parent maybe_override_taxjar_tax() again, the filter still gets the body the lookup sent (WOOTAX-535).
+	 */
+	public function test_override_filter_parent_call_after_throwing_callback_gets_the_sent_body() {
+		$this->use_integration_with_override(
+			function ( $tax, $body, $call_parent ) {
+				try {
+					return $call_parent( $tax, $body );
+				} catch ( RuntimeException $e ) {
+					return $call_parent( $tax, $body );
+				}
+			}
+		);
+		$calls = $this->record_override_filter_calls(
+			function ( $call ) {
+				if ( 1 === $call ) {
+					throw new RuntimeException( 'The callback failed.' );
+				}
+			}
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( '81323-9733', $calls[0][1]['to_zip'], 'the call that threw got the body the lookup sent' );
+		$this->assertSame( $calls[0], $calls[1], 'the call after it passes the same two bodies' );
+	}
+
+	/**
+	 * @testdox When an override filter callback throws out of a lookup, a later direct call to maybe_override_taxjar_tax() gets its own body as the fourth argument (WOOTAX-535).
+	 */
+	public function test_override_filter_direct_call_after_lookup_that_threw_gets_its_own_body() {
+		$calls = $this->record_override_filter_calls(
+			function ( $call ) {
+				if ( 1 === $call ) {
+					throw new RuntimeException( 'The callback failed.' );
+				}
+			}
+		);
+
+		$thrown = null;
+		try {
+			$this->look_up( array( 'to_zip' => '81323' ) );
+		} catch ( RuntimeException $e ) {
+			$thrown = $e->getMessage();
+		}
+		$this->assertSame( 'The callback failed.', $thrown, 'the exception leaves the lookup' );
+
+		$body = array( 'to_zip' => '80202' );
+		$this->integration->maybe_override_taxjar_tax( (object) array( 'rate' => 0.05 ), $body );
+
+		$this->assertCount( 2, $calls );
+		$this->assertSame( array( $body, $body ), $calls[1], 'the direct call does not get the body the lookup sent' );
+	}
+
+	/**
+	 * @testdox A direct call and a tax lookup run from inside an override filter callback get their own bodies, and a second parent call after them still gets the body the outer lookup sent (WOOTAX-535).
+	 */
+	public function test_override_filter_second_parent_call_after_nested_calls_gets_the_sent_body() {
+		$this->use_integration_with_override(
+			function ( $tax, $body, $call_parent ) {
+				$call_parent( $tax, $body );
+				return $call_parent( $tax, $body );
+			}
+		);
+		$calls = $this->record_override_filter_calls(
+			function ( $call ) {
+				if ( 1 !== $call ) {
+					return;
+				}
+				add_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+				$this->look_up( array( 'to_zip' => '80202' ) );
+				remove_filter( CustomerAddressValidator::ENABLED_FILTER, '__return_false' );
+				$this->integration->maybe_override_taxjar_tax( (object) array( 'rate' => 0.05 ), array( 'to_zip' => '80301' ) );
+			}
+		);
+
+		$this->look_up( array( 'to_zip' => '81323' ) );
+
+		// Each call of the overridden method runs the filter twice.
+		$this->assertSame(
+			array(
+				array( '81323', '81323-9733' ),
+				array( '80202', '80202' ),
+				array( '80202', '80202' ),
+				array( '80301', '80301' ),
+				array( '80301', '80301' ),
+				array( '81323', '81323-9733' ),
+			),
+			array_map(
+				function ( $bodies ) {
+					return array( $bodies[0]['to_zip'], $bodies[1]['to_zip'] );
+				},
+				$calls->getArrayCopy()
+			),
+			'the typed and the sent ZIP of: the outer call, the nested lookup, the nested direct call, the outer second call'
+		);
+	}
+
+	/**
+	 * Use an integration whose maybe_override_taxjar_tax() is overridden, as a subclass in
+	 * a store's own code does.
+	 *
+	 * @param callable $override Gets the tax node, the body and a callable that runs the
+	 *                           parent method; returns the tax node.
+	 */
+	private function use_integration_with_override( callable $override ) {
+		$api_client = $this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock();
+		$api_client->method( 'proxy_request' )->willReturnCallback( array( $this, 'fake_proxy' ) );
+		$logger = $this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock();
+		$tracks = $this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock();
+
+		$this->integration = new class( $api_client, $logger, 'https://example.com', $tracks ) extends WC_Connect_TaxJar_Integration {
+			/**
+			 * Runs in place of maybe_override_taxjar_tax().
+			 *
+			 * @var callable
+			 */
+			public $override;
+
+			/**
+			 * Run $override, which can call the parent method.
+			 *
+			 * @param mixed $taxjar_resp_tax TaxJar response tax node.
+			 * @param array $body            Body of the TaxJar request.
+			 * @return mixed
+			 */
+			public function maybe_override_taxjar_tax( $taxjar_resp_tax, $body ) {
+				return ( $this->override )(
+					$taxjar_resp_tax,
+					$body,
+					function ( $tax, $parent_body ) {
+						return parent::maybe_override_taxjar_tax( $tax, $parent_body );
+					}
+				);
+			}
+		};
+
+		$this->integration->override = $override;
+	}
+
+	/**
+	 * Record the typed and the sent body of each override filter call.
+	 *
+	 * @param callable|null $then Runs in the callback after a call is recorded, with the
+	 *                            number of calls so far.
+	 * @return ArrayObject List of array( $body, $sent_body ), filled as the filter runs.
+	 */
+	private function record_override_filter_calls( $then = null ) {
+		$calls = new ArrayObject();
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			function ( $rate, $tax, $body, $sent_body ) use ( $calls, $then ) {
+				$calls[] = array( $body, $sent_body );
+				if ( $then ) {
+					$then( count( $calls ) );
+				}
+				return $rate;
+			},
+			10,
+			4
+		);
+		return $calls;
+	}
+
 	// -------------------------------------------------------------------------
 	// Orders
 	// -------------------------------------------------------------------------

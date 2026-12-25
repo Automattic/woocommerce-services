@@ -10,7 +10,7 @@
 		"eslint": "eslint tasks/ client/",
 		"eslint:fix": "eslint --fix tasks/ client/",
 		"test": "npm run test-client",
-		"test-client": "TZ='UTC' jest -c=tests/client/jest.config.js",
+		"test-client": "TZ='UTC' cross-env NODE_OPTIONS=--experimental-vm-modules jest -c=tests/client/jest.config.js",
 		"test-client:watch": "npm run -s test-client -- --watch",
 		"prerelease": "npm run i18n && node tasks/i18n-download && npm run i18njson",
 		"release": "node tasks/release.js",
@@ -118,6 +118,8 @@
 		"enzyme": {
 			"cheerio": "$cheerio"
 		},
+		"domutils": "^4.1.2",
+		"parse5": "^8.1.1",
 		"request": "npm:@cypress/request@^4.0.1",
 		"glob@>=9.0.0 <=14.0.1": "^14.0.6",
 		"minimatch@>=7.0.0 <11.0.1": "^11.0.1",
