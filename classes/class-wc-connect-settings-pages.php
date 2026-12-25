@@ -80,9 +80,11 @@ if ( ! class_exists( 'WC_Connect_Settings_Pages' ) ) {
 		 * Localizes the bootstrap, enqueues the script and styles for the settings page
 		 */
 		public function output_shipping_settings_screen() {
-			// hiding the save button because the react container has its own.
+			// Hiding the save button because the React container has its own.
 			global $hide_save_button;
-			$hide_save_button = true;
+			// $hide_save_button is a WooCommerce core global (WC_Admin_Settings reads it to
+			// suppress the native Save button); it is not a plugin-owned global to prefix.
+			$hide_save_button = true; // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedVariableFound -- WC core global.
 
 			if ( WC_Connect_Jetpack::is_offline_mode() ) {
 				if ( WC_Connect_Jetpack::is_connected() ) {

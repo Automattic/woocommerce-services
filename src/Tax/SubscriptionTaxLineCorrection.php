@@ -209,13 +209,13 @@ final class SubscriptionTaxLineCorrection {
 				unset( $total[ $rate_id ], $subtotal[ $rate_id ] );
 				$entries_removed[ (int) $rate_id ][] = $item;
 				$changed_items[ $item_id ]           = true;
-			}
+			}//end foreach
 
 			$item_taxes[ $item_id ] = array(
 				'total'    => $total,
 				'subtotal' => $subtotal,
 			);
-		}
+		}//end foreach
 
 		// A lookup's tax line with no tax on any item, shipping line or fee goes.
 		$lines_removed = array();
