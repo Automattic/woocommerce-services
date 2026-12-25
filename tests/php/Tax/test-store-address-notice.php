@@ -118,6 +118,19 @@ class WP_Test_WCServices_Tax_Store_Address_Notice extends WC_Unit_Test_Case {
 		return ob_get_clean();
 	}
 
+	/**
+	 * Decode character references once, as a browser does.
+	 *
+	 * WordPress 7.2 changed how wp_kses() writes an apostrophe, from `&#039;` to `&#39;`. Decoded
+	 * text is the same on every version. Text that is escaped twice still doesn't match.
+	 *
+	 * @param string $html HTML.
+	 * @return string
+	 */
+	private function decode( $html ) {
+		return html_entity_decode( $html, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+	}
+
 	/* ──── render() ──── */
 
 	/**
@@ -142,7 +155,7 @@ class WP_Test_WCServices_Tax_Store_Address_Notice extends WC_Unit_Test_Case {
 		$html = $this->render();
 
 		$this->assertStringContainsString( 'notice-error', $html );
-		$this->assertStringContainsString( 'isn&#039;t a valid US ZIP code', $html );
+		$this->assertStringContainsString( "isn't a valid US ZIP code", $this->decode( $html ) );
 		$this->assertStringNotContainsString( 'has no ZIP code', $html );
 		$this->assertStringNotContainsString( 'notice-dismiss', $html );
 	}
@@ -156,7 +169,7 @@ class WP_Test_WCServices_Tax_Store_Address_Notice extends WC_Unit_Test_Case {
 		$html = $this->render();
 
 		$this->assertStringContainsString( 'notice-error', $html );
-		$this->assertStringContainsString( 'couldn&#039;t find your store address', $html );
+		$this->assertStringContainsString( "couldn't find your store address", $this->decode( $html ) );
 		$this->assertStringContainsString( 'notice-dismiss', $html );
 	}
 
