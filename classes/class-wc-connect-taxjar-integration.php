@@ -2689,7 +2689,9 @@ class WC_Connect_TaxJar_Integration {
 	 * WooCommerce's filter knows no street, so a pickup location at the store's country,
 	 * state, postcode and city would be looked up without one, while the order is looked up
 	 * at the store street. The comparison is as exact as in filter_order_tax_address(), so
-	 * checkout and Recalculate ask about the same address.
+	 * checkout and Recalculate ask about the same address. A pickup location without a ZIP
+	 * is replaced by the store with its city in capitals, which is the store too (see
+	 * append_base_address_to_customer_taxable_address()).
 	 *
 	 * @param Address $store           The store address, before the filter.
 	 * @param mixed   $taxable_address The filtered taxable address.
@@ -2702,6 +2704,10 @@ class WC_Connect_TaxJar_Integration {
 
 		$tuple    = $store->to_taxable_tuple();
 		$filtered = Address::from_taxable_tuple( array_values( $taxable_address ) )->to_taxable_tuple();
+
+		if ( strtoupper( $tuple[3] ) === $filtered[3] && ! $this->is_chosen_pickup_location_address( $filtered ) ) {
+			$filtered[3] = $tuple[3];
+		}
 
 		return array_slice( $tuple, 0, 4 ) === array_slice( $filtered, 0, 4 ) ? $tuple : $taxable_address;
 	}

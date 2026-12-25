@@ -726,6 +726,44 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox For a pickup location without a ZIP, or with the store's city in capitals, checkout asks at the same address as Recalculate.
+	 *
+	 * @dataProvider provide_locations_like_the_store
+	 *
+	 * @param array  $address Address saved for the location.
+	 * @param string $street  Street both ask at.
+	 */
+	public function test_location_like_the_store_is_asked_about_as_on_recalculate( array $address, $street ) {
+		$this->set_location( array_merge( self::BOULDER, $address ) );
+		$this->choose( 'pickup_location:0' );
+
+		$this->assertSame( array( $street, 'LITTLETON', '80120' ), $this->asked_at(), 'Checkout' );
+		$order          = $this->store_api_order();
+		$this->requests = array();
+		$this->clear_rates();
+		$this->admin_recalculate( $order );
+		$this->assertSame( array( $street, 'LITTLETON', '80120' ), $this->asked_at(), 'Recalculate' );
+	}
+
+	/**
+	 * Pickup locations that are looked up at the store's ZIP and city.
+	 *
+	 * @return array[]
+	 */
+	public static function provide_locations_like_the_store() {
+		return array(
+			'no ZIP'           => array( array( 'postcode' => '' ), '1 Store St' ),
+			'city in capitals' => array(
+				array(
+					'city'     => 'LITTLETON',
+					'postcode' => '80120',
+				),
+				'',
+			),
+		);
+	}
+
+	/**
 	 * @testdox A street another callback adds to a pickup location in the store's town is kept.
 	 */
 	public function test_street_from_another_callback_is_kept() {
