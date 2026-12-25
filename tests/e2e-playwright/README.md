@@ -14,7 +14,7 @@ repository root.
 | --- | --- |
 | `smoke.spec.ts` | wp-admin and the tax settings screen load with no fatal PHP error; the plugin is active. |
 | `settings.spec.ts` | Automated taxes turn off and on through the tax settings screen, and the core tax options they manage are locked while on. |
-| `tax.spec.ts` | With automated taxes on, the cart shows the TaxJar rates; the request sent to TaxJar has the store as the origin and the customer as the destination; a classic checkout places an order whose total includes the tax. |
+| `tax.spec.ts` | With automated taxes on, the cart shows the TaxJar rates; the request sent to TaxJar has the store as the origin and the customer as the destination; a classic checkout places an order whose total includes the tax; an unpaid order keeps its tax when a fee is added and deleted on the order screen with no saved rates. |
 | `pickup-location.spec.ts` | On the Checkout block, an order picked up at a pickup location in another town is taxed there, a delivery is taxed at the customer, and Recalculate keeps both. |
 
 ## How TaxJar is stubbed
@@ -48,9 +48,10 @@ requests loads the stub too, from the pull request's commit, and arms it by call
 Renaming the stub's file or that function breaks the preview.
 
 While armed, the stub records every tax rate row inserted, and `/reset` and
-`/disarm` delete those rows. That tracking goes by row ID only: a rate you add by
-hand while the stub is armed is deleted too, and an existing row the plugin
-updates in place is not tracked, so it keeps the stub's rate.
+`/disarm` delete those rows, and any row whose name starts with `E2E COUNTY`. The
+tracking goes by row ID only: a rate you add by hand while the stub is armed is
+deleted too, and an existing row the plugin updates in place is not tracked, so it
+keeps the stub's rate unless it has that name.
 
 ## What a run changes on the store
 

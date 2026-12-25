@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { expectNoPhpErrors } from '../utils/php-errors';
 import { enableAutomatedTaxes } from '../utils/automated-taxes';
 import { getOrder } from '../utils/orders';
@@ -24,6 +24,7 @@ const STATE_TAX = ( PRODUCT_PRICE * 0.0625 ).toFixed( 2 ); // 6.25
 const CITY_TAX = ( PRODUCT_PRICE * 0.02 ).toFixed( 2 ); // 2.00
 const TOTAL_TAX = ( PRODUCT_PRICE * 0.0825 ).toFixed( 2 ); // 8.25
 const ORDER_TOTAL = ( PRODUCT_PRICE * 1.0825 ).toFixed( 2 ); // 108.25
+const FEE_ORDER_TOTAL = ( ( PRODUCT_PRICE + 20 ) * 1.0825 ).toFixed( 2 ); // 129.90
 
 let productId: number;
 let cartPageId: number;
@@ -42,6 +43,57 @@ const taxRowAmounts = async ( page: Page, scope: string ) => {
 const addProductToCart = async ( page: Page ) => {
 	await page.goto( `?add-to-cart=${ productId }` );
 	await expectNoPhpErrors( page );
+};
+
+// Buy the product with the classic checkout and return the order's id. It is paid by
+// check, so it is on hold and not paid.
+const placeOrder = async ( page: Page ) => {
+	await addProductToCart( page );
+	await page.goto( `?page_id=${ checkoutPageId }` );
+	await expectNoPhpErrors( page );
+
+	const review = page.locator( '#order_review' );
+	await expect( review.locator( '.order-total' ) ).toContainText(
+		ORDER_TOTAL
+	);
+
+	// The billing fields are prefilled from the admin's customer record
+	// (provisioning.ts). Wait out the update_order_review overlay so the
+	// click lands on a form that is ready to submit.
+	await page.locator( '#payment_method_cheque' ).check();
+	await expect( page.locator( '.blockUI.blockOverlay' ) ).toHaveCount( 0 );
+	await page.locator( '#place_order' ).click();
+
+	// order-received is an endpoint of the store's own checkout page:
+	// /checkout/order-received/<id>/ under pretty permalinks, and
+	// ?page_id=<id>&order-received=<id> under plain ones.
+	await page.waitForURL( /order-received[=/]\d+/, {
+		timeout: 60_000,
+		waitUntil: 'commit',
+	} );
+	const orderId = Number(
+		/order-received[=/](\d+)/.exec( page.url() )?.[ 1 ]
+	);
+	expect( orderId ).toBeGreaterThan( 0 );
+
+	return orderId;
+};
+
+// Click a button of the order screen that answers over AJAX, and wait until the
+// order items box is reloaded.
+const clickOrderButton = async (
+	page: Page,
+	action: string,
+	button: Locator
+) => {
+	const answered = page.waitForResponse( ( response ) =>
+		( response.request().postData() ?? '' ).includes( `action=${ action }` )
+	);
+	await button.click();
+	expect( ( await answered ).ok() ).toBe( true );
+	await expect(
+		page.locator( '#woocommerce-order-items .blockUI' )
+	).toHaveCount( 0 );
 };
 
 test.describe( 'WooCommerce Tax automated taxes', () => {
@@ -134,33 +186,7 @@ test.describe( 'WooCommerce Tax automated taxes', () => {
 	} );
 
 	test( 'places an order whose total includes the tax', async ( { page } ) => {
-		await addProductToCart( page );
-		await page.goto( `?page_id=${ checkoutPageId }` );
-		await expectNoPhpErrors( page );
-
-		const review = page.locator( '#order_review' );
-		await expect( review.locator( '.order-total' ) ).toContainText(
-			ORDER_TOTAL
-		);
-
-		// The billing fields are prefilled from the admin's customer record
-		// (provisioning.ts). Wait out the update_order_review overlay so the
-		// click lands on a form that is ready to submit.
-		await page.locator( '#payment_method_cheque' ).check();
-		await expect( page.locator( '.blockUI.blockOverlay' ) ).toHaveCount( 0 );
-		await page.locator( '#place_order' ).click();
-
-		// order-received is an endpoint of the store's own checkout page:
-		// /checkout/order-received/<id>/ under pretty permalinks, and
-		// ?page_id=<id>&order-received=<id> under plain ones.
-		await page.waitForURL( /order-received[=/]\d+/, {
-			timeout: 60_000,
-			waitUntil: 'commit',
-		} );
-		const orderId = Number(
-			/order-received[=/](\d+)/.exec( page.url() )?.[ 1 ]
-		);
-		expect( orderId ).toBeGreaterThan( 0 );
+		const orderId = await placeOrder( page );
 
 		const order = await getOrder( page, orderId );
 		expect( order.total ).toBe( ORDER_TOTAL );
@@ -181,5 +207,52 @@ test.describe( 'WooCommerce Tax automated taxes', () => {
 			),
 			'no taxjar/v2/taxes request was recorded during this test'
 		).toBe( true );
+	} );
+
+	test( 'keeps the tax of an unpaid order when a fee is added and deleted with no saved rates', async ( {
+		page,
+	} ) => {
+		const orderId = await placeOrder( page );
+		// Deletes the saved rate rows. WooCommerce taxes these edits from them.
+		await resetStub( page );
+
+		await page.goto(
+			`wp-admin/admin.php?page=wc-orders&action=edit&id=${ orderId }`
+		);
+		await expectNoPhpErrors( page );
+		const items = page.locator( '#woocommerce-order-items' );
+		const notCalculated = items.locator( '.wc-connect-tax-not-calculated' );
+		await expect( notCalculated ).toHaveCount( 0 );
+
+		// The fee's amount is asked in a prompt, and the deletion is confirmed.
+		page.on( 'dialog', ( dialog ) =>
+			dialog.type() === 'prompt' ? dialog.accept( '20' ) : dialog.accept()
+		);
+		await items.locator( 'button.add-line-item' ).click();
+		await clickOrderButton(
+			page,
+			'woocommerce_add_order_fee',
+			items.locator( 'button.add-order-fee' )
+		);
+		await expect( items.locator( '.wc-order-totals' ).first() ).toContainText(
+			FEE_ORDER_TOTAL
+		);
+		await expect( notCalculated ).toHaveCount( 1 );
+
+		const fee = items.locator( 'tr.fee' );
+		await fee.hover();
+		await clickOrderButton(
+			page,
+			'woocommerce_remove_order_item',
+			fee.locator( 'a.delete-order-item' )
+		);
+		await expect( fee ).toHaveCount( 0 );
+
+		const order = await getOrder( page, orderId );
+		expect( order.total ).toBe( ORDER_TOTAL );
+		expect( order.total_tax ).toBe( TOTAL_TAX );
+
+		// Neither edit asked TaxJar: the order's recorded rates were used.
+		expect( ( await getStubStatus( page ) ).requests ).toHaveLength( 0 );
 	} );
 } );
