@@ -12535,8 +12535,14 @@ class WC_Connect_TaxJar_Integration {
 				return $this->is_sendable_store_tax_address() ? false : self::ORDER_TAX_LOOKUP_BAD_STORE_ADDRESS;
 			}
 
+			// TaxJar can answer rates for shipping to a group sent without any. They belong
+			// to another address than the one shipping is taxed at.
+			if ( $type !== $default_type ) {
+				unset( $taxes['rate_ids']['shipping'] );
+			}
+
 			// Keys are canonical line item ids, unique across groups, plus 'shipping',
-			// which only the default group sends.
+			// which only the default group keeps.
 			$result['rate_ids']       += $taxes['rate_ids'];
 			$result['response_lines'] += $taxes['line_items'];
 
@@ -12710,7 +12716,9 @@ class WC_Connect_TaxJar_Integration {
 			}
 		}//end foreach
 
-		// As at checkout and on Recalculate, an answer without rates leaves shipping untaxed.
+		// As at checkout and on Recalculate, a shipping answer without rates leaves shipping
+		// untaxed. An order with only shipping does not get here with one: the lookup then has
+		// no rates at all, and the tax from the rate table was kept above.
 		if ( is_array( $lookup['shipping_answer'] ) ) {
 			$shipping_rates = $lookup['shipping_answer']['rates'];
 		} else {
