@@ -3,6 +3,7 @@
 module.exports = {
 	moduleNameMapper: {
 		'^config$': '<rootDir>/client/calypso-stubs/config.js',
+		'^domutils$': '<rootDir>/tests/client/domutils-shim.js',
 		"^wcs-client/(.*)$": "<rootDir>/client/$1"
 	},
 	transform: {
