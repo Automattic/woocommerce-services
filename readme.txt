@@ -94,6 +94,7 @@ This plugin relies on the following external services:
 * Fix   - Only reuse a shipping service the same carrier offers for the current package, and clear the old error when retrying a label purchase.
 * Fix   - Charge the rate the woocommerce_services_override_tax_rate filter returns in place of the tax service's rates, not on top of them, the same at checkout, on Recalculate and through the REST API.
 * Fix   - Stop an order placed while the tax service does not answer from paying an address's tax twice after an update to 3.7.8, where an older version saved the address's rates under other names.
+* Fix   - Keep a tax rate whose Shipping box is unticked off the shipping of orders created or edited through the REST API, as at checkout.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 
 = 3.7.8 - 2026-12-10 =
