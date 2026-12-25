@@ -15,6 +15,7 @@ repository root.
 | `smoke.spec.ts` | wp-admin and the tax settings screen load with no fatal PHP error; the plugin is active. |
 | `settings.spec.ts` | Automated taxes turn off and on through the tax settings screen, and the core tax options they manage are locked while on. |
 | `tax.spec.ts` | With automated taxes on, the cart shows the TaxJar rates; the request sent to TaxJar has the store as the origin and the customer as the destination; a classic checkout places an order whose total includes the tax; an unpaid order keeps its tax when a fee is added and deleted on the order screen with no saved rates. |
+| `pickup-location.spec.ts` | On the Checkout block, an order picked up at a pickup location in another town is taxed there, a delivery is taxed at the customer, and Recalculate keeps both. |
 
 ## How TaxJar is stubbed
 

@@ -62,6 +62,8 @@ and persisted site state do not change. Multisite merchant flows were not tested
 | i18n-calypso → moment-timezone 0.5.48+ | Patch its vulnerable pin within 0.5.x; leave @wordpress/date on its declared range and retain the build's 2000–2040 data window. |
 | glob 14 / minimatch 11 | Jest, coverage tools and the CTRF reporter constrain older vulnerable majors; preserve their sync/async matching APIs. |
 | uuid 11 | WordPress components uses only the supported named `v4()` API for notice IDs. |
+| domutils 4 | Cheerio and SVGO bring vulnerable 3.x. `tests/client/domutils-shim.js` restores, for Jest, the `domhandler` helpers that 4.x stopped re-exporting and Cheerio's selectors need. |
+| parse5 8 | jsdom 26 and Cheerio bring vulnerable 7.x. |
 
 The build declares moment-timezone 0.5.x directly to satisfy the timezone-data
 plugin's peer dependency with legacy peer installation enabled.
@@ -82,6 +84,8 @@ for removed webpack 4/Puppeteer 13 dependencies have been removed.
 - The legacy suite explicitly loads the Babel runtime required by its precompiled
   environment. CI installs Chrome system dependencies with root privileges while
   retaining the runner user's browser cache.
+- The client tests run with `--experimental-vm-modules`, because domutils 4 and
+  parse5 8 are ESM-only. This needs Node 24.9 or later; `.nvmrc` has 24.21.0.
 - Development server returns the bundle for a local request and HTTP 403 for an
   unrecognized Host header.
 - Playwright package typecheck and audit. The fast-uri update overlaps Dependabot
