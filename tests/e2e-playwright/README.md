@@ -47,9 +47,10 @@ requests loads the stub too, from the pull request's commit, and arms it by call
 Renaming the stub's file or that function breaks the preview.
 
 While armed, the stub records every tax rate row inserted, and `/reset` and
-`/disarm` delete those rows. That tracking goes by row ID only: a rate you add by
-hand while the stub is armed is deleted too, and an existing row the plugin
-updates in place is not tracked, so it keeps the stub's rate.
+`/disarm` delete those rows, and any row whose name starts with `E2E COUNTY`. The
+tracking goes by row ID only: a rate you add by hand while the stub is armed is
+deleted too, and an existing row the plugin updates in place is not tracked, so it
+keeps the stub's rate unless it has that name.
 
 ## What a run changes on the store
 
