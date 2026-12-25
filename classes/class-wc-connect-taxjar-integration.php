@@ -2679,10 +2679,39 @@ class WC_Connect_TaxJar_Integration {
 		$taxable_address = apply_filters( 'woocommerce_customer_taxable_address', $address->to_taxable_tuple(), $customer ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core filter.
 
 		if ( 'base' === $tax_based_on ) {
-			return $taxable_address;
+			return $this->add_store_street_to_store_location( $address, $taxable_address );
 		}
 
 		return $this->add_store_street_to_base_location_estimate( $address, $taxable_address );
+	}
+
+	/**
+	 * Add the store street when the filter returned the store's own location without one.
+	 *
+	 * WooCommerce's filter knows no street, so a pickup location at the store's country,
+	 * state, postcode and city would be looked up without one, while the order is looked up
+	 * at the store street. The comparison is as exact as in filter_order_tax_address(), so
+	 * checkout and Recalculate ask about the same address. A pickup location without a ZIP
+	 * is replaced by the store with its city in capitals, which is the store too (see
+	 * append_base_address_to_customer_taxable_address()).
+	 *
+	 * @param Address $store           The store address, before the filter.
+	 * @param mixed   $taxable_address The filtered taxable address.
+	 * @return mixed The store address in that case, else the filtered address.
+	 */
+	private function add_store_street_to_store_location( Address $store, $taxable_address ) {
+		if ( ! is_array( $taxable_address ) || 4 !== count( $taxable_address ) ) {
+			return $taxable_address;
+		}
+
+		$tuple    = $store->to_taxable_tuple();
+		$filtered = Address::from_taxable_tuple( array_values( $taxable_address ) )->to_taxable_tuple();
+
+		if ( strtoupper( $tuple[3] ) === $filtered[3] && ! $this->is_chosen_pickup_location_address( $filtered ) ) {
+			$filtered[3] = $tuple[3];
+		}
+
+		return array_slice( $tuple, 0, 4 ) === array_slice( $filtered, 0, 4 ) ? $tuple : $taxable_address;
 	}
 
 	/**
@@ -3549,6 +3578,16 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
+		// WooCommerce before 11.5 taxes a Block checkout pickup cost that is set to "Not taxable".
+		// Remove this when 11.5 is the minimum version. See https://github.com/woocommerce/woocommerce/pull/69727.
+		if ( 'pickup_location' === $item->get_method_id() ) {
+			$pickup_settings = get_option( 'woocommerce_pickup_location_settings', array() );
+			if ( 'none' === ( $pickup_settings['tax_status'] ?? '' ) ) {
+				$item->set_taxes( false );
+				return;
+			}
+		}
+
 		$order_id = (int) $item->get_order_id();
 		$item_id  = (int) $item->get_id();
 		$answer   = $this->admin_recalculation_shipping_answers[ $order_id ][ $item_id ] ?? null;
@@ -3794,6 +3833,9 @@ class WC_Connect_TaxJar_Integration {
 	 * store has a street address configured, and dropped the street slot from the
 	 * plugin's own pipeline whenever the street was empty.
 	 *
+	 * The address of the chosen Checkout block pickup location is kept: WooCommerce puts it
+	 * in the tuple before this runs. See is_chosen_pickup_location_address().
+	 *
 	 * @param array $address Positional taxable-address tuple, four or five elements.
 	 * @return array The tuple with the base address substituted for local pickup,
 	 *               its length clamped to four or five elements to match the input.
@@ -3824,7 +3866,7 @@ class WC_Connect_TaxJar_Integration {
 				$tax_based_on = 'base';
 		}
 
-		if ( 'base' == $tax_based_on ) {
+		if ( 'base' == $tax_based_on && ! $this->is_chosen_pickup_location_address( $address ) ) {
 			$store_settings = $this->get_store_settings();
 			$postcode       = $store_settings['postcode'];
 			$city           = strtoupper( $store_settings['city'] );
@@ -3841,6 +3883,41 @@ class WC_Connect_TaxJar_Integration {
 		 * consumer of this filter reads.
 		 */
 		return array_slice( $tuple, 0, max( 4, $tuple_length ) );
+	}
+
+	/**
+	 * Whether an address is the one of the Checkout block pickup location the shopper chose.
+	 *
+	 * WooCommerce taxes the cart there when `pickup_location:N` is chosen for the first
+	 * package. The address itself is compared, so a location that was deleted or has no full
+	 * address, and a store where WooCommerce's callback is removed, get false.
+	 *
+	 * @param array $address Positional taxable-address tuple, four or five elements.
+	 * @return bool
+	 */
+	private function is_chosen_pickup_location_address( $address ) {
+		// WooCommerce 11.2.2 and later leave out methods that are not listed for the cart.
+		$method_ids = function_exists( 'wc_get_chosen_shipping_method_ids' ) ? wc_get_chosen_shipping_method_ids() : array();
+		if ( 'pickup_location' !== reset( $method_ids ) ) {
+			return false;
+		}
+
+		$chosen_methods = WC()->session->get( 'chosen_shipping_methods', array() );
+		$chosen_method  = is_array( $chosen_methods ) ? reset( $chosen_methods ) : '';
+		if ( ! is_string( $chosen_method ) || 0 !== strpos( $chosen_method, 'pickup_location:' ) ) {
+			return false;
+		}
+
+		$index     = explode( ':', $chosen_method )[1];
+		$locations = get_option( 'pickup_location_pickup_locations', array() );
+		$location  = $locations[ $index ]['address'] ?? null;
+		if ( ! is_array( $location ) || empty( $location['country'] ) || empty( $location['postcode'] ) || empty( $location['city'] ) ) {
+			return false;
+		}
+
+		$pickup = Address::from_taxable_tuple( array( $location['country'], $location['state'] ?? '', $location['postcode'], $location['city'] ) );
+
+		return Address::from_taxable_tuple( $address )->jurisdiction_key() === $pickup->jurisdiction_key();
 	}
 
 	/**
