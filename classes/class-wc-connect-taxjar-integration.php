@@ -3570,6 +3570,16 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
+		// WooCommerce before 11.5 taxes a Block checkout pickup cost that is set to "Not taxable".
+		// Remove this when 11.5 is the minimum version. See https://github.com/woocommerce/woocommerce/pull/69727.
+		if ( 'pickup_location' === $item->get_method_id() ) {
+			$pickup_settings = get_option( 'woocommerce_pickup_location_settings', array() );
+			if ( 'none' === ( $pickup_settings['tax_status'] ?? '' ) ) {
+				$item->set_taxes( false );
+				return;
+			}
+		}
+
 		$order_id = (int) $item->get_order_id();
 		$item_id  = (int) $item->get_id();
 		$answer   = $this->admin_recalculation_shipping_answers[ $order_id ][ $item_id ] ?? null;

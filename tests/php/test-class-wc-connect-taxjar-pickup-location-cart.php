@@ -469,6 +469,21 @@ class WP_Test_WC_Connect_TaxJar_Pickup_Location_Cart extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A pickup cost set to "Not taxable" gets no tax in the cart, the order and Recalculate, where shipping is taxed.
+	 */
+	public function test_not_taxable_pickup_cost_is_not_taxed_on_the_order() {
+		$this->shipping_taxed = true;
+		$settings             = get_option( 'woocommerce_pickup_location_settings' );
+		update_option( 'woocommerce_pickup_location_settings', array_merge( $settings, array( 'tax_status' => 'none' ) ) );
+		$this->choose( 'pickup_location:0' );
+
+		$this->assertEqualsWithDelta( 0.0, (float) WC()->cart->get_shipping_tax(), 0.001, 'cart' );
+		$order = $this->store_api_order();
+		$this->assert_order_tax( $order, 1.72, 0.0, 'placed' );
+		$this->assert_order_tax( $this->admin_recalculate( $order ), 1.72, 0.0, 'recalculated' );
+	}
+
+	/**
 	 * @testdox When TaxJar does not answer, the cart uses the pickup location's saved rate.
 	 */
 	public function test_failed_lookup_uses_the_saved_rate_of_the_pickup_location() {
