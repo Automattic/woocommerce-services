@@ -11588,21 +11588,21 @@ class WC_Connect_TaxJar_Integration {
 			&& ! isset( $moved['tax_class'] )
 			&& ! isset( $moved['tax_status'] )
 			&& ! in_array( (int) $item->get_id(), $edits['added'], true )
-			&& ( null === $edits['address'] || $this->order_is_taxed_at( $order, $edits['address'], 4 ) );
+			&& ( null === $edits['address'] || $this->order_is_taxed_at( $order, $edits['address'] ) );
 	}
 
 	/**
-	 * Whether an order is taxed at an address now.
+	 * Whether an order is taxed at an address now. Another street, letter case or space
+	 * around it is the same one, see is_same_tax_location().
 	 *
 	 * @param WC_Order $order   The order, with the changes of this request.
 	 * @param string[] $address A taxable address tuple, see TAX_BASE_EDITS_META_KEY.
-	 * @param int|null $length  Optional: how many parts of it to compare. All by default.
 	 * @return bool
 	 */
-	private function order_is_taxed_at( WC_Order $order, array $address, $length = null ) {
+	private function order_is_taxed_at( WC_Order $order, array $address ) {
 		$now = $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $this->get_order_tax_location_type( $order ) ), $order );
 
-		return array_slice( array_map( 'strval', array_values( $now->to_taxable_tuple() ) ), 0, $length ) === array_slice( $address, 0, $length );
+		return self::is_same_tax_location( $now, Address::from_taxable_tuple( $address ) );
 	}
 
 	/**

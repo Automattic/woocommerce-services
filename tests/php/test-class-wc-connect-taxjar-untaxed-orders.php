@@ -8259,21 +8259,43 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox Another street alone does not tax the lines answered with no tax.
+	 * Address changes, and the tax they add to an order answered with no tax.
+	 *
+	 * @return array
 	 */
-	public function test_new_street_alone_keeps_an_order_answered_with_no_tax_at_no_tax() {
-		$order   = $this->order_answered_with_no_tax();
-		$address = array_merge( self::address(), array( 'address_1' => '99 Other Street' ) );
-		$order   = $this->rest_update_later(
-			$order,
-			array(
-				'billing'  => $address,
-				'shipping' => $address,
-			)
+	public function provide_address_changes() {
+		return array(
+			'street'            => array( array( 'address_1' => '99 Other Street' ), 0.0 ),
+			'city, letter case' => array( array( 'city' => 'DENVER' ), 0.0 ),
+			'city, spaces'      => array( array( 'city' => ' Denver ' ), 0.0 ),
+			'ZIP code, a space' => array( array( 'postcode' => '80 202' ), 0.0 ),
+			// WooCommerce's rate table reads a ZIP+4 as another code.
+			'ZIP+4 of the ZIP'  => array( array( 'postcode' => '80202-1234' ), 5.33 ),
+			'another city'      => array( array( 'city' => 'Boulder' ), 5.33 ),
 		);
-		$this->assert_tax_and_total( 0.0, 60.0, $order );
+	}
 
-		$order = $this->rest_update_later( $order, self::first_line_at( $order, '60.00' ) );
-		$this->assert_tax_and_total( 5.33, 75.33, $order );
+	/**
+	 * @testdox Only another country, state, ZIP code or city taxes the lines answered with no tax, also beside a taxed item.
+	 *
+	 * @dataProvider provide_address_changes
+	 *
+	 * @param array $change The address fields changed.
+	 * @param float $tax    The tax it adds.
+	 */
+	public function test_new_address_of_an_order_answered_with_no_tax_is_another_location( array $change, $tax ) {
+		$address = array_merge( self::address(), $change );
+		$body    = array(
+			'billing'  => $address,
+			'shipping' => $address,
+		);
+
+		$order = $this->rest_update_later( $this->order_answered_with_no_tax( '' ), $body );
+		$this->assert_tax_and_total( $tax, 60 + $tax, $order );
+
+		$items = array( 'line_items' => array( self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) ) ) );
+		$order = $this->rest_update_later( $this->order_answered_with_no_tax( '' ), $items );
+		$order = $this->rest_update_later( $order, $body );
+		$this->assert_tax_and_total( 13.31 + $tax, 223.31 + $tax, $order );
 	}
 }
