@@ -4942,9 +4942,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A failed lookup for an item added to an order TaxJar taxed none of keeps the order at no tax, and says so.
+	 * @testdox A failed lookup for an item added to an order TaxJar taxed none of taxes that item at the saved rates, and says so.
 	 */
-	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_keeps_no_tax() {
+	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_uses_saved_rates() {
 		$fixture = $this->rest_create_exempt_without_shipping();
 		// A merchant's Colorado row, so WooCommerce's own calculation would add tax.
 		WC_Tax::_insert_tax_rate(
@@ -4975,7 +4975,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		);
 
 		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		// Boulder 8% and the merchant's 6% on the $100 item.
+		$this->assert_order_tax( $order, 14.00, 0.0, 144.00 );
 		$notes = $this->tax_notes( $order );
 		$this->assertCount( 1, $notes );
 		$this->assertStringStartsWith( 'Tax could not be calculated', $notes[0], 'The saved rate applied, so not the untaxed order note' );
@@ -4985,8 +4986,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	/**
 	 * @testdox An item added to an order TaxJar taxed none of, with no answer and no saved rates: no tax, the untaxed order note and a place in the notice.
 	 *
-	 * The order stays at no tax, as above. With no saved rate for the address it would
-	 * have no tax anyway, so it gets the note and the admin notice place of an order that
+	 * With no saved rate for the address the added item gets no tax either, so the order gets the note and the admin notice place of an order that
 	 * got no tax because the tax service did not answer, not the general failed lookup note.
 	 */
 	public function test_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_without_saved_rates_is_told() {
@@ -5021,8 +5021,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 
 	/**
 	 * An order TaxJar taxed none of, with a merchant's Colorado row, to which a $100
-	 * taxable item was added while the tax service did not answer: it stays at no tax.
-	 * The tax service answers again afterwards.
+	 * taxable item was added while the tax service did not answer: the item has
+	 * the saved rates' $14 tax. The tax service answers again afterwards.
 	 *
 	 * @return array{order: WC_Order, a: int, b: int, added: int}
 	 */
@@ -5057,7 +5057,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		);
 
 		$this->assertCount( 1, $this->requests, 'TaxJar is asked' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 130.00 );
+		// Boulder 8% and the merchant's 6% on the $100 item.
+		$this->assert_order_tax( $order, 14.00, 0.0, 144.00 );
 
 		$this->taxjar_down = false;
 		$this->requests    = array();
@@ -5100,7 +5101,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox On an order that is not locked, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the $0 tax.
+	 * @testdox On an order that is not locked, the next edit that changes its tax asks TaxJar again after a lookup the tax service did not answer, instead of keeping the saved rates' tax.
 	 */
 	public function test_edit_after_a_failed_lookup_for_an_item_added_to_an_order_taxjar_taxed_none_of_asks_again() {
 		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -5122,7 +5123,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox While the tax service still does not answer, each edit that changes the tax of an order that is not locked asks once, and the order stays at no tax until it answers.
+	 * @testdox While the tax service still does not answer, each edit that changes the tax of an order that is not locked asks once, and the saved rates tax the added item until it answers.
 	 */
 	public function test_edit_while_the_tax_service_still_does_not_answer_asks_once_per_edit() {
 		$fixture           = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -5131,7 +5132,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
 
 		$this->assertCount( 1, $this->requests, 'TaxJar is asked again' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assert_order_tax( $order, 28.00, 0.0, 258.00 );
 		$this->assertStringStartsWith( 'Tax could not be calculated', $this->tax_notes( $order )[0] );
 
 		$this->taxjar_down = false;
@@ -5187,7 +5188,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * @testdox A paid (locked) order keeps the no tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
+	 * @testdox A paid (locked) order keeps the tax it was charged after a lookup the tax service did not answer: an edit or Recalculate does not ask TaxJar.
 	 */
 	public function test_paid_order_after_a_failed_lookup_is_not_looked_up_again() {
 		$fixture = $this->add_an_item_while_the_tax_service_does_not_answer();
@@ -5198,13 +5199,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Address_Lookup extends WC_Unit_Test_Case {
 		$order = $this->rest_set_quantity( $fixture['order'], $fixture['added'], 2, 100 );
 
 		$this->assertCount( 0, $this->requests, 'An edit does not ask TaxJar' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assert_order_tax( $order, 14.00, 0.0, 244.00 );
 		$this->assertCount( 1, $this->locked_order_notes( $order ), 'The locked order note' );
 
 		$order = $this->admin_recalculate( $order );
 
 		$this->assertCount( 0, $this->requests, 'Recalculate does not ask TaxJar' );
-		$this->assert_order_tax( $order, 0.0, 0.0, 230.00 );
+		$this->assert_order_tax( $order, 14.00, 0.0, 244.00 );
 	}
 
 	/**
