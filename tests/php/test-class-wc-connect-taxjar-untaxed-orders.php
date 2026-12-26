@@ -3514,24 +3514,57 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * Pay for an order through the Store API (POST /wc/store/v1/checkout/<id>), with the
 	 * cheque gateway, as a guest with the order's key.
 	 *
-	 * @param WC_Order $order The order.
+	 * @param WC_Order $order      The order.
+	 * @param string   $route_base The route of the payment, without the order's id.
 	 * @return WP_REST_Response
 	 */
-	private function pay_through_store_api( WC_Order $order ) {
-		update_option(
-			'woocommerce_cheque_settings',
-			array(
-				'enabled' => 'yes',
-				'title'   => 'Check payments',
-			)
-		);
-		WC()->payment_gateways()->init();
-		add_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+	private function pay_through_store_api( WC_Order $order, $route_base = '/wc/store/v1/checkout/' ) {
+		return $this->send_store_api_request( $route_base . $order->get_id(), $this->store_api_payment_body( $order ) );
+	}
 
-		$route = '/wc/store/v1/checkout/' . $order->get_id();
-		// What WordPress sets for a REST request, which rest_get_server()->dispatch() does not.
-		$GLOBALS['wp']->query_vars['rest_route'] = $route;
+	/**
+	 * Pay for orders with one batch request (POST /wc/store/v1/batch), as
+	 * pay_through_store_api() does for one order.
+	 *
+	 * @param WC_Order[] $orders      The orders, one payment each.
+	 * @param string     $route_base  The route of each payment, without the order's id.
+	 * @param string     $batch_route The route of the batch request.
+	 * @return array[] Status and body of each payment's response.
+	 */
+	private function pay_through_store_api_batch( array $orders, $route_base = '/wc/store/v1/checkout/', $batch_route = '/wc/store/v1/batch' ) {
+		$requests = array();
+		foreach ( $orders as $order ) {
+			$requests[] = array(
+				'method' => 'POST',
+				'path'   => $route_base . $order->get_id() . '?key=' . $order->get_order_key(),
+				'body'   => $this->store_api_payment_body( $order ),
+			);
+		}
 
+		return $this->send_store_api_batch( $requests, $batch_route );
+	}
+
+	/**
+	 * Send a batch request to the Store API.
+	 *
+	 * @param array[] $requests    The requests in it.
+	 * @param string  $batch_route The route of the batch request.
+	 * @return array[] Status and body of each response.
+	 */
+	private function send_store_api_batch( array $requests, $batch_route = '/wc/store/v1/batch' ) {
+		$response = $this->send_store_api_request( $batch_route, array( 'requests' => $requests ) );
+		$this->assertSame( 207, $response->get_status(), 'Batch: ' . wp_json_encode( $response->get_data() ) );
+
+		return $response->get_data()['responses'];
+	}
+
+	/**
+	 * The body of a Store API request that pays for an order with the cheque gateway.
+	 *
+	 * @param WC_Order $order The order.
+	 * @return array
+	 */
+	private function store_api_payment_body( WC_Order $order ) {
 		$address = array_merge(
 			self::address(),
 			array(
@@ -3542,19 +3575,39 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		);
 		unset( $address['email'] );
 
-		$request = new WP_REST_Request( 'POST', $route );
-		$request->set_header( 'Content-Type', 'application/json' );
-		$request->set_body(
-			wp_json_encode(
-				array(
-					'key'              => $order->get_order_key(),
-					'billing_email'    => $order->get_billing_email(),
-					'billing_address'  => array_merge( $address, array( 'email' => $order->get_billing_email() ) ),
-					'shipping_address' => $address,
-					'payment_method'   => 'cheque',
-				)
+		return array(
+			'key'              => $order->get_order_key(),
+			'billing_email'    => $order->get_billing_email(),
+			'billing_address'  => array_merge( $address, array( 'email' => $order->get_billing_email() ) ),
+			'shipping_address' => $address,
+			'payment_method'   => 'cheque',
+		);
+	}
+
+	/**
+	 * Send a POST request to the Store API, with the cheque gateway on.
+	 *
+	 * @param string $route The route.
+	 * @param array  $body  The body.
+	 * @return WP_REST_Response
+	 */
+	private function send_store_api_request( $route, array $body ) {
+		update_option(
+			'woocommerce_cheque_settings',
+			array(
+				'enabled' => 'yes',
+				'title'   => 'Check payments',
 			)
 		);
+		WC()->payment_gateways()->init();
+		add_filter( 'woocommerce_store_api_disable_nonce_check', '__return_true' );
+
+		// What WordPress sets for a REST request, which rest_get_server()->dispatch() does not.
+		$GLOBALS['wp']->query_vars['rest_route'] = $route;
+
+		$request = new WP_REST_Request( 'POST', $route );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( wp_json_encode( $body ) );
 
 		try {
 			return rest_get_server()->dispatch( $request );
@@ -3614,6 +3667,299 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			}
 		);
 		$this->assertCount( 1, $payment_notes, 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+	}
+
+	/**
+	 * @testdox A payment sent in a Store API batch request asks TaxJar first, as the same payment sent on its own does (WOOTAX-528): a new total stops the payment once, then it goes through.
+	 *
+	 * @dataProvider provide_store_api_payment_routes
+	 *
+	 * @param string $route_base  The route of the payment, without the order's id.
+	 * @param string $batch_route The route of the batch request.
+	 */
+	public function test_batched_store_api_payment_asks_the_tax_service_and_stops_once_for_a_new_total( $route_base, $batch_route ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$payment = $this->pay_through_store_api_batch( array( $order ), $route_base, $batch_route )[0];
+
+		$this->assertSame( 409, $payment['status'], 'Stopped: ' . wp_json_encode( $payment ) );
+		$this->assertSame( 'wc_services_order_tax_updated', $payment['body']['code'] );
+		$this->assertSame( 'The tax on this order was updated. Check the new total, then pay again.', $payment['body']['message'] );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Answered' );
+		$this->assertCount( 1, $this->recalculated_notes( $order ), 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+
+		$this->start_new_request();
+		$payment = $this->pay_through_store_api_batch( array( $order ), $route_base, $batch_route )[0];
+
+		$this->assertSame( 200, $payment['status'], 'Paid: ' . wp_json_encode( $payment ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'Without another request' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * The routes WooCommerce registers for the payment of an order, one in another case,
+	 * which WordPress matches too, and WordPress's own batch route.
+	 *
+	 * @return array[]
+	 */
+	public function provide_store_api_payment_routes() {
+		return array(
+			'versioned'               => array( '/wc/store/v1/checkout/', '/wc/store/v1/batch' ),
+			'not versioned'           => array( '/wc/store/checkout/', '/wc/store/v1/batch' ),
+			'in another case'         => array( '/wc/store/v1/Checkout/', '/wc/store/v1/batch' ),
+			'WordPress\'s batch route' => array( '/wc/store/v1/checkout/', '/batch/v1' ),
+		);
+	}
+
+	/**
+	 * @testdox A payment through the Store API's route without a version (/wc/store/checkout/<id>) is stopped once for a new total too (WOOTAX-528).
+	 */
+	public function test_store_api_payment_without_a_route_version_stops_once_for_a_new_total() {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$lookups      = $this->lookups;
+
+		$response = $this->pay_through_store_api( $order, '/wc/store/checkout/' );
+
+		$this->assertSame( 409, $response->get_status(), 'Stopped: ' . wp_json_encode( $response->get_data() ) );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+
+		$this->start_new_request();
+		$response = $this->pay_through_store_api( $order, '/wc/store/checkout/' );
+
+		$this->assertSame( 200, $response->get_status(), 'Paid: ' . wp_json_encode( $response->get_data() ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+	}
+
+	/**
+	 * @testdox A payment through the Store API is stopped for a new total too when the id in its body, which WooCommerce reads before the one in the route, is the order's (WOOTAX-528).
+	 *
+	 * @dataProvider provide_batched_or_not
+	 *
+	 * @param bool $batched Whether the payment is sent in a batch request.
+	 */
+	public function test_store_api_payment_with_the_order_id_in_its_body_is_stopped_for_a_new_total( $batched ) {
+		$other        = $this->admin_order();
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$route        = '/wc/store/v1/checkout/' . $other->get_id();
+		$body         = array_merge( $this->store_api_payment_body( $order ), array( 'id' => $order->get_id() ) );
+
+		if ( $batched ) {
+			$payment = $this->send_store_api_batch(
+				array(
+					array(
+						'method' => 'POST',
+						'path'   => $route,
+						'body'   => $body,
+					),
+				)
+			)[0];
+			$status  = $payment['status'];
+		} else {
+			$status = $this->send_store_api_request( $route, $body )->get_status();
+		}
+
+		$this->assertSame( 409, $status, 'Stopped' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+	}
+
+	/**
+	 * @testdox A payment sent in a Store API batch request while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so (WOOTAX-528).
+	 */
+	public function test_batched_store_api_payment_while_the_tax_service_does_not_answer_goes_ahead_with_a_note() {
+		$order          = $this->order_placed_during_an_outage( false );
+		$untaxed_before = count( $this->untaxed_notes( $order ) );
+		$this->total_cart_without_an_answer( 503 );
+		$lookups = $this->lookups;
+
+		$payment = $this->pay_through_store_api_batch( array( $order ) )[0];
+
+		$this->assertSame( 200, $payment['status'], 'Paid: ' . wp_json_encode( $payment ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once, for the order' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The tax stays' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Still marked' );
+		$this->assertCount( 1, $this->paid_without_answer_notes( $order ), 'The note: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertCount( $untaxed_before, $this->untaxed_notes( $order ), 'No checkout note for an order that was not placed' );
+	}
+
+	/**
+	 * @testdox A payment sent in a Store API batch request for an order that waits for no lookup asks TaxJar nothing, and the order gets no checkout note and no mark from the shopper's cart (WOOTAX-528).
+	 */
+	public function test_batched_store_api_payment_leaves_an_unmarked_order_alone() {
+		$order        = $this->admin_order();
+		$this->taxjar = 503;
+		$this->fill_cart_at_checkout();
+		$this->total_cart_without_an_answer( 503 );
+		$lookups = $this->lookups;
+
+		$payment = $this->pay_through_store_api_batch( array( $order ) )[0];
+
+		$this->assertSame( 200, $payment['status'], 'Paid: ' . wp_json_encode( $payment ) );
+		$this->assertSame( $lookups, $this->lookups, 'TaxJar is not asked' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'Not marked' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'No checkout note for an order that was not placed from the cart' );
+	}
+
+	/**
+	 * @testdox Payments for two orders in one Store API batch request are each stopped for their own new total (WOOTAX-528).
+	 */
+	public function test_batched_store_api_payments_for_two_orders_are_each_stopped() {
+		$first        = $this->order_placed_during_an_outage( false );
+		$second       = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+
+		$payments = $this->pay_through_store_api_batch( array( $first, $second ) );
+
+		foreach ( array( $first, $second ) as $i => $order ) {
+			$this->assertSame( 409, $payments[ $i ]['status'], "Payment $i: " . wp_json_encode( $payments[ $i ] ) );
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, "Order $i has its new total" );
+			$this->assertTrue( $order->needs_payment(), "Order $i is not paid" );
+		}
+	}
+
+	/**
+	 * @testdox Two payments for the same order in one Store API batch request are both stopped for its new total: the customer has not seen it yet (WOOTAX-528).
+	 *
+	 * @dataProvider provide_new_totals
+	 *
+	 * @param bool $answered Whether TaxJar answers, or the saved rates change the total while it does not.
+	 */
+	public function test_batched_store_api_payments_for_the_same_order_are_both_stopped( $answered ) {
+		$order = $this->order_placed_during_an_outage( false );
+		if ( $answered ) {
+			$this->taxjar = 'answer';
+		} else {
+			$this->save_colorado_rate();
+		}
+		$lookups = $this->lookups;
+
+		$payments = $this->pay_through_store_api_batch( array( $order, $order ) );
+
+		$this->assertSame( array( 409, 409 ), wp_list_pluck( $payments, 'status' ), wp_json_encode( $payments ) );
+		$this->assertSame( $lookups + 1, $this->lookups, 'TaxJar is asked once' );
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 106.0, (float) $order->get_total(), 0.001, 'The new total is saved' );
+		$this->assertTrue( $order->needs_payment(), 'Not paid' );
+
+		// The next request pays, also in the same process: its sender got the answer to this one.
+		$payment = $this->pay_through_store_api_batch( array( $order ) )[0];
+		$this->assertSame( 200, $payment['status'], 'Paid: ' . wp_json_encode( $payment ) );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * Where an order's new total comes from.
+	 *
+	 * @return array[]
+	 */
+	public function provide_new_totals() {
+		return array(
+			'TaxJar answers'             => array( true ),
+			'saved rates, no new answer' => array( false ),
+		);
+	}
+
+	/**
+	 * @testdox A payment through the Store API is still stopped for a new total when code sends other REST requests while it runs, also one that throws (WOOTAX-528).
+	 *
+	 * @dataProvider provide_batched_or_not
+	 *
+	 * @param bool $batched Whether the payment is sent in a batch request.
+	 */
+	public function test_store_api_payment_is_stopped_when_other_requests_run_inside_it( $batched ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$inner        = 0;
+		$throw        = static function () {
+			throw new RuntimeException( 'The inner request failed.' );
+		};
+		$send_inner   = static function () use ( &$inner, $throw ) {
+			rest_do_request( new WP_REST_Request( 'GET', '/wc/store/v1/cart' ) );
+			add_filter( 'rest_dispatch_request', $throw );
+			try {
+				rest_do_request( new WP_REST_Request( 'GET', '/wc/store/v1/cart' ) );
+			} catch ( RuntimeException $e ) {
+				++$inner;
+			}
+			remove_filter( 'rest_dispatch_request', $throw );
+			rest_do_request( new WP_REST_Request( 'GET', '/wc/store/v1/cart' ) );
+		};
+		add_action( 'woocommerce_store_api_checkout_update_order_from_request', $send_inner );
+
+		$status = $batched ? $this->pay_through_store_api_batch( array( $order ) )[0]['status'] : $this->pay_through_store_api( $order )->get_status();
+
+		remove_action( 'woocommerce_store_api_checkout_update_order_from_request', $send_inner );
+		$this->assertSame( 1, $inner, 'The inner requests ran' );
+		$this->assertSame( 409, $status, 'Stopped' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
+	 * With and without a batch request.
+	 *
+	 * @return array[]
+	 */
+	public function provide_batched_or_not() {
+		return array(
+			'batched'     => array( true ),
+			'not batched' => array( false ),
+		);
+	}
+
+	/**
+	 * @testdox A block checkout (POST /wc/store/v1/checkout) in the same Store API batch request as a payment for another order still notes and marks the order it places when TaxJar does not answer (WOOTAX-528).
+	 */
+	public function test_batched_block_checkout_after_an_order_payment_still_notes_and_marks_the_order() {
+		$paid = $this->order_placed_during_an_outage( false );
+		$this->fill_cart_at_checkout();
+		$placed = array();
+		add_action(
+			'woocommerce_store_api_checkout_order_processed',
+			static function ( $order ) use ( &$placed ) {
+				$placed[] = $order->get_id();
+			}
+		);
+		$checkout = $this->store_api_payment_body( $paid );
+		unset( $checkout['key'], $checkout['billing_email'] );
+
+		$responses = $this->send_store_api_batch(
+			array(
+				array(
+					'method' => 'POST',
+					'path'   => '/wc/store/v1/checkout/' . $paid->get_id(),
+					'body'   => $this->store_api_payment_body( $paid ),
+				),
+				array(
+					'method' => 'POST',
+					'path'   => '/wc/store/v1/checkout',
+					'body'   => $checkout,
+				),
+			)
+		);
+
+		$this->assertSame( array( 200, 200 ), wp_list_pluck( $responses, 'status' ), wp_json_encode( $responses ) );
+		$this->assertCount( 2, $placed );
+		$this->assertCount( 1, $this->paid_without_answer_notes( wc_get_order( $paid->get_id() ) ), 'The payment is noted as one' );
+		$order = wc_get_order( $placed[1] );
+		$this->assertNotSame( $paid->get_id(), $order->get_id() );
+		$this->assertCount( 1, $this->untaxed_notes( $order ), 'The checkout note: ' . wp_json_encode( $this->notes( $order ) ) );
+		$this->assertContains( $order->get_id(), $this->noticed_order_ids(), 'The admin notice lists the order' );
+		$this->assertSame( (string) $order->get_id(), $order->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'Marked' );
+		$this->assertSame( array(), $this->paid_without_answer_notes( $order ), 'Not noted as a payment for an order' );
 	}
 
 	/**
