@@ -991,6 +991,46 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 	}
 
 	/**
+	 * @testdox Florida shipping is taxed on a REST order with a product discounted to $0, as at checkout.
+	 *
+	 * @testWith [false]
+	 *           [true]
+	 *
+	 * @param bool $with_exempt Whether the order also has an exempt product.
+	 */
+	public function test_florida_shipping_of_a_product_discounted_to_zero( $with_exempt ) {
+		$this->sell_in_florida();
+		// Saves the rates.
+		$this->rest_create();
+
+		$line_items = array(
+			array(
+				'product_id' => $this->product(),
+				'quantity'   => 1,
+				'subtotal'   => '100.00',
+				'total'      => '0.00',
+			),
+		);
+		if ( $with_exempt ) {
+			array_unshift(
+				$line_items,
+				array(
+					'product_id' => $this->exempt_product(),
+					'quantity'   => 1,
+				)
+			);
+		}
+
+		$this->start_new_request();
+		$order = $this->rest_create( null, array( 'line_items' => $line_items ) );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_cart_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 0.65, (float) $order->get_shipping_tax(), 0.001, 'REST create' );
+
+		$this->start_new_request();
+		$this->assertEqualsWithDelta( 0.65, (float) $this->recalculate( $order )->get_shipping_tax(), 0.001, 'Recalculate' );
+	}
+
+	/**
 	 * @testdox The payment page's lookup charges tax on Florida shipping.
 	 */
 	public function test_payment_page_charges_florida_shipping() {

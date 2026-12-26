@@ -5400,7 +5400,7 @@ class WC_Connect_TaxJar_Integration {
 	 * did. A lookup that decides nothing about shipping gives null, and shipping is taxed from
 	 * the rate table: in the cart and on Recalculate WooCommerce's result stands, and an order
 	 * looked up outside them reads the table after the lookup saved its rows, when TaxJar
-	 * taxed one of its products (see apply_looked_up_order_taxes()). It decides nothing for:
+	 * taxes one of its products, also one discounted to $0 (see apply_looked_up_order_taxes()). It decides nothing for:
 	 *
 	 * - A merchant's own shipping tax class, whose rows the merchant chose.
 	 * - A taxable answer without a shipping breakdown, which has no rates to use.
@@ -13214,9 +13214,10 @@ class WC_Connect_TaxJar_Integration {
 		// the lookup then has no rates at all, and the table's tax was kept above.
 		if ( is_array( $lookup['shipping_answer'] ) ) {
 			$shipping_rates = $lookup['shipping_answer']['rates'];
-		} elseif ( $lookup['shipping_saved_rates'] && array_filter( $line_rates ) ) {
-			// Only when TaxJar taxed a product. The saved rates do not know what is in the
-			// order, and shipping of only exempt products may not be taxable.
+		} elseif ( $lookup['shipping_saved_rates'] && ( array_filter( $line_rates ) || array_filter( $rates_by_class ) ) ) {
+			// Only when TaxJar taxed a product, or would tax one that is discounted to $0. The
+			// saved rates do not know what is in the order, and shipping of only exempt
+			// products may not be taxable.
 			$shipping_rates = $this->find_saved_shipping_rates( $order, $lookup['address'] );
 		} else {
 			$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
