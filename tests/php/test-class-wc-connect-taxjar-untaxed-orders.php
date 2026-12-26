@@ -7944,6 +7944,117 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An item added during an outage, taken off and added again is the only one taxed, on an order answered with no tax.
+	 */
+	public function test_added_item_taken_off_and_added_again_is_the_only_one_taxed() {
+		$order    = $this->order_with_a_taxed_item_added();
+		$item_ids = array_keys( $order->get_items() );
+		$added    = $order->get_item( $item_ids[1] )->get_product();
+
+		$order = $this->rest_update_later(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item_ids[1],
+						'quantity' => 0,
+					),
+				),
+			)
+		);
+		$this->assert_tax_and_total( 0.0, 60.0, $order );
+
+		$order = $this->rest_update_later( $order, array( 'line_items' => array( self::one_of( $added ) ) ) );
+		$this->assert_tax_and_total( 13.31, 223.31, $order );
+	}
+
+	/**
+	 * @testdox A line of an order answered with no tax that moves to another tax class during an outage is taxed at the saved rates, until it is moved back.
+	 */
+	public function test_line_answered_with_no_tax_is_taxed_in_another_tax_class_until_it_is_moved_back() {
+		$order = $this->order_answered_with_no_tax();
+
+		foreach ( array(
+			''             => 4.44,
+			'reduced-rate' => 0.0,
+		) as $tax_class => $tax ) {
+			$line  = array(
+				'id'        => array_key_first( $order->get_items() ),
+				'tax_class' => $tax_class,
+			);
+			$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
+			$this->assert_tax_and_total( $tax, 60 + $tax, $order );
+		}
+	}
+
+	/**
+	 * @testdox An item taxed during an outage and then raised keeps the rates saved on the order, also when the store's saved rates are other ones now.
+	 */
+	public function test_added_item_raised_later_keeps_the_rates_saved_on_the_order() {
+		$order = $this->order_with_a_taxed_item_added();
+		foreach ( WC_Tax::get_rates_for_tax_class( 'reduced-rate' ) as $rate ) {
+			WC_Tax::_update_tax_rate( $rate->tax_rate_id, array( 'tax_rate' => '7.4375' ) );
+		}
+
+		$line  = array(
+			'id'       => array_key_last( $order->get_items() ),
+			'subtotal' => '160.00',
+			'total'    => '160.00',
+		);
+		$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
+		$this->assert_tax_and_total( 14.20, 234.20, $order );
+	}
+
+	/**
+	 * Order screen edits made between two REST edits, and the tax and the net total after
+	 * the second one.
+	 *
+	 * @return array
+	 */
+	public function provide_order_screen_edits_between_rest_edits() {
+		return array(
+			'Save, line raised'   => array( 'raise', 5.33, 68.0 ),
+			'Add item(s)'         => array( 'add_item', 13.31, 208.0 ),
+			'Update, new address' => array( 'update_address', 5.15, 58.0 ),
+		);
+	}
+
+	/**
+	 * @testdox An order screen edit between two REST edits of an order answered with no tax, all during an outage, is taxed at the saved rates by the second one.
+	 *
+	 * @dataProvider provide_order_screen_edits_between_rest_edits
+	 *
+	 * @param string $edit The edit.
+	 * @param float  $tax  The tax expected.
+	 * @param float  $net  The order's total without it.
+	 */
+	public function test_order_screen_edit_between_unanswered_rest_edits_is_taxed( $edit, $tax, $net ) {
+		$order    = $this->order_answered_with_no_tax( '' );
+		$shipping = array(
+			'shipping_lines' => array(
+				array(
+					'id'    => array_key_first( $order->get_shipping_methods() ),
+					'total' => '8.00',
+				),
+			),
+		);
+		$order    = $this->rest_update_later( $order, $shipping );
+		$this->assert_tax_and_total( 0.0, 58.0, $order );
+
+		if ( 'raise' === $edit ) {
+			$edits = array( array_key_first( $order->get_items() ) => array( 'total' => '60' ) );
+			$order = $this->press_save( $order, $this->order_screen_form( $order, $edits ) );
+		} else {
+			$order = $this->edit_on_the_order_screen( $order, $edit );
+		}
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_total_tax(), 0.001, 'The order screen asks and taxes nothing' );
+
+		$this->start_new_request();
+		$order = $this->rest_rename_customer( $order );
+		$this->assert_tax_and_total( $tax, $net + $tax, $order );
+	}
+
+	/**
 	 * @testdox Save or Update with no line, tax or address changed does not count as an edit of an order answered with no tax.
 	 */
 	public function test_save_without_a_change_keeps_what_was_answered_with_no_tax() {
