@@ -9,6 +9,7 @@ use Automattic\WCServices\StoreNotices\StoreNoticesNotifier;
 use Automattic\WCServices\Tax\UntaxedOrdersNotice;
 use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController;
 use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use Automattic\WooCommerce\Internal\Tax\TaxRateDataStore;
 use Automattic\WooCommerce\Utilities\OrderUtil;
 
 /**
@@ -221,6 +222,7 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * Remove the fixture rows, products, options and request state.
 	 */
 	public function tear_down() {
+		wc_get_container()->reset_replacement( TaxRateDataStore::class );
 		foreach ( $this->subscriptions_hooks as $hook ) {
 			remove_filter( $hook[0], $hook[1], $hook[2] );
 		}
@@ -8444,5 +8446,81 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			$order = $this->rest_update_later( $order, $body );
 			$this->assert_tax_and_total( $tax, (float) $amount + 10 + $tax, $order );
 		}
+	}
+
+	/**
+	 * Change the store's saved City Tax to 9% for every tax class, as a later request finds it.
+	 */
+	private function raise_saved_city_rate() {
+		foreach ( array( '', 'reduced-rate' ) as $tax_class ) {
+			foreach ( WC_Tax::get_rates_for_tax_class( $tax_class ) as $rate ) {
+				if ( 'City Tax' === $rate->tax_rate_name ) {
+					WC_Tax::_update_tax_rate( $rate->tax_rate_id, array( 'tax_rate' => '9.0000' ) );
+				}
+			}
+		}
+		// WooCommerce keeps the rates it read for the rest of the request.
+		if ( class_exists( TaxRateDataStore::class ) ) {
+			wc_get_container()->replace( TaxRateDataStore::class, new TaxRateDataStore() );
+		}
+	}
+
+	/**
+	 * The percent of each tax row of an order, by its label.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array<string, float>
+	 */
+	private static function tax_row_percents( WC_Order $order ) {
+		$percents = array();
+		foreach ( $order->get_taxes() as $tax_line ) {
+			$percents[ $tax_line->get_label() ] = (float) $tax_line->get_rate_percent();
+		}
+
+		return $percents;
+	}
+
+	/**
+	 * @testdox An order with an item taxed during an outage keeps the rates saved on it when the store's saved rates change, and a later edit uses them.
+	 */
+	public function test_edits_keep_the_rates_saved_on_an_order_answered_with_no_tax() {
+		$order    = $this->order_with_a_taxed_item_added();
+		$percents = array(
+			'City Tax'  => 4.875,
+			'State Tax' => 4.0,
+		);
+		$this->raise_saved_city_rate();
+
+		$order = $this->rest_rename_customer( $order );
+		$this->assert_tax_and_total( 13.31, 223.31, $order );
+		$this->assertSame( $percents, self::tax_row_percents( $order ), 'Renamed' );
+
+		$line  = array(
+			'id'       => array_key_last( $order->get_items() ),
+			'quantity' => 2,
+			'subtotal' => '300.00',
+			'total'    => '300.00',
+		);
+		$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
+		$this->assert_tax_and_total( 26.63, 386.63, $order );
+		$this->assertSame( $percents, self::tax_row_percents( $order ), 'A second one' );
+	}
+
+	/**
+	 * @testdox A renewal of a subscription with an item taxed during an outage keeps the rates saved on the subscription.
+	 */
+	public function test_renewal_keeps_the_rates_saved_on_the_subscription() {
+		$source = $this->order_with_a_taxed_item_added();
+		$this->raise_saved_city_rate();
+
+		$renewal = $this->create_renewal( $source );
+		$this->assertEqualsWithDelta( 13.31, (float) $renewal->get_total_tax(), 0.001 );
+		$this->assertSame(
+			array(
+				'City Tax'  => 4.875,
+				'State Tax' => 4.0,
+			),
+			self::tax_row_percents( $renewal )
+		);
 	}
 }

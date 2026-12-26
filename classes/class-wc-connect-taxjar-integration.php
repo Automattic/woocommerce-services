@@ -8544,7 +8544,7 @@ class WC_Connect_TaxJar_Integration {
 		} elseif ( $this->order_records_no_tax_charged( $order ) && isset( $this->orders_created_in_request['ids'][ $order_id ] ) ) {
 			// A copy, such as a renewal, keeps the tax copied with it. A line added since is taxed.
 			$this->restore_order_taxes( $order, $snapshot );
-			$this->rebuild_order_tax_totals( $order, array() );
+			$this->rebuild_order_tax_totals( $order, self::get_recorded_tax_rates( $snapshot ) );
 		} elseif ( empty( $snapshot['base_changes']['has_changes'] ) ) {
 			$this->restore_order_taxes( $order, $snapshot );
 		} elseif ( ! $this->snapshot_records_tax_rates( $snapshot ) ) {
@@ -10090,13 +10090,7 @@ class WC_Connect_TaxJar_Integration {
 			}
 		}
 
-		// Put back what the order recorded about each rate: update_taxes() reads it
-		// from the rate table.
-		$recorded = array();
-		foreach ( $snapshot['tax_lines'] as $tax_line ) {
-			$recorded[ (int) $tax_line['rate_id'] ] = array_intersect_key( $tax_line, array_flip( array( 'rate_code', 'label', 'rate_percent', 'compound' ) ) );
-		}
-		$this->rebuild_order_tax_totals( $order, $recorded );
+		$this->rebuild_order_tax_totals( $order, self::get_recorded_tax_rates( $snapshot ) );
 
 		$old_tax = (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'];
 		$new_tax = (float) $order->get_cart_tax() + (float) $order->get_shipping_tax();
@@ -10480,6 +10474,22 @@ class WC_Connect_TaxJar_Integration {
 			'untaxed' => $untaxed,
 			'saved'   => $saved,
 		);
+	}
+
+	/**
+	 * What an order recorded about each of its tax rates, for rebuild_order_tax_totals() to
+	 * put back: update_taxes() reads it from the rate table, where it can be another now.
+	 *
+	 * @param array $snapshot What snapshot_order_taxes() gave.
+	 * @return array Tax line fields by rate id.
+	 */
+	private static function get_recorded_tax_rates( array $snapshot ) {
+		$recorded = array();
+		foreach ( $snapshot['tax_lines'] as $tax_line ) {
+			$recorded[ (int) $tax_line['rate_id'] ] = array_intersect_key( $tax_line, array_flip( array( 'rate_code', 'label', 'rate_percent', 'compound' ) ) );
+		}
+
+		return $recorded;
 	}
 
 	/**
@@ -11564,7 +11574,7 @@ class WC_Connect_TaxJar_Integration {
 			$fee->set_taxes( $fee_taxes ? array( 'total' => $fee_taxes ) : false );
 		}
 
-		$this->rebuild_order_tax_totals( $order, array() );
+		$this->rebuild_order_tax_totals( $order, self::get_recorded_tax_rates( $this->snapshot_order_taxes( $order ) ) );
 	}
 
 	/**
