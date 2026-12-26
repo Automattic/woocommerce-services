@@ -5397,8 +5397,10 @@ class WC_Connect_TaxJar_Integration {
 	 * The answer is the rates to tax shipping at, none when shipping is not taxed. Their
 	 * percentages are TaxJar's for shipping, not what the shared row holds. The rate table
 	 * is left as it is, so everything that reads it without a lookup still gets what it
-	 * did. A lookup that decides nothing about shipping gives null, and WooCommerce's result
-	 * from the table stands:
+	 * did. A lookup that decides nothing about shipping gives null. WooCommerce's result from
+	 * the table then stands in the cart and on Recalculate. The shipping of an order looked up
+	 * outside them is taxed at the shipping rows of the answer, or not at all when it has
+	 * none (see apply_looked_up_order_taxes()):
 	 *
 	 * - A merchant's own shipping tax class, whose rows the merchant chose.
 	 * - A taxable answer without a shipping breakdown, which has no rates to use.
@@ -12980,10 +12982,11 @@ class WC_Connect_TaxJar_Integration {
 
 		$billing = $order->get_address( 'billing' );
 		$result  = array(
-			'line_items'     => $line_items,
-			'rate_ids'       => array(),
-			'response_lines' => array(),
-			'address'        => $this->with_state_code( $this->filter_order_tax_address( $this->get_order_tax_address( $billing, $order->get_address( 'shipping' ), $default_type ), $order ) ),
+			'line_items'      => $line_items,
+			'rate_ids'        => array(),
+			'response_lines'  => array(),
+			'shipping_answer' => null,
+			'address'         => $this->with_state_code( $this->filter_order_tax_address( $this->get_order_tax_address( $billing, $order->get_address( 'shipping' ), $default_type ), $order ) ),
 		);
 
 		foreach ( $groups as $type => $items ) {
@@ -13021,10 +13024,20 @@ class WC_Connect_TaxJar_Integration {
 				return $this->is_sendable_store_tax_address() ? false : self::ORDER_TAX_LOOKUP_BAD_STORE_ADDRESS;
 			}
 
+			// TaxJar can answer rates for shipping to a group sent without any. They belong
+			// to another address than the one shipping is taxed at.
+			if ( $type !== $default_type ) {
+				unset( $taxes['rate_ids']['shipping'] );
+			}
+
 			// Keys are canonical line item ids, unique across groups, plus 'shipping',
-			// which only the default group sends.
+			// which only the default group keeps.
 			$result['rate_ids']       += $taxes['rate_ids'];
 			$result['response_lines'] += $taxes['line_items'];
+
+			if ( $type === $default_type ) {
+				$result['shipping_answer'] = $taxes['shipping_answer'] ?? null;
+			}
 		}//end foreach
 
 		return $result;
@@ -13191,7 +13204,15 @@ class WC_Connect_TaxJar_Integration {
 				$rates_by_class[ $item->get_tax_class() ] = $fee_rates;
 			}
 		}//end foreach
-		$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
+
+		// As at checkout and on Recalculate, an answer without rates leaves shipping untaxed.
+		// An order with nothing else taxed does not get here when TaxJar does not tax shipping:
+		// the lookup then has no rates at all, and the table's tax was kept above.
+		if ( is_array( $lookup['shipping_answer'] ) ) {
+			$shipping_rates = $lookup['shipping_answer']['rates'];
+		} else {
+			$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
+		}
 
 		$percents      = array();
 		$untaxed       = array();

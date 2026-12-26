@@ -1,0 +1,788 @@
+<?php
+/**
+ * Tests for the tax rates an order created or edited outside the cart charges on shipping.
+ *
+ * @package WooCommerce\Tests
+ */
+
+/**
+ * Class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting
+ *
+ * An unticked "Shipping" box keeps its tax rate off shipping at checkout and on Recalculate.
+ * An order looked up outside the cart, as one created through the REST API, was charged
+ * every rate TaxJar answered for shipping (WOOTAX-540).
+ *
+ * The store is in Dolores, CO 81323: City 4%, County 0%, Special 0.4%, State 2.9%. An order
+ * has a $100 product and $10 shipping. The integration is registered with init(), as on a
+ * store, and only the request to TaxJar is replaced.
+ */
+class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case {
+
+	private const DOLORES = array(
+		'city_tax_rate'        => 0.04,
+		'county_tax_rate'      => 0.0,
+		'special_tax_rate'     => 0.004,
+		'state_sales_tax_rate' => 0.029,
+	);
+
+	/**
+	 * Tax lines when shipping is taxed at every rate: $8.03.
+	 */
+	private const ALL_TICKED = array(
+		'City Tax'        => 4.4,
+		'Special Tax'     => 0.44,
+		'State Sales Tax' => 3.19,
+	);
+
+	/**
+	 * Tax lines when the State rate is off shipping: $7.74.
+	 */
+	private const STATE_UNTICKED = array(
+		'City Tax'        => 4.4,
+		'Special Tax'     => 0.44,
+		'State Sales Tax' => 2.9,
+	);
+
+	/**
+	 * Integration under test.
+	 *
+	 * @var WC_Connect_TaxJar_Integration
+	 */
+	private $integration;
+
+	/**
+	 * TaxJar's rates, by key.
+	 *
+	 * @var array<string, float>
+	 */
+	private $rates = self::DOLORES;
+
+	/**
+	 * TaxJar's rates for a ZIP code that has others, by ZIP code.
+	 *
+	 * @var array<string, array<string, float>>
+	 */
+	private $rates_by_zip = array();
+
+	/**
+	 * Whether TaxJar answers.
+	 *
+	 * @var bool
+	 */
+	private $taxjar_down = false;
+
+	/**
+	 * Whether TaxJar taxes shipping. When it does not, the answer has no shipping rates.
+	 *
+	 * @var bool
+	 */
+	private $freight_taxable = true;
+
+	/**
+	 * Where orders ship to.
+	 *
+	 * @var array<string, string>
+	 */
+	private $address = array(
+		'country'   => 'US',
+		'state'     => 'CO',
+		'postcode'  => '81323',
+		'city'      => 'Dolores',
+		'address_1' => '1000 Railroad Avenue N',
+	);
+
+	/**
+	 * Load the integration's dependencies.
+	 */
+	public static function set_up_before_class() {
+		parent::set_up_before_class();
+		require_once __DIR__ . '/../../classes/class-wc-connect-taxjar-integration.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-api-client.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-logger.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-tracks.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-custom-surcharge.php';
+		require_once __DIR__ . '/../../classes/class-wc-connect-functions.php';
+	}
+
+	/**
+	 * A Dolores store with automated taxes and an empty rate table.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		$this->reset_rate_table();
+
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'no' );
+		update_option( 'woocommerce_tax_based_on', 'shipping' );
+		update_option( 'woocommerce_shipping_tax_class', 'inherit' );
+		$this->set_store( 'US:CO', '81323', 'Dolores' );
+		update_option( WC_Connect_TaxJar_Integration::OPTION_NAME, 'yes' );
+
+		WC_Helper_Shipping::create_simple_flat_rate( 10 );
+		WC()->session->set( 'chosen_shipping_methods', array( 'flat_rate' ) );
+		WC()->session->set( 'shipping_for_package_0', null );
+		WC()->customer->set_is_vat_exempt( false );
+
+		$this->start_new_request();
+
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+	}
+
+	/**
+	 * Undo set_up().
+	 */
+	public function tear_down() {
+		unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		WC()->cart->empty_cart();
+		WC()->session->set( 'chosen_shipping_methods', array() );
+
+		parent::tear_down();
+	}
+
+	/**
+	 * Empty the rate table and the cached answers.
+	 */
+	private function reset_rate_table() {
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rates" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}woocommerce_tax_rate_locations" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		WC_Cache_Helper::invalidate_cache_group( 'taxes' );
+	}
+
+	/**
+	 * Set the store address.
+	 *
+	 * @param string $country  Country and state, as WooCommerce saves them.
+	 * @param string $postcode Postcode.
+	 * @param string $city     City.
+	 */
+	private function set_store( $country, $postcode, $city ) {
+		update_option( 'woocommerce_default_country', $country );
+		update_option( 'woocommerce_store_address', '420 Central Ave' );
+		update_option( 'woocommerce_store_city', $city );
+		update_option( 'woocommerce_store_postcode', $postcode );
+	}
+
+	/**
+	 * Replace the integration with a new one, which remembers nothing, as in a new request.
+	 */
+	private function start_new_request() {
+		if ( $this->integration ) {
+			global $wp_filter;
+			foreach ( $wp_filter as $hook => $callbacks ) {
+				foreach ( $callbacks->callbacks as $priority => $by_priority ) {
+					foreach ( $by_priority as $callback ) {
+						if ( is_array( $callback['function'] ) && $callback['function'][0] === $this->integration ) {
+							remove_filter( $hook, $callback['function'], $priority );
+						}
+					}
+				}
+			}
+		}
+
+		$this->integration = $this->getMockBuilder( 'WC_Connect_TaxJar_Integration' )
+			->setConstructorArgs(
+				array(
+					$this->getMockBuilder( 'WC_Connect_API_Client' )->disableOriginalConstructor()->getMock(),
+					$this->getMockBuilder( 'WC_Connect_Logger' )->disableOriginalConstructor()->getMock(),
+					'https://example.com',
+					$this->getMockBuilder( 'WC_Connect_Tracks' )->disableOriginalConstructor()->getMock(),
+					new Automattic\WCServices\StoreNotices\StoreNoticesNotifier( false ),
+				)
+			)
+			->onlyMethods( array( 'smartcalcs_cache_request' ) )
+			->getMock();
+		$this->integration->method( 'smartcalcs_cache_request' )->willReturnCallback( array( $this, 'answer' ) );
+		$this->integration->init();
+	}
+
+	/**
+	 * TaxJar's answer to a request.
+	 *
+	 * @param string $json Request body.
+	 * @return array|null
+	 */
+	public function answer( $json ) {
+		if ( $this->taxjar_down ) {
+			return null;
+		}
+
+		$body  = json_decode( $json, true );
+		$rates = $this->rates_by_zip[ $body['to_zip'] ] ?? $this->rates;
+		$rate  = round( array_sum( $rates ), 6 );
+		$lines = array();
+		foreach ( $body['line_items'] ?? array() as $line_item ) {
+			$amount  = $line_item['unit_price'] * $line_item['quantity'] - $line_item['discount'];
+			$lines[] = array_merge(
+				$rates,
+				array(
+					'id'                => $line_item['id'],
+					'combined_tax_rate' => $rate,
+					'taxable_amount'    => $amount,
+				)
+			);
+		}
+
+		$shipping = array_merge( $rates, array( 'combined_tax_rate' => $rate ) );
+
+		return array(
+			'body' => wp_json_encode(
+				array(
+					'tax' => array(
+						'rate'            => $rate,
+						'has_nexus'       => true,
+						'freight_taxable' => $this->freight_taxable,
+						'jurisdictions'   => array(
+							'county' => 'MONTEZUMA',
+							'city'   => 'DOLORES',
+						),
+						'breakdown'       => array(
+							'combined_tax_rate' => $rate,
+							'line_items'        => $lines,
+						) + ( $this->freight_taxable ? array( 'shipping' => $shipping ) : array() ),
+					),
+				)
+			),
+		);
+	}
+
+	/**
+	 * A $100 product.
+	 *
+	 * @return int Product id.
+	 */
+	private function product() {
+		return WC_Helper_Product::create_simple_product( true, array( 'regular_price' => '100' ) )->get_id();
+	}
+
+	/**
+	 * A $100 product taxed at the store.
+	 *
+	 * @return int Product id.
+	 */
+	private function product_taxed_at_the_store() {
+		$id = $this->product();
+		add_filter(
+			'woocommerce_tax_line_item_location',
+			static function ( $location, $product ) use ( $id ) {
+				return $product->get_id() === $id ? 'base' : $location;
+			},
+			10,
+			2
+		);
+
+		return $id;
+	}
+
+	/**
+	 * Send a request to the orders REST API.
+	 *
+	 * @param string $method Method.
+	 * @param string $route  Route.
+	 * @param array  $body   Body.
+	 * @return WC_Order The order, from the database.
+	 */
+	private function rest( $method, $route, array $body ) {
+		$request = new WP_REST_Request( $method, $route );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( wp_json_encode( $body ) );
+		$response = rest_get_server()->dispatch( $request );
+		$this->assertLessThan( 300, $response->get_status(), wp_json_encode( $response->get_data() ) );
+
+		return wc_get_order( $response->get_data()['id'] );
+	}
+
+	/**
+	 * Create an order with $10 shipping through the REST API.
+	 *
+	 * @param int[]|null $products Product ids, or null for one $100 product.
+	 * @return WC_Order
+	 */
+	private function rest_create( ?array $products = null ) {
+		$line_items = array();
+		foreach ( $products ?? array( $this->product() ) as $id ) {
+			$line_items[] = array(
+				'product_id' => $id,
+				'quantity'   => 1,
+			);
+		}
+
+		return $this->rest(
+			'POST',
+			'/wc/v3/orders',
+			array(
+				'billing'        => $this->address,
+				'shipping'       => $this->address,
+				'line_items'     => $line_items,
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Flat rate',
+						'total'        => '10.00',
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Press Recalculate on the order screen.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order, from the database.
+	 */
+	private function recalculate( WC_Order $order ) {
+		$post = array(
+			'order_id' => $order->get_id(),
+			'country'  => $order->get_shipping_country(),
+			'state'    => $order->get_shipping_state(),
+			'postcode' => $order->get_shipping_postcode(),
+			'city'     => $order->get_shipping_city(),
+			'street'   => $order->get_shipping_address_1(),
+			'items'    => '',
+		);
+
+		$saved_post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test fixture; saved and restored.
+		$_POST      = $post;
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		try {
+			wc_get_container()->get( \Automattic\WooCommerce\Internal\Orders\TaxesController::class )->calc_line_taxes( $post );
+		} finally {
+			$_POST = $saved_post;
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Total a cart with $10 shipping, and place the order.
+	 *
+	 * @param int[]|null $products Product ids, or null for one $100 product.
+	 * @return WC_Order
+	 */
+	private function checkout( ?array $products = null ) {
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+
+		WC()->customer->set_billing_location( $this->address['country'], $this->address['state'], $this->address['postcode'], $this->address['city'] );
+		WC()->customer->set_shipping_location( $this->address['country'], $this->address['state'], $this->address['postcode'], $this->address['city'] );
+		WC()->cart->empty_cart();
+		foreach ( $products ?? array( $this->product() ) as $id ) {
+			WC()->cart->add_to_cart( $id, 1 );
+		}
+		WC()->cart->calculate_totals();
+
+		$data = array(
+			'billing_email'  => 'a@example.com',
+			'payment_method' => 'bacs',
+		);
+		foreach ( $this->address as $key => $value ) {
+			$data[ 'billing_' . $key ]  = $value;
+			$data[ 'shipping_' . $key ] = $value;
+		}
+		$order_id = WC()->checkout()->create_order( $data );
+		$this->assertIsInt( $order_id );
+
+		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * Ids of the saved rows, by the tax in their name.
+	 *
+	 * @return array<string, int>
+	 */
+	private function row_ids() {
+		global $wpdb;
+		$ids = array();
+		foreach ( $wpdb->get_results( "SELECT * FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_priority, tax_rate_id" ) as $row ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$ids[ str_replace( 'MONTEZUMA DOLORES : ', '', $row->tax_rate_name ) ] = (int) $row->tax_rate_id;
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * The order's tax lines: item and shipping tax by label.
+	 *
+	 * @param WC_Abstract_Order $order Order or refund.
+	 * @return array<string, float>
+	 */
+	private static function tax_lines( $order ) {
+		$lines = array();
+		foreach ( $order->get_taxes() as $tax ) {
+			$lines[ $tax->get_label() ] = round( (float) $tax->get_tax_total() + (float) $tax->get_shipping_tax_total(), 2 );
+		}
+
+		return $lines;
+	}
+
+	/**
+	 * Untick "Shipping" on saved rates.
+	 *
+	 * @param string[] $names Names of the rates.
+	 */
+	private function untick_shipping( array $names ) {
+		$ids = $this->row_ids();
+		foreach ( $names as $name ) {
+			WC_Tax::_update_tax_rate( $ids[ $name ], array( 'tax_rate_shipping' => 0 ) );
+		}
+	}
+
+	/**
+	 * The rates on an order's shipping line, by name.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string[]
+	 */
+	private function shipping_rates( WC_Order $order ) {
+		$shipping = current( $order->get_shipping_methods() );
+
+		return array_keys( array_intersect( $this->row_ids(), array_keys( $shipping->get_taxes()['total'] ) ) );
+	}
+
+	/**
+	 * Assert what an order is taxed.
+	 *
+	 * @param array    $expected Tax lines.
+	 * @param string[] $shipping Names of the rates on shipping.
+	 * @param WC_Order $order    Order.
+	 * @param string   $when     How the order was taxed.
+	 */
+	private function assert_taxed( array $expected, array $shipping, WC_Order $order, $when ) {
+		$this->assertSame( $expected, self::tax_lines( $order ), $when );
+		$this->assertSame( $shipping, $this->shipping_rates( $order ), "$when: rates on shipping" );
+		$this->assertEqualsWithDelta( array_sum( $expected ), (float) $order->get_total_tax(), 0.001, "$when: tax" );
+		$this->assertEqualsWithDelta( (float) $order->get_subtotal() + (float) $order->get_shipping_total() + array_sum( $expected ), (float) $order->get_total(), 0.001, "$when: total" );
+	}
+
+	/**
+	 * Place the same order at checkout and through the REST API, and recalculate the second.
+	 *
+	 * @param int[]|null $products Product ids, or null for one $100 product.
+	 * @return array<string, WC_Order> The order each path saved.
+	 */
+	private function order_on_every_path( ?array $products = null ) {
+		$this->start_new_request();
+		$orders = array( 'Checkout' => $this->checkout( $products ) );
+
+		unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		$this->start_new_request();
+		$orders['REST create'] = $this->rest_create( $products );
+
+		$this->start_new_request();
+		$orders['Recalculate'] = $this->recalculate( $orders['REST create'] );
+
+		return $orders;
+	}
+
+	/**
+	 * Assert that checkout, a REST order and Recalculate tax an order the same.
+	 *
+	 * @param array    $expected Tax lines.
+	 * @param string[] $shipping Names of the rates on shipping.
+	 */
+	private function assert_same_on_every_path( array $expected, array $shipping ) {
+		foreach ( $this->order_on_every_path() as $when => $order ) {
+			$this->assert_taxed( $expected, $shipping, $order, $when );
+		}
+	}
+
+	/**
+	 * Assert the shipping tax on each path.
+	 *
+	 * @param array<string, float> $expected Shipping tax by path.
+	 * @param int[]|null           $products Product ids, or null for one $100 product.
+	 */
+	private function assert_shipping_tax( array $expected, ?array $products = null ) {
+		$actual = array();
+		foreach ( $this->order_on_every_path( $products ) as $when => $order ) {
+			$actual[ $when ] = round( (float) $order->get_shipping_tax(), 2 );
+		}
+		$this->assertSame( $expected, $actual );
+	}
+
+	/**
+	 * Rates a merchant unticks "Shipping" on, and what an order is taxed.
+	 *
+	 * @return array[]
+	 */
+	public function provide_unticked_rates() {
+		return array(
+			'none'  => array( array(), self::ALL_TICKED, array( 'City Tax', 'Special Tax', 'State Sales Tax' ) ),
+			'State' => array( array( 'State Sales Tax' ), self::STATE_UNTICKED, array( 'City Tax', 'Special Tax' ) ),
+			'all'   => array(
+				array( 'City Tax', 'Special Tax', 'State Sales Tax' ),
+				array(
+					'City Tax'        => 4.0,
+					'Special Tax'     => 0.4,
+					'State Sales Tax' => 2.9,
+				),
+				array(),
+			),
+		);
+	}
+
+	/**
+	 * @testdox A REST order leaves a rate with Shipping unticked off shipping, as checkout and Recalculate do.
+	 *
+	 * @dataProvider provide_unticked_rates
+	 *
+	 * @param string[] $unticked Names of the unticked rates.
+	 * @param array    $expected Tax lines.
+	 * @param string[] $shipping Names of the rates on shipping.
+	 */
+	public function test_unticked_rates_stay_off_shipping( array $unticked, array $expected, array $shipping ) {
+		$this->rest_create();
+		$this->untick_shipping( $unticked );
+
+		$this->assert_same_on_every_path( $expected, $shipping );
+	}
+
+	/**
+	 * @testdox A merchant's own rate for the ZIP code, with Shipping unticked, keeps its priority off shipping on a REST order too.
+	 */
+	public function test_unticked_merchant_rate_keeps_its_priority_off_shipping() {
+		$merchant = WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate_name'     => 'My local tax',
+				'tax_rate_priority' => 4,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 0,
+				'tax_rate'          => '5',
+				'tax_rate_class'    => '',
+			)
+		);
+		WC_Tax::_update_tax_rate_postcodes( $merchant, '81323;81327' );
+
+		$this->assert_same_on_every_path( self::STATE_UNTICKED, array( 'City Tax', 'Special Tax' ) );
+	}
+
+	/**
+	 * @testdox A REST edit that asks TaxJar again leaves an unticked rate off shipping.
+	 */
+	public function test_rest_edit_leaves_unticked_rate_off_shipping() {
+		$order = $this->rest_create();
+		$this->assert_taxed( self::ALL_TICKED, array( 'City Tax', 'Special Tax', 'State Sales Tax' ), $order, 'REST create' );
+		$this->untick_shipping( array( 'State Sales Tax' ) );
+
+		$this->start_new_request();
+		$item  = current( $order->get_items() );
+		$order = $this->rest(
+			'PUT',
+			'/wc/v3/orders/' . $order->get_id(),
+			array(
+				'line_items' => array(
+					array(
+						'id'       => $item->get_id(),
+						'quantity' => 2,
+						'total'    => '200.00',
+						'subtotal' => '200.00',
+					),
+				),
+			)
+		);
+
+		$this->assert_taxed(
+			array(
+				'City Tax'        => 8.4,
+				'Special Tax'     => 0.84,
+				'State Sales Tax' => 5.8,
+			),
+			array( 'City Tax', 'Special Tax' ),
+			$order,
+			'REST edit'
+		);
+	}
+
+	/**
+	 * @testdox The payment page's lookup of an order TaxJar did not answer for leaves an unticked rate off shipping.
+	 */
+	public function test_payment_page_leaves_unticked_rate_off_shipping() {
+		$this->rest_create();
+		$this->untick_shipping( array( 'State Sales Tax' ) );
+
+		$this->start_new_request();
+		$this->taxjar_down = true;
+		$order             = $this->rest_create();
+		// The mocked request counts no failure, so the mark a failed lookup leaves is set here.
+		$order->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', (string) $order->get_id() );
+		$order->save();
+
+		$this->start_new_request();
+		$this->taxjar_down = false;
+		$order             = wc_get_order( $order->get_id() );
+		do_action( 'before_woocommerce_pay_form', $order, 'Pay for order', array() );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_lookup_unanswered' ), 'TaxJar was asked and answered.' );
+		$this->assert_taxed( self::STATE_UNTICKED, array( 'City Tax', 'Special Tax' ), $order, 'Payment page' );
+	}
+
+	/**
+	 * @testdox Shipping TaxJar does not tax stays untaxed, whatever the Shipping boxes say.
+	 */
+	public function test_shipping_taxjar_does_not_tax_stays_untaxed() {
+		$this->rest_create();
+		$this->freight_taxable = false;
+
+		$this->assert_same_on_every_path(
+			array(
+				'City Tax'        => 4.0,
+				'Special Tax'     => 0.4,
+				'State Sales Tax' => 2.9,
+			),
+			array()
+		);
+	}
+
+	/**
+	 * @testdox Shipping is taxed at the order's address when its first line is taxed at the store.
+	 */
+	public function test_shipping_follows_its_own_address_beside_a_line_taxed_at_the_store() {
+		$this->set_store( 'US:CO', '80301', 'Boulder' );
+		$this->rates_by_zip['80301'] = array(
+			'city_tax_rate'        => 0.061,
+			'state_sales_tax_rate' => 0.029,
+		);
+		$this->rest_create();
+		$this->untick_shipping( array( 'State Sales Tax' ) );
+
+		$this->start_new_request();
+		$order = $this->rest_create( array( $this->product_taxed_at_the_store(), $this->product() ) );
+
+		// 9% in Boulder and 7.3% in Dolores; 4.4% of the $10 shipping to Dolores.
+		$this->assertEqualsWithDelta( 16.3, (float) $order->get_cart_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 0.44, (float) $order->get_shipping_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox Shipping to a state TaxJar is not asked about gets no tax from a line taxed at the store.
+	 */
+	public function test_shipping_to_another_state_beside_a_line_taxed_at_the_store() {
+		$this->address = array(
+			'country'   => 'US',
+			'state'     => 'TX',
+			'postcode'  => '78701',
+			'city'      => 'Austin',
+			'address_1' => '1100 Congress Avenue',
+		);
+
+		$this->assert_shipping_tax(
+			array(
+				'Checkout'    => 0.0,
+				'REST create' => 0.0,
+				'Recalculate' => 0.0,
+			),
+			array( $this->product_taxed_at_the_store(), $this->product() )
+		);
+	}
+
+	/**
+	 * @testdox Florida shipping TaxJar does not tax is charged from the rate table, but not yet on a REST order.
+	 */
+	public function test_florida_shipping_taxjar_does_not_tax() {
+		$this->set_store( 'US:FL', '33101', 'Miami' );
+		$this->address         = array(
+			'country'   => 'US',
+			'state'     => 'FL',
+			'postcode'  => '32801',
+			'city'      => 'Orlando',
+			'address_1' => '400 South Orange Avenue',
+		);
+		$this->rates           = array(
+			'county_tax_rate'      => 0.005,
+			'state_sales_tax_rate' => 0.06,
+		);
+		$this->freight_taxable = false;
+
+		$this->assert_shipping_tax(
+			array(
+				'Checkout'    => 0.65,
+				'REST create' => 0.0,
+				'Recalculate' => 0.65,
+			)
+		);
+	}
+
+	/**
+	 * @testdox A shipping tax class of its own is charged from the rate table, but not yet on a REST order.
+	 */
+	public function test_shipping_tax_class_of_its_own() {
+		// The plugin sets the option back on every load, so only a filter keeps a class.
+		add_filter(
+			'pre_option_woocommerce_shipping_tax_class',
+			static function () {
+				return 'reduced-rate';
+			}
+		);
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CO',
+				'tax_rate_name'     => 'Reduced',
+				'tax_rate_priority' => 1,
+				'tax_rate_compound' => 0,
+				'tax_rate_shipping' => 1,
+				'tax_rate'          => '2',
+				'tax_rate_class'    => 'reduced-rate',
+			)
+		);
+
+		$this->assert_shipping_tax(
+			array(
+				'Checkout'    => 0.2,
+				'REST create' => 0.73,
+				'Recalculate' => 0.2,
+			)
+		);
+	}
+
+	/**
+	 * @testdox A percentage the merchant edited is set back by the lookup, so it changes no path's shipping tax.
+	 */
+	public function test_edited_percentage_does_not_change_shipping_tax() {
+		$this->rest_create();
+		WC_Tax::_update_tax_rate( $this->row_ids()['State Sales Tax'], array( 'tax_rate' => '9.0000' ) );
+
+		$this->start_new_request();
+		$this->assert_taxed( self::ALL_TICKED, array( 'City Tax', 'Special Tax', 'State Sales Tax' ), $this->rest_create(), 'REST create' );
+	}
+
+	/**
+	 * @testdox A compound rate is charged on shipping as on Recalculate, with another rate unticked.
+	 */
+	public function test_compound_rate_beside_an_unticked_rate() {
+		$this->rest_create();
+		WC_Tax::_update_tax_rate( $this->row_ids()['State Sales Tax'], array( 'tax_rate_compound' => 1 ) );
+		$this->untick_shipping( array( 'Special Tax' ) );
+
+		// State is 2.9% of $104.40 and of $10.40: 3.0276 + 0.3016.
+		$this->assert_same_on_every_path(
+			array(
+				'City Tax'        => 4.4,
+				'Special Tax'     => 0.4,
+				'State Sales Tax' => 3.33,
+			),
+			array( 'City Tax', 'State Sales Tax' )
+		);
+	}
+
+	/**
+	 * @testdox An overridden rate is charged on shipping although a rate it replaces is unticked.
+	 */
+	public function test_overridden_rate_is_charged_on_shipping() {
+		$this->rest_create();
+		$this->untick_shipping( array( 'State Sales Tax' ) );
+		add_filter(
+			'woocommerce_services_override_tax_rate',
+			static function () {
+				return 0.01;
+			}
+		);
+
+		$this->assert_same_on_every_path( array( 'Country Tax' => 1.1 ), array( 'Country Tax' ) );
+	}
+}
