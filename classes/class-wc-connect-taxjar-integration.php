@@ -11482,6 +11482,10 @@ class WC_Connect_TaxJar_Integration {
 	 * taken back later leaves nothing changed. An order never edited since the answer has
 	 * nothing stored: its base is what is saved on it before this edit.
 	 *
+	 * Known limit: an address in a state the store has no nexus in gets no tax without a
+	 * request, and that counts as an answer. An order moved there and back in two edits is
+	 * then at a new address, so its lines are taxed until TaxJar answers.
+	 *
 	 * @param WC_Order $order    The edited order.
 	 * @param array    $snapshot Its snapshot, with answered_base, base_changes and address_before.
 	 * @return array What get_answered_tax_base() gives, with this edit.
