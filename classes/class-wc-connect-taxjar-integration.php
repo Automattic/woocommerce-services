@@ -5397,10 +5397,10 @@ class WC_Connect_TaxJar_Integration {
 	 * The answer is the rates to tax shipping at, none when shipping is not taxed. Their
 	 * percentages are TaxJar's for shipping, not what the shared row holds. The rate table
 	 * is left as it is, so everything that reads it without a lookup still gets what it
-	 * did. A lookup that decides nothing about shipping gives null. WooCommerce's result from
-	 * the table then stands in the cart and on Recalculate. The shipping of an order looked up
-	 * outside them is taxed at the shipping rows of the answer, or not at all when it has
-	 * none (see apply_looked_up_order_taxes()):
+	 * did. A lookup that decides nothing about shipping gives null, and shipping is taxed from
+	 * the rate table: in the cart and on Recalculate WooCommerce's result stands, and an order
+	 * looked up outside them reads the table after the lookup saved its rows, when TaxJar
+	 * taxed one of its products (see apply_looked_up_order_taxes()). It decides nothing for:
 	 *
 	 * - A merchant's own shipping tax class, whose rows the merchant chose.
 	 * - A taxable answer without a shipping breakdown, which has no rates to use.
@@ -12982,11 +12982,12 @@ class WC_Connect_TaxJar_Integration {
 
 		$billing = $order->get_address( 'billing' );
 		$result  = array(
-			'line_items'      => $line_items,
-			'rate_ids'        => array(),
-			'response_lines'  => array(),
-			'shipping_answer' => null,
-			'address'         => $this->with_state_code( $this->filter_order_tax_address( $this->get_order_tax_address( $billing, $order->get_address( 'shipping' ), $default_type ), $order ) ),
+			'line_items'           => $line_items,
+			'rate_ids'             => array(),
+			'response_lines'       => array(),
+			'shipping_answer'      => null,
+			'shipping_saved_rates' => false,
+			'address'              => $this->with_state_code( $this->filter_order_tax_address( $this->get_order_tax_address( $billing, $order->get_address( 'shipping' ), $default_type ), $order ) ),
 		);
 
 		foreach ( $groups as $type => $items ) {
@@ -13037,6 +13038,9 @@ class WC_Connect_TaxJar_Integration {
 
 			if ( $type === $default_type ) {
 				$result['shipping_answer'] = $taxes['shipping_answer'] ?? null;
+
+				// The answer leaves shipping to the rate table, see get_shipping_answer().
+				$result['shipping_saved_rates'] = $shipping > 0 && $taxes['has_nexus'] && null === $result['shipping_answer'];
 			}
 		}//end foreach
 
@@ -13210,6 +13214,10 @@ class WC_Connect_TaxJar_Integration {
 		// the lookup then has no rates at all, and the table's tax was kept above.
 		if ( is_array( $lookup['shipping_answer'] ) ) {
 			$shipping_rates = $lookup['shipping_answer']['rates'];
+		} elseif ( $lookup['shipping_saved_rates'] && array_filter( $line_rates ) ) {
+			// Only when TaxJar taxed a product. The saved rates do not know what is in the
+			// order, and shipping of only exempt products may not be taxable.
+			$shipping_rates = $this->find_saved_shipping_rates( $order, $lookup['address'] );
 		} else {
 			$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
 		}
@@ -13316,6 +13324,33 @@ class WC_Connect_TaxJar_Integration {
 		}
 
 		return $notes;
+	}
+
+	/**
+	 * The rates the rate table has for an order's shipping, in the tax class
+	 * WC_Abstract_Order::calculate_taxes() gives it. Only for an order with a taxed product:
+	 * WooCommerce's rule for an order without products is not repeated here.
+	 *
+	 * WooCommerce read the table before the lookup saved its rows, so its own result can be
+	 * missing them.
+	 *
+	 * @param WC_Order $order   The order.
+	 * @param Address  $address The address the order was looked up at.
+	 * @return array
+	 */
+	private function find_saved_shipping_rates( $order, Address $address ) {
+		$tax_class = get_option( 'woocommerce_shipping_tax_class' );
+
+		// Based on the items: Standard when an item has it, or the first class one has.
+		if ( 'inherit' === $tax_class ) {
+			$found = array_intersect( array_merge( array( '' ), WC_Tax::get_tax_class_slugs() ), $order->get_items_tax_classes() );
+			if ( ! $found ) {
+				return array();
+			}
+			$tax_class = reset( $found );
+		}
+
+		return WC_Tax::find_shipping_rates( $address->to_find_rates_args( (string) $tax_class ) );
 	}
 
 	/**

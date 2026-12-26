@@ -79,6 +79,13 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 	private $freight_taxable = true;
 
 	/**
+	 * Whether a taxable answer names the rates for shipping.
+	 *
+	 * @var bool
+	 */
+	private $shipping_breakdown = true;
+
+	/**
 	 * Where orders ship to.
 	 *
 	 * @var array<string, string>
@@ -213,13 +220,15 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 		$rate  = round( array_sum( $rates ), 6 );
 		$lines = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
+			// A product with a tax code is exempt.
+			$exempt  = '' !== (string) ( $line_item['product_tax_code'] ?? '' );
 			$amount  = $line_item['unit_price'] * $line_item['quantity'] - $line_item['discount'];
 			$lines[] = array_merge(
-				$rates,
+				$exempt ? array_fill_keys( array_keys( $rates ), 0.0 ) : $rates,
 				array(
 					'id'                => $line_item['id'],
-					'combined_tax_rate' => $rate,
-					'taxable_amount'    => $amount,
+					'combined_tax_rate' => $exempt ? 0.0 : $rate,
+					'taxable_amount'    => $exempt ? 0.0 : $amount,
 				)
 			);
 		}
@@ -240,7 +249,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 						'breakdown'       => array(
 							'combined_tax_rate' => $rate,
 							'line_items'        => $lines,
-						) + ( $this->freight_taxable ? array( 'shipping' => $shipping ) : array() ),
+						) + ( $this->freight_taxable && $this->shipping_breakdown ? array( 'shipping' => $shipping ) : array() ),
 					),
 				)
 			),
@@ -254,6 +263,22 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 	 */
 	private function product() {
 		return WC_Helper_Product::create_simple_product( true, array( 'regular_price' => '100' ) )->get_id();
+	}
+
+	/**
+	 * A $100 product TaxJar answers at 0%, by the tax code in its tax class.
+	 *
+	 * @return int Product id.
+	 */
+	private function exempt_product() {
+		if ( ! in_array( 'clothing-20010', WC_Tax::get_tax_class_slugs(), true ) ) {
+			WC_Tax::create_tax_class( 'Clothing - 20010', 'clothing-20010' );
+		}
+		$product = wc_get_product( $this->product() );
+		$product->set_tax_class( 'clothing-20010' );
+		$product->save();
+
+		return $product->get_id();
 	}
 
 	/**
@@ -297,9 +322,10 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 	 * Create an order with $10 shipping through the REST API.
 	 *
 	 * @param int[]|null $products Product ids, or null for one $100 product.
+	 * @param array      $extra    Fields to send instead of the usual ones, or beside them.
 	 * @return WC_Order
 	 */
-	private function rest_create( ?array $products = null ) {
+	private function rest_create( ?array $products = null, array $extra = array() ) {
 		$line_items = array();
 		foreach ( $products ?? array( $this->product() ) as $id ) {
 			$line_items[] = array(
@@ -311,7 +337,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 		return $this->rest(
 			'POST',
 			'/wc/v3/orders',
-			array(
+			$extra + array(
 				'billing'        => $this->address,
 				'shipping'       => $this->address,
 				'line_items'     => $line_items,
@@ -569,21 +595,7 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 		$this->untick_shipping( array( 'State Sales Tax' ) );
 
 		$this->start_new_request();
-		$item  = current( $order->get_items() );
-		$order = $this->rest(
-			'PUT',
-			'/wc/v3/orders/' . $order->get_id(),
-			array(
-				'line_items' => array(
-					array(
-						'id'       => $item->get_id(),
-						'quantity' => 2,
-						'total'    => '200.00',
-						'subtotal' => '200.00',
-					),
-				),
-			)
-		);
+		$order = $this->rest_double_quantity( $order );
 
 		$this->assert_taxed(
 			array(
@@ -681,9 +693,9 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 	}
 
 	/**
-	 * @testdox Florida shipping TaxJar does not tax is charged from the rate table, but not yet on a REST order.
+	 * A Miami store shipping to Orlando. TaxJar answers 6.5% and that shipping is not taxable.
 	 */
-	public function test_florida_shipping_taxjar_does_not_tax() {
+	private function sell_in_florida() {
 		$this->set_store( 'US:FL', '33101', 'Miami' );
 		$this->address         = array(
 			'country'   => 'US',
@@ -697,20 +709,338 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 			'state_sales_tax_rate' => 0.06,
 		);
 		$this->freight_taxable = false;
+	}
 
-		$this->assert_shipping_tax(
+	/**
+	 * Double the quantity of an order's product through the REST API.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return WC_Order The order, from the database.
+	 */
+	private function rest_double_quantity( WC_Order $order ) {
+		return $this->rest(
+			'PUT',
+			'/wc/v3/orders/' . $order->get_id(),
 			array(
-				'Checkout'    => 0.65,
-				'REST create' => 0.0,
-				'Recalculate' => 0.65,
+				'line_items' => array(
+					array(
+						'id'       => current( $order->get_items() )->get_id(),
+						'quantity' => 2,
+						'total'    => '200.00',
+						'subtotal' => '200.00',
+					),
+				),
 			)
 		);
 	}
 
 	/**
-	 * @testdox A shipping tax class of its own is charged from the rate table, but not yet on a REST order.
+	 * Mark an order's product as shipped, with WooCommerce's order fulfillments.
+	 *
+	 * @param WC_Order $order Order.
 	 */
-	public function test_shipping_tax_class_of_its_own() {
+	private function ship( WC_Order $order ) {
+		update_option( 'woocommerce_feature_fulfillments_enabled', 'yes' );
+		wc_get_container()->get( Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsController::class )->initialize_fulfillments();
+
+		$fulfillment = new Automattic\WooCommerce\Admin\Features\Fulfillments\Fulfillment();
+		$fulfillment->set_props(
+			array(
+				'entity_type' => WC_Order::class,
+				'entity_id'   => (string) $order->get_id(),
+				'status'      => 'fulfilled',
+			)
+		);
+		$fulfillment->set_items(
+			array(
+				array(
+					'item_id' => current( $order->get_items() )->get_id(),
+					'qty'     => 1,
+				),
+			)
+		);
+		$fulfillment->save();
+	}
+
+	/**
+	 * Rates a merchant unticks "Shipping" on in Florida, and the tax on $10 shipping.
+	 *
+	 * @return array[]
+	 */
+	public function provide_florida_unticked_rates() {
+		return array(
+			'none'  => array( array(), 0.65 ),
+			'State' => array( array( 'State Sales Tax' ), 0.05 ),
+			'all'   => array( array( 'County Tax', 'State Sales Tax' ), 0.0 ),
+		);
+	}
+
+	/**
+	 * @testdox Florida shipping TaxJar does not tax is charged from the rate table on every path.
+	 *
+	 * @dataProvider provide_florida_unticked_rates
+	 *
+	 * @param string[] $unticked Names of the unticked rates.
+	 * @param float    $tax      Shipping tax.
+	 */
+	public function test_florida_shipping_taxjar_does_not_tax( array $unticked, $tax ) {
+		$this->sell_in_florida();
+		$this->rest_create();
+		$this->untick_shipping( $unticked );
+
+		$this->assert_shipping_tax( array_fill_keys( array( 'Checkout', 'REST create', 'Recalculate' ), $tax ) );
+	}
+
+	/**
+	 * @testdox The first order to a Florida address, with no saved rates yet, is charged tax on shipping.
+	 *
+	 * @testWith ["FL"]
+	 *           ["Florida"]
+	 *
+	 * @param string $state State, as the request sends it.
+	 */
+	public function test_first_rest_order_to_a_florida_address( $state ) {
+		$this->sell_in_florida();
+		$this->address['state'] = $state;
+
+		$order = $this->rest_create();
+		$this->assertEqualsWithDelta( 0.65, (float) $order->get_shipping_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 7.15, (float) $order->get_total_tax(), 0.001 );
+		$this->assertEqualsWithDelta( 117.15, (float) $order->get_total(), 0.001 );
+	}
+
+	/**
+	 * @testdox Florida shipping stays untaxed on an exempt order, and when the rule is turned off.
+	 *
+	 * @testWith [true, 0]
+	 *           [false, 6.5]
+	 *
+	 * @param bool  $exempt Whether the order is exempt. If not, the rule is off.
+	 * @param float $tax    The order's tax.
+	 */
+	public function test_florida_shipping_stays_untaxed( $exempt, $tax ) {
+		$this->sell_in_florida();
+		$this->rest_create();
+		$extra = array();
+		if ( $exempt ) {
+			$extra['meta_data'] = array(
+				array(
+					'key'   => 'is_vat_exempt',
+					'value' => 'yes',
+				),
+			);
+		} else {
+			add_filter( 'woocommerce_taxjar_enable_florida_shipping_tax', '__return_false' );
+		}
+
+		$this->start_new_request();
+		$order = $this->rest_create( null, $extra );
+		$this->assertEqualsWithDelta( 0.0, (float) $order->get_shipping_tax(), 0.001 );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox Each shipping line of a Florida order is taxed on its own amount.
+	 *
+	 * @testWith [["10.00", "20.00"], 1.95]
+	 *           [["0.00"], 0]
+	 *
+	 * @param string[] $amounts Shipping lines.
+	 * @param float    $tax     Shipping tax.
+	 */
+	public function test_florida_shipping_lines( array $amounts, $tax ) {
+		$this->sell_in_florida();
+		$lines = array();
+		foreach ( $amounts as $amount ) {
+			$lines[] = array(
+				'method_id'    => 'flat_rate',
+				'method_title' => 'Flat rate',
+				'total'        => $amount,
+			);
+		}
+
+		$order = $this->rest_create( null, array( 'shipping_lines' => $lines ) );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_shipping_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox Shipping based on the cart items' tax class uses the class of the order's only product.
+	 */
+	public function test_florida_shipping_in_the_class_of_the_items() {
+		$this->sell_in_florida();
+		add_filter(
+			'pre_option_woocommerce_shipping_tax_class',
+			static function () {
+				return 'inherit';
+			}
+		);
+		$product = wc_get_product( $this->product() );
+		$product->set_tax_class( 'reduced-rate' );
+		$product->save();
+
+		// There are no Standard rows, so only the Reduced rate rows can give this tax.
+		$this->assert_shipping_tax( array_fill_keys( array( 'Checkout', 'REST create', 'Recalculate' ), 0.65 ), array( $product->get_id() ) );
+		$classes = array_map(
+			static function ( $id ) {
+				return WC_Tax::_get_tax_rate( $id )['tax_rate_class'];
+			},
+			array_values( $this->row_ids() )
+		);
+		$this->assertSame( array( 'reduced-rate' ), array_values( array_unique( $classes ) ) );
+	}
+
+	/**
+	 * @testdox A REST edit of a Florida order made at checkout keeps its shipping tax.
+	 */
+	public function test_rest_edit_keeps_florida_shipping_tax_of_a_checkout_order() {
+		$this->sell_in_florida();
+		$order = $this->checkout();
+		unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		$this->assertEqualsWithDelta( 0.65, (float) $order->get_shipping_tax(), 0.001, 'Checkout' );
+
+		$this->start_new_request();
+		$order = $this->rest_double_quantity( $order );
+		$this->assertEqualsWithDelta( 13.0, (float) $order->get_cart_tax(), 0.001, 'The edit was taxed.' );
+		$this->assertEqualsWithDelta( 0.65, (float) $order->get_shipping_tax(), 0.001, 'REST edit' );
+	}
+
+	/**
+	 * @testdox An edit adds the shipping tax a Florida order was not charged, but not when it is paid, shipped or refunded.
+	 *
+	 * @testWith ["unpaid", 0.65, 13.65]
+	 *           ["paid", 0, 6.5]
+	 *           ["shipped", 0, 6.5]
+	 *           ["refunded", 0, 6.5]
+	 *
+	 * @param string $state        What happened to the order.
+	 * @param float  $shipping_tax Shipping tax after the edit.
+	 * @param float  $tax          The order's tax after the edit.
+	 */
+	public function test_locked_florida_order_keeps_its_tax( $state, $shipping_tax, $tax ) {
+		$this->sell_in_florida();
+		// Saves the rates with Shipping ticked.
+		$this->rest_create();
+		// Charged no shipping tax, as REST orders were before.
+		add_filter( 'woocommerce_taxjar_enable_florida_shipping_tax', '__return_false' );
+		$order = $this->rest_create();
+		remove_filter( 'woocommerce_taxjar_enable_florida_shipping_tax', '__return_false' );
+
+		if ( 'paid' === $state ) {
+			$order->set_date_paid( time() );
+			$order->save();
+		} elseif ( 'shipped' === $state ) {
+			$this->ship( $order );
+		} elseif ( 'refunded' === $state ) {
+			wc_create_refund(
+				array(
+					'order_id' => $order->get_id(),
+					'amount'   => 5,
+				)
+			);
+		}
+
+		$this->start_new_request();
+		$order = $this->rest_double_quantity( wc_get_order( $order->get_id() ) );
+		$this->assertEqualsWithDelta( $shipping_tax, (float) $order->get_shipping_tax(), 0.001 );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * Answers that leave shipping to the rate table, and the shipping tax of a REST order.
+	 *
+	 * @return array[]
+	 */
+	public function provide_orders_with_exempt_products() {
+		return array(
+			'Florida, only exempt'               => array( 'florida', false, 0.0 ),
+			'Florida, exempt and taxable'        => array( 'florida', true, 0.65 ),
+			'no shipping rates, only exempt'     => array( 'no shipping rates', false, 0.0 ),
+			'no shipping rates, with taxable'    => array( 'no shipping rates', true, 0.73 ),
+			// As before: the rates TaxJar answered for shipping.
+			'shipping class, only exempt'        => array( 'shipping class', false, 0.73 ),
+			'shipping class, exempt and taxable' => array( 'shipping class', true, 0.2 ),
+		);
+	}
+
+	/**
+	 * @testdox Shipping of a REST order is taxed from the rate table only when a product is taxed.
+	 *
+	 * @dataProvider provide_orders_with_exempt_products
+	 *
+	 * @param string $answer       Why the answer leaves shipping to the rate table.
+	 * @param bool   $with_taxable Whether the order also has a taxable product.
+	 * @param float  $tax          Shipping tax.
+	 */
+	public function test_shipping_of_exempt_products( $answer, $with_taxable, $tax ) {
+		if ( 'florida' === $answer ) {
+			$this->sell_in_florida();
+		} elseif ( 'shipping class' === $answer ) {
+			$this->give_shipping_its_own_class();
+		}
+		// Saves the rates.
+		$this->rest_create();
+		$this->shipping_breakdown = 'no shipping rates' !== $answer;
+
+		$products = array( $this->exempt_product() );
+		if ( $with_taxable ) {
+			$products[] = $this->product();
+		}
+
+		$this->start_new_request();
+		$this->assertEqualsWithDelta( $tax, (float) $this->rest_create( $products )->get_shipping_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox The payment page's lookup charges tax on Florida shipping.
+	 */
+	public function test_payment_page_charges_florida_shipping() {
+		$this->sell_in_florida();
+		$this->taxjar_down = true;
+		$order             = $this->rest_create();
+		$order->update_meta_data( '_wc_connect_taxjar_lookup_unanswered', (string) $order->get_id() );
+		$order->save();
+
+		$this->start_new_request();
+		$this->taxjar_down = false;
+		do_action( 'before_woocommerce_pay_form', wc_get_order( $order->get_id() ), 'Pay for order', array() );
+
+		$this->assertEqualsWithDelta( 0.65, (float) wc_get_order( $order->get_id() )->get_shipping_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox An order loaded again between its taxes and its totals is charged tax on Florida shipping.
+	 */
+	public function test_order_loaded_again_before_its_totals() {
+		$this->sell_in_florida();
+		$this->taxjar_down = true;
+		$order             = $this->rest_create();
+		$this->taxjar_down = false;
+
+		$this->start_new_request();
+		$order = wc_get_order( $order->get_id() );
+		$order->set_shipping_postcode( '32803' );
+		$order->calculate_taxes();
+
+		$again = wc_get_order( $order->get_id() );
+		$again->calculate_totals( false );
+
+		$this->assertEqualsWithDelta( 6.5, (float) $again->get_cart_tax(), 0.001, 'TaxJar was asked.' );
+		$this->assertEqualsWithDelta( 0.65, (float) $again->get_shipping_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox A taxable answer that names no shipping rates leaves shipping to the rate table on every path.
+	 */
+	public function test_taxable_answer_without_shipping_rates() {
+		$this->shipping_breakdown = false;
+
+		$this->assert_shipping_tax( array_fill_keys( array( 'Checkout', 'REST create', 'Recalculate' ), 0.73 ) );
+	}
+
+	/**
+	 * Tax shipping in the Reduced rate class, at 2%.
+	 */
+	private function give_shipping_its_own_class() {
 		// The plugin sets the option back on every load, so only a filter keeps a class.
 		add_filter(
 			'pre_option_woocommerce_shipping_tax_class',
@@ -730,11 +1060,18 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 				'tax_rate_class'    => 'reduced-rate',
 			)
 		);
+	}
+
+	/**
+	 * @testdox A shipping tax class of its own is charged from the rate table on every path.
+	 */
+	public function test_shipping_tax_class_of_its_own() {
+		$this->give_shipping_its_own_class();
 
 		$this->assert_shipping_tax(
 			array(
 				'Checkout'    => 0.2,
-				'REST create' => 0.73,
+				'REST create' => 0.2,
 				'Recalculate' => 0.2,
 			)
 		);

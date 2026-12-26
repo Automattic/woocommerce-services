@@ -24,6 +24,7 @@
 * Fix   - Tax a line added or changed after Save at its own tax class's rates only, when the order's recorded rates are used.
 * Fix   - Stop an order placed while the tax service does not answer from paying an address's tax twice after an update to 3.7.8, where an older version saved the address's rates under other names.
 * Fix   - Keep a tax rate whose Shipping box is unticked off the shipping of orders created or edited through the REST API, as at checkout.
+* Fix   - Orders with a taxed product that are created or edited through the REST API now get the same shipping tax as at checkout when it comes from the store's tax rates, such as for shipping within Florida.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 
 = 3.7.8 - 2026-12-10 =
