@@ -5297,8 +5297,9 @@ class WC_Connect_TaxJar_Integration {
 	 * percentages are TaxJar's for shipping, not what the shared row holds. The rate table
 	 * is left as it is, so everything that reads it without a lookup still gets what it
 	 * did. A lookup that decides nothing about shipping gives null. WooCommerce's result from
-	 * the table then stands in the cart and on Recalculate, and an order looked up outside
-	 * them is taxed at the rows of the answer (see apply_looked_up_order_taxes()):
+	 * the table then stands in the cart and on Recalculate. The shipping of an order looked up
+	 * outside them is taxed at the shipping rows of the answer, or not at all when it has
+	 * none (see apply_looked_up_order_taxes()):
 	 *
 	 * - A merchant's own shipping tax class, whose rows the merchant chose.
 	 * - A taxable answer without a shipping breakdown, which has no rates to use.
