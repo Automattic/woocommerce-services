@@ -79,12 +79,15 @@ define( 'WC_SERVICES_E2E_TAX_STUB_RATE_IDS_OPTION', 'wc_services_e2e_tax_stub_ra
  * component would still create a rate row, and an extra row is noise in a
  * baseline suite.
  *
+ * @param string $zip ZIP the tax is looked up at.
+ *
  * @return array<string, float>
  */
-function wc_services_e2e_tax_stub_rates() {
+function wc_services_e2e_tax_stub_rates( $zip = '' ) {
 	return array(
 		'state_sales_tax_rate' => 0.0625,
-		'city_tax_rate'        => 0.02,
+		// 78664 is the pickup location's ZIP in pickup-location.spec.ts.
+		'city_tax_rate'        => '78664' === $zip ? 0.01 : 0.02,
 	);
 }
 
@@ -207,7 +210,7 @@ function wc_services_e2e_tax_stub_record_request( $path, $body ) {
  * @return array
  */
 function wc_services_e2e_tax_stub_taxes_response( array $body ) {
-	$rates    = wc_services_e2e_tax_stub_rates();
+	$rates    = wc_services_e2e_tax_stub_rates( isset( $body['to_zip'] ) ? (string) $body['to_zip'] : '' );
 	$combined = array_sum( $rates );
 	$items    = isset( $body['line_items'] ) && is_array( $body['line_items'] ) ? $body['line_items'] : array();
 
@@ -446,8 +449,10 @@ add_action( 'woocommerce_tax_rate_added', 'wc_services_e2e_tax_stub_track_rate' 
 /**
  * Delete the tax rate rows inserted while armed.
  *
- * Only tracked rows are removed, so a store's own rates survive. Rows the
- * plugin has since updated in place keep their ID and are removed too.
+ * Only tracked rows, and rows named after the stub's county, are removed, so a
+ * store's own rates survive. The name finds a row whose ID was lost when two
+ * requests saved the list at the same time. Rows the plugin has since updated in
+ * place keep their ID and are removed too.
  *
  * @return void
  */
@@ -458,12 +463,16 @@ function wc_services_e2e_tax_stub_delete_rates() {
 		return;
 	}
 
-	$ids = get_option( WC_SERVICES_E2E_TAX_STUB_RATE_IDS_OPTION, array() );
+	global $wpdb;
 
-	if ( is_array( $ids ) ) {
-		foreach ( $ids as $id ) {
-			WC_Tax::_delete_tax_rate( absint( $id ) );
-		}
+	$ids = get_option( WC_SERVICES_E2E_TAX_STUB_RATE_IDS_OPTION, array() );
+	$ids = is_array( $ids ) ? $ids : array();
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Test-only support plugin; WooCommerce has no function that finds rates by name.
+	$named_ids = $wpdb->get_col( "SELECT tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rates WHERE tax_rate_name LIKE 'E2E COUNTY%'" );
+
+	foreach ( array_unique( array_map( 'absint', array_merge( $ids, $named_ids ) ) ) as $id ) {
+		WC_Tax::_delete_tax_rate( $id );
 	}
 
 	delete_option( WC_SERVICES_E2E_TAX_STUB_RATE_IDS_OPTION );
