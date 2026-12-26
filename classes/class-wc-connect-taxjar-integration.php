@@ -8584,6 +8584,15 @@ class WC_Connect_TaxJar_Integration {
 			$notes[] = $this->get_unrated_lines_note( $reapplied['untaxed'] );
 		}
 
+		// The notes above name only the rates saved on the order.
+		if ( null !== $reapplied && ! empty( $snapshot['saved_rate_lines'] ) ) {
+			$notes[] = sprintf(
+				/* translators: %s: comma-separated names of order items. */
+				__( 'The store\'s saved tax rates were used for %s.', 'woocommerce-services' ),
+				implode( ', ', array_map( 'wp_strip_all_tags', $snapshot['saved_rate_lines'] ) )
+			);
+		}
+
 		$notes = array_filter( $notes );
 		if ( $notes && ! $quiet ) {
 			$this->add_order_tax_note( $order, implode( ' ', $notes ) );
@@ -11532,7 +11541,8 @@ class WC_Connect_TaxJar_Integration {
 	 * @param WC_Order $order    The order, taxed at the saved rates.
 	 * @param array    $snapshot Its snapshot, with item_taxes and base_changes.
 	 * @param array    $edits    What update_answered_tax_base() gave.
-	 * @return array The snapshot, with 'answered_taxes', by spl_object_id().
+	 * @return array The snapshot, with 'answered_taxes', by spl_object_id(), and
+	 *               'saved_rate_lines', the names of the lines that get the saved rates' tax.
 	 */
 	private function plan_answered_order_taxes( WC_Order $order, array $snapshot, array $edits ) {
 		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
@@ -11545,6 +11555,9 @@ class WC_Connect_TaxJar_Integration {
 			$this->forget_order_item_taxed_tax_class( $item );
 			$snapshot['answered_taxes'][ spl_object_id( $item ) ] = $answered ? false : $item->get_taxes();
 			$snapshot['base_changes']['has_changes']              = $snapshot['base_changes']['has_changes'] || ! $answered || $had_tax;
+			if ( ! $answered ) {
+				$snapshot['saved_rate_lines'][] = $item->get_name();
+			}
 		}
 
 		return $snapshot;

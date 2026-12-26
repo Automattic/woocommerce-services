@@ -8523,4 +8523,38 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			self::tax_row_percents( $renewal )
 		);
 	}
+
+	/**
+	 * @testdox The note of an edit that uses both the rates saved on the order and the store's saved rates names the lines the store's rates were used for.
+	 */
+	public function test_note_names_the_lines_taxed_at_the_stores_saved_rates() {
+		$order   = $this->order_answered_with_no_tax( '' );
+		$order   = $this->rest_update_later( $order, array( 'line_items' => array( self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) ) ) ) );
+		$items   = array_values( $order->get_items() );
+		$address = array_merge( self::address(), array( 'postcode' => '80203' ) );
+		foreach ( array( 'T-shirt', 'Jacket' ) as $index => $name ) {
+			$items[ $index ]->set_name( $name );
+			$items[ $index ]->save();
+		}
+
+		$order = $this->rest_update_later(
+			$order,
+			array(
+				'billing'  => $address,
+				'shipping' => $address,
+			)
+		);
+		$this->assert_tax_and_total( 18.64, 228.64, $order );
+		$note = $this->tax_notes( $order )[0];
+		$this->assertStringContainsString( 'The tax rates already saved on the order were used instead', $note );
+		$this->assertStringEndsWith( 'The store\'s saved tax rates were used for T-shirt, Flat rate.', $note );
+
+		$line  = array(
+			'id'       => $items[1]->get_id(),
+			'subtotal' => '160.00',
+			'total'    => '160.00',
+		);
+		$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
+		$this->assertStringNotContainsString( 'The store\'s saved tax rates', $this->tax_notes( $order )[0], 'Only the rates on the order were used.' );
+	}
 }
