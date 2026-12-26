@@ -8145,4 +8145,135 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->press_button( 'calc_line_taxes', $order );
 		$this->assert_tax_and_total( 1.78, 81.78, $order );
 	}
+
+	/**
+	 * A tax class whose saved rates are missing, an edit, and the tax then of an order with
+	 * a $150 item in the reduced class ($13.31) and a $10 Standard item ($0.89) added.
+	 *
+	 * @return array
+	 */
+	public function provide_edits_with_rates_missing_for_a_class() {
+		return array(
+			'Standard, new address' => array( '', 'address', 18.64 ),
+			'Standard, lowered'     => array( '', 'lower', 14.20 ),
+			'Standard, raised'      => array( '', 'raise', 15.09 ),
+			'Standard, renamed'     => array( '', 'rename', 14.20 ),
+			'Standard, pay page'    => array( '', 'pay', 14.20 ),
+			'reduced, new address'  => array( 'reduced-rate', 'address', 15.09 ),
+			'reduced, lowered'      => array( 'reduced-rate', 'lower', 14.20 ),
+			'reduced, raised'       => array( 'reduced-rate', 'raise', 15.09 ),
+			'reduced, renamed'      => array( 'reduced-rate', 'rename', 14.20 ),
+			'reduced, pay page'     => array( 'reduced-rate', 'pay', 14.20 ),
+		);
+	}
+
+	/**
+	 * @testdox An added item whose tax class has no saved rate any more is taxed as on an order without the "no tax charged" record.
+	 *
+	 * @dataProvider provide_edits_with_rates_missing_for_a_class
+	 *
+	 * @param string $tax_class The class without rates.
+	 * @param string $edit      The edit.
+	 * @param float  $tax       The order's tax after it.
+	 */
+	public function test_added_items_keep_their_tax_when_a_class_has_no_saved_rate( $tax_class, $edit, $tax ) {
+		$added = array();
+		foreach ( array( true, false ) as $has_record ) {
+			$order = $this->order_answered_with_no_tax( '' );
+			$items = array( self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) ), self::one_of( $this->create_priced_product( 10 ) ) );
+			$order = $this->rest_update_later( $order, array( 'line_items' => $items ) );
+			$this->assertEqualsWithDelta( 14.20, (float) $order->get_total_tax(), 0.001, 'Added' );
+			if ( ! $has_record ) {
+				$order->delete_meta_data( '_wc_connect_taxjar_no_tax_charged' );
+				$order->delete_meta_data( '_wc_connect_taxjar_tax_base_edits' );
+				$order->save();
+			}
+			foreach ( WC_Tax::get_rates_for_tax_class( $tax_class ) as $rate ) {
+				WC_Tax::_delete_tax_rate( $rate->tax_rate_id );
+			}
+
+			$item_ids = array_keys( $order->get_items() );
+			$address  = array_merge( self::address(), array( 'postcode' => '80203' ) );
+			$bodies   = array(
+				'address' => array(
+					'billing'  => $address,
+					'shipping' => $address,
+				),
+				'lower'   => self::first_line_at( $order, '40.00' ),
+				'raise'   => array(
+					'line_items' => array(
+						array(
+							'id'       => $item_ids[1],
+							'subtotal' => '160.00',
+							'total'    => '160.00',
+						),
+					),
+				),
+				'rename'  => array( 'billing' => array( 'first_name' => 'Ann' ) ),
+			);
+			if ( 'pay' === $edit ) {
+				$this->start_new_request();
+				$this->show_pay_page( $order );
+				$order = wc_get_order( $order->get_id() );
+			} else {
+				$order = $this->rest_update_later( $order, $bodies[ $edit ] );
+			}
+
+			$lines   = array_map( array( $order, 'get_item' ), array_slice( $item_ids, 1 ) );
+			$added[] = array(
+				$lines[0]->get_taxes()['total'] ? wc_format_decimal( $lines[0]->get_total_tax(), 2 ) : '',
+				wc_format_decimal( $lines[1]->get_total_tax(), 2 ),
+			);
+			if ( $has_record ) {
+				$this->assert_tax_and_total( $tax, (float) $order->get_total() - (float) $order->get_total_tax() + $tax, $order );
+			}
+		}//end foreach
+		$this->assertSame( $added[1], $added[0], 'The added lines' );
+	}
+
+	/**
+	 * @testdox A tax class changed through the REST API during the outage is not taxed again by a later rename.
+	 */
+	public function test_new_tax_class_is_taxed_once_on_an_order_answered_with_no_tax() {
+		$order   = $this->rest_update_later( $this->order_answered_with_no_tax(), array( 'line_items' => array( self::one_of( $this->create_priced_product( 150 ) ) ) ) );
+		$item_id = array_key_last( $order->get_items() );
+		$order   = $this->rest_update_later(
+			$order,
+			array(
+				'line_items' => array(
+					array(
+						'id'        => $item_id,
+						'tax_class' => 'reduced-rate',
+					),
+				),
+			)
+		);
+		$this->assert_tax_and_total( 13.31, 223.31, $order );
+		$this->assertSame( '', $order->get_item( $item_id )->get_meta( '_wc_connect_taxed_tax_class' ) );
+
+		foreach ( WC_Tax::get_rates_for_tax_class( 'reduced-rate' ) as $rate ) {
+			WC_Tax::_update_tax_rate( $rate->tax_rate_id, array( 'tax_rate' => '7.4375' ) );
+		}
+		$this->start_new_request();
+		$this->assert_tax_and_total( 13.31, 223.31, $this->rest_rename_customer( $order ) );
+	}
+
+	/**
+	 * @testdox Another street alone does not tax the lines answered with no tax.
+	 */
+	public function test_new_street_alone_keeps_an_order_answered_with_no_tax_at_no_tax() {
+		$order   = $this->order_answered_with_no_tax();
+		$address = array_merge( self::address(), array( 'address_1' => '99 Other Street' ) );
+		$order   = $this->rest_update_later(
+			$order,
+			array(
+				'billing'  => $address,
+				'shipping' => $address,
+			)
+		);
+		$this->assert_tax_and_total( 0.0, 60.0, $order );
+
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '60.00' ) );
+		$this->assert_tax_and_total( 5.33, 75.33, $order );
+	}
 }

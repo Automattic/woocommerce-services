@@ -8491,6 +8491,9 @@ class WC_Connect_TaxJar_Integration {
 		$answered_base = null;
 		if ( null !== $snapshot['answered_base'] && null !== $lookup && ! is_array( $lookup ) && ( isset( $snapshot['answered_base']['taxes'] ) || $this->unanswered_lookups > $unanswered_before ) ) {
 			$answered_base = $this->update_answered_tax_base( $order, $snapshot );
+			if ( $snapshot['tax_lines'] && ( $snapshot['base_changes']['has_changes'] || null !== $snapshot['address_before'] ) ) {
+				$snapshot = $this->plan_answered_order_taxes( $order, $snapshot, $answered_base );
+			}
 		}
 
 		if ( is_array( $lookup ) ) {
@@ -8537,12 +8540,6 @@ class WC_Connect_TaxJar_Integration {
 				if ( $unanswered && ! $quiet && $order_id && ! isset( $this->orders_created_in_request['ids'][ $order_id ] ) && 'checkout-draft' !== $order->get_status() ) {
 					$this->remember_tax_before_saved_rates( $order, (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'] );
 				}
-			}
-		} elseif ( null !== $answered_base && ( ! empty( $snapshot['base_changes']['has_changes'] ) || null !== $snapshot['address_before'] ) && ! $this->order_got_no_tax( $order ) ) {
-			// Its tax came from the saved rates, and does again, at the address it has now.
-			$snapshot['address_before'] = null;
-			if ( ! $quiet ) {
-				$this->remember_tax_before_saved_rates( $order, (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'] );
 			}
 		} elseif ( $this->order_records_no_tax_charged( $order ) && isset( $this->orders_created_in_request['ids'][ $order_id ] ) ) {
 			// A copy, such as a renewal, keeps the tax copied with it. A line added since is taxed.
@@ -10352,6 +10349,16 @@ class WC_Connect_TaxJar_Integration {
 			// Taxable or not: WooCommerce takes tax off a negative fee whatever its tax status.
 			$is_discount_fee = $this->is_negative_fee( $item );
 
+			// See plan_answered_order_taxes().
+			if ( isset( $snapshot['answered_taxes'][ spl_object_id( $item ) ] ) ) {
+				$planned[] = array(
+					'item'     => $item,
+					'taxes'    => $snapshot['answered_taxes'][ spl_object_id( $item ) ],
+					'run_hook' => false,
+				);
+				continue;
+			}
+
 			// An item the edit left as it was keeps its tax. Not a discount fee: its tax
 			// follows the other items', split below.
 			if ( $is_known && ! in_array( (int) $item_id, $changed_ids, true ) && ! $is_discount_fee ) {
@@ -11505,34 +11512,48 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Take the saved rates' tax off the lines TaxJar answered with no tax, when it does not
-	 * answer for the order as it is now.
+	 * Set the tax plan_reapplied_order_taxes() gives the lines of an order TaxJar answered
+	 * with no tax, once it has tax from the saved rates.
 	 *
-	 * Such a line is one the order had then, in the same tax class and with the same tax
-	 * status, that costs no more. A line added or raised since keeps its tax, on its whole
-	 * amount. So does every line while the order is taxed at another address. A discount fee
-	 * takes off only the tax of the lines that keep theirs.
+	 * None for a line TaxJar answered for. The saved rates' for one without tax that is to be
+	 * taxed now, or in a new tax class. Any other line is taxed as on an order without the
+	 * record, so it keeps its tax when its class has no saved rate.
+	 *
+	 * @param WC_Order $order    The order, taxed at the saved rates.
+	 * @param array    $snapshot Its snapshot, with item_taxes and base_changes.
+	 * @param array    $edits    What update_answered_tax_base() gave.
+	 * @return array The snapshot, with 'answered_taxes', by spl_object_id().
+	 */
+	private function plan_answered_order_taxes( WC_Order $order, array $snapshot, array $edits ) {
+		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
+			$answered = $this->is_line_answered_with_no_tax( $order, $item, $edits );
+			$had_tax  = array_filter( $snapshot['item_taxes'][ 'shipping' === $item->get_type() ? "shipping_$item_id" : $item_id ]['total'] ?? array(), 'floatval' );
+			if ( $this->is_negative_fee( $item ) || ( ! $answered && ( ! array_filter( $item->get_taxes()['total'], 'floatval' ) || ( $had_tax && ! isset( $snapshot['base_changes']['reclassed'][ $item_id ] ) ) ) ) ) {
+				continue;
+			}
+
+			$this->forget_order_item_taxed_tax_class( $item );
+			$snapshot['answered_taxes'][ spl_object_id( $item ) ] = $answered ? false : $item->get_taxes();
+			$snapshot['base_changes']['has_changes']              = $snapshot['base_changes']['has_changes'] || ! $answered || $had_tax;
+		}
+
+		return $snapshot;
+	}
+
+	/**
+	 * Take the saved rates' tax off the lines TaxJar answered with no tax, when it does not
+	 * answer for the order as it is now. A discount fee takes off only the tax of the lines
+	 * that keep theirs.
 	 *
 	 * @param WC_Order $order The order, taxed at the saved or its recorded rates.
 	 * @param array    $edits What update_answered_tax_base() gave.
 	 */
 	private function untax_lines_answered_with_no_tax( WC_Order $order, array $edits ) {
-		if ( null !== $edits['address'] && ! $this->order_is_taxed_at( $order, $edits['address'] ) ) {
-			return;
-		}
-
 		$fees = array();
-		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
+		foreach ( $order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item ) {
 			if ( $this->is_negative_fee( $item ) ) {
 				$fees[] = $item;
-				continue;
-			}
-
-			$now       = self::get_order_item_current_base( $item );
-			$base      = self::get_order_item_tax_base( $edits['items'][ $item_id ] ?? $now );
-			$moved     = self::diff_order_item_tax_base( $base, $now );
-			$is_raised = isset( $moved['total'] ) && $now['total'] > $base['total'];
-			if ( ! $is_raised && ! isset( $moved['tax_class'] ) && ! isset( $moved['tax_status'] ) && ! in_array( (int) $item_id, $edits['added'], true ) ) {
+			} elseif ( $this->is_line_answered_with_no_tax( $order, $item, $edits ) ) {
 				$item->set_taxes( false );
 			}
 		}
@@ -11547,16 +11568,41 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
+	 * Whether a line is one TaxJar answered with no tax.
+	 *
+	 * It is one the order had then, in the same tax class and with the same tax status, that
+	 * costs no more. None is while the order is taxed in another country, state, ZIP code or
+	 * city: another street alone changes nothing.
+	 *
+	 * @param WC_Order      $order The order, with the changes of this request.
+	 * @param WC_Order_Item $item  The line.
+	 * @param array         $edits What update_answered_tax_base() gave.
+	 * @return bool
+	 */
+	private function is_line_answered_with_no_tax( WC_Order $order, $item, array $edits ) {
+		$now   = self::get_order_item_current_base( $item );
+		$base  = self::get_order_item_tax_base( $edits['items'][ $item->get_id() ] ?? $now );
+		$moved = self::diff_order_item_tax_base( $base, $now );
+
+		return ! ( isset( $moved['total'] ) && $now['total'] > $base['total'] )
+			&& ! isset( $moved['tax_class'] )
+			&& ! isset( $moved['tax_status'] )
+			&& ! in_array( (int) $item->get_id(), $edits['added'], true )
+			&& ( null === $edits['address'] || $this->order_is_taxed_at( $order, $edits['address'], 4 ) );
+	}
+
+	/**
 	 * Whether an order is taxed at an address now.
 	 *
 	 * @param WC_Order $order   The order, with the changes of this request.
 	 * @param string[] $address A taxable address tuple, see TAX_BASE_EDITS_META_KEY.
+	 * @param int|null $length  Optional: how many parts of it to compare. All by default.
 	 * @return bool
 	 */
-	private function order_is_taxed_at( WC_Order $order, array $address ) {
+	private function order_is_taxed_at( WC_Order $order, array $address, $length = null ) {
 		$now = $this->filter_order_tax_address( $this->get_order_tax_address( $order->get_address( 'billing' ), $order->get_address( 'shipping' ), $this->get_order_tax_location_type( $order ) ), $order );
 
-		return array_map( 'strval', array_values( $now->to_taxable_tuple() ) ) === $address;
+		return array_slice( array_map( 'strval', array_values( $now->to_taxable_tuple() ) ), 0, $length ) === array_slice( $address, 0, $length );
 	}
 
 	/**
