@@ -455,7 +455,8 @@ class WC_Connect_TaxJar_Integration {
 	 * has no tax lines, and a recalculation that changes nothing keeps it at no tax. When a
 	 * lookup gets no answer, the lines TaxJar answered for keep no tax, and what was added
 	 * or raised since is taxed at the store's saved rates: the record then stays beside
-	 * that tax until TaxJar answers. See record_no_tax_charged().
+	 * that tax until TaxJar answers, the order screen changes the order, or it is locked.
+	 * See record_no_tax_charged().
 	 */
 	private const NO_TAX_CHARGED_META_KEY = '_wc_connect_taxjar_no_tax_charged';
 
@@ -663,6 +664,14 @@ class WC_Connect_TaxJar_Integration {
 	private $order_items_added_since_tax = array();
 
 	/**
+	 * Orders with tax that keep their "no tax charged" record in this request, by order id:
+	 * a REST or app edit keeps it with the stored edits. See remember_answered_tax_base().
+	 *
+	 * @var array<int, true>
+	 */
+	private $no_tax_records_kept_in_request = array();
+
+	/**
 	 * Tax classes Recalculate moves an order's lines to, by order id, then line id: each
 	 * line's product's own current class. Found before the lookup, which asks about the lines
 	 * in these classes, and applied once WooCommerce has saved the order screen's form.
@@ -837,7 +846,8 @@ class WC_Connect_TaxJar_Integration {
 	 *
 	 * On an order with that record, a REST or app edit whose lookup gets no answer writes it
 	 * too (see remember_answered_tax_base()): the lines it holds what TaxJar answered for
-	 * stay untaxed while they cost no more. 'items' then also has the lines taken off.
+	 * stay untaxed while they cost no more. 'items' then also has the lines taken off. Once
+	 * the order has tax, an order screen edit takes both off (see end_no_tax_record()).
 	 *
 	 * An array: 'order_id', so a copy on another order does not count; 'items', the tax
 	 * base each changed line was taxed on (see get_order_item_tax_base()), by item id;
@@ -1273,6 +1283,7 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'admin_init', array( $this, 'record_admin_ajax_user' ), PHP_INT_MIN );
 
 		// Calculate Taxes for Backend Orders (Woo 2.6+).
+		add_action( 'woocommerce_before_save_order_items', Closure::fromCallable( array( $this, 'end_no_tax_record_before_saving_items' ) ), 5, 1 );
 		add_action( 'woocommerce_before_save_order_items', array( $this, 'calculate_backend_totals' ), 20 );
 		add_action( 'woocommerce_saved_order_items', array( $this, 'keep_charged_tax_after_saving_order_items' ), 10, 1 );
 		add_action( 'woocommerce_saved_order_items', Closure::fromCallable( array( $this, 'move_recalculated_lines_to_product_tax_class' ) ), 10, 1 );
@@ -8481,10 +8492,19 @@ class WC_Connect_TaxJar_Integration {
 		// A lookup before the customer pays that fails again says nothing here: the payment
 		// page can be shown many times. See look_up_order_before_payment().
 		$quiet = ! is_array( $lookup ) && isset( $this->quiet_order_lookups[ $order_id ] );
-		// What TaxJar answered with no tax, on an order it does not answer for now.
+		// What TaxJar answered with no tax, on an order it gives no tax for now. A refused
+		// address counts only once an earlier edit got no answer. An order created in this
+		// request, or one with tax and no stored edits of its own, has a copied record, as a
+		// renewal has: it keeps the tax copied with it.
 		$answered_base = null;
-		if ( $this->unanswered_lookups > $unanswered_before && $this->order_records_no_tax_charged( $order ) ) {
-			$answered_base = $this->remember_answered_tax_base( $order, $snapshot );
+		$has_record    = $this->order_records_no_tax_charged( $order );
+		$is_copy       = $has_record && isset( $this->orders_created_in_request['ids'][ $order_id ] );
+		$has_edits     = $has_record && array_filter( $this->get_order_tax_base_edits( $order ) );
+		if ( $has_record && ! $is_copy && ! is_array( $lookup ) && ( $has_edits || ( empty( $snapshot['tax_lines'] ) && $this->unanswered_lookups > $unanswered_before ) ) ) {
+			$this->no_tax_records_kept_in_request[ $order_id ] = true;
+			if ( null !== $lookup ) {
+				$answered_base = $this->remember_answered_tax_base( $order, $snapshot );
+			}
 		}
 
 		if ( is_array( $lookup ) ) {
@@ -8538,7 +8558,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( ! $quiet ) {
 				$this->remember_tax_before_saved_rates( $order, (float) $snapshot['cart_tax'] + (float) $snapshot['shipping_tax'] );
 			}
-		} elseif ( empty( $snapshot['base_changes']['has_changes'] ) ) {
+		} elseif ( $is_copy || empty( $snapshot['base_changes']['has_changes'] ) ) {
 			$this->restore_order_taxes( $order, $snapshot );
 		} elseif ( ! $this->snapshot_records_tax_rates( $snapshot ) ) {
 			$this->restore_order_taxes( $order, $snapshot );
@@ -11240,6 +11260,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function start_unanswered_recalculation( $args, $order ) {
 		if ( $this->is_order_screen_edit( $order ) ) {
+			$this->end_no_tax_record( $order );
 			$this->start_order_screen_edit( $args, $order );
 		}
 
@@ -11254,20 +11275,11 @@ class WC_Connect_TaxJar_Integration {
 				foreach ( $edits['items'] ?? array() as $item_id => $base ) {
 					$this->order_item_base_before_save[ (int) $item_id ] = self::get_order_item_tax_base( (array) $base );
 				}
-				$added = array_fill_keys( $edits['added'] ?? array(), true );
-				if ( $this->order_records_no_tax_charged( $order ) ) {
-					// A line a REST or app edit added has the saved rates' tax already.
-					foreach ( $this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['item_taxes'] as $item_id => $taxes ) {
-						if ( array_filter( array_map( 'floatval', $taxes['total'] ?? array() ) ) ) {
-							unset( $added[ $item_id ] );
-						}
-					}
-				}
-				$this->order_items_added_since_tax[ (int) $order->get_id() ] = $added;
+				$this->order_items_added_since_tax[ (int) $order->get_id() ] = array_fill_keys( $edits['added'] ?? array(), true );
 
 				$this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['base_changes'] = $this->find_order_tax_base_changes( $order );
-			}//end if
-		}//end if
+			}
+		}
 	}
 
 	/**
@@ -11478,16 +11490,40 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * Take the remembered edits off an order. See TAX_BASE_EDITS_META_KEY.
+	 * End the "no tax charged" record of an order that has tax from the saved rates, with
+	 * what TaxJar answered for. See remember_answered_tax_base().
 	 *
-	 * A "no tax charged" record beside tax goes with them: without what TaxJar answered
-	 * for, it cannot say which of the order's lines had no tax.
+	 * An order screen edit does it before it changes anything: the tax it saves is the
+	 * merchant's, and a later edit must not take it off a line TaxJar taxed none of once.
 	 *
-	 * @param WC_Order $order The order. Not saved here.
+	 * @param mixed $order The order. Not saved here.
+	 * @return bool Whether it had such a record.
 	 */
-	private function delete_order_tax_base_edits( WC_Order $order ) {
+	private function end_no_tax_record( $order ) {
+		if ( ! $order instanceof WC_Order || ! $order->get_taxes() || ! $this->order_records_no_tax_charged( $order ) ) {
+			return false;
+		}
+
+		$order->delete_meta_data( self::NO_TAX_CHARGED_META_KEY );
 		$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
-		$this->update_no_tax_charged( $order, false );
+
+		return true;
+	}
+
+	/**
+	 * End the record before the order screen's Save, Update or Recalculate, or another
+	 * button pressed while a line is edited, saves the form. See end_no_tax_record().
+	 *
+	 * Hooked to woocommerce_before_save_order_items by init(), before
+	 * calculate_backend_totals() reads the order.
+	 *
+	 * @param mixed $order_id The order whose items are about to be saved.
+	 */
+	private function end_no_tax_record_before_saving_items( $order_id ) {
+		$order = wc_get_order( absint( $order_id ) );
+		if ( $this->end_no_tax_record( $order ) ) {
+			$order->save_meta_data();
+		}
 	}
 
 	/**
@@ -11593,6 +11629,8 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
+		// The added lines wait for Recalculate, as on any order with tax.
+		$this->end_no_tax_record( $order );
 		$edits = $this->get_order_tax_base_edits( $order );
 		foreach ( $added_items as $item ) {
 			if ( $item instanceof WC_Order_Item && $item->get_id() && (int) $item->get_order_id() === (int) $order->get_id() ) {
@@ -11655,7 +11693,7 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function forget_order_tax_base_edits( $args, $order ) {
 		if ( $order instanceof WC_Order && $order->get_id() && isset( $this->unanswered_recalculations[ (int) $order->get_id() ] ) && empty( $this->unanswered_recalculation_snapshots[ (int) $order->get_id() ]['only_if_kept'] ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) ) {
-			$this->delete_order_tax_base_edits( $order );
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 		}
 	}
 
@@ -11687,7 +11725,8 @@ class WC_Connect_TaxJar_Integration {
 	 */
 	private function forget_locked_order_tax_base_edits( $order ) {
 		if ( $order instanceof WC_Order && $order->get_id() && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY ) && $this->order_tax_is_locked( $order ) ) {
-			$this->delete_order_tax_base_edits( $order );
+			$this->end_no_tax_record( $order );
+			$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 		}
 	}
 
@@ -11796,7 +11835,7 @@ class WC_Connect_TaxJar_Integration {
 					$notes[] = $this->get_unrated_lines_note( $lines['untaxed'] );
 					$this->mark_unanswered_lookup( $order );
 					// Named once: the other lines are taxed as the order is now.
-					$this->delete_order_tax_base_edits( $order );
+					$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 					if ( $this->is_order_screen_edit( $order ) ) {
 						$this->forget_order_tax_edit( $order );
 					}
@@ -12062,7 +12101,7 @@ class WC_Connect_TaxJar_Integration {
 		if ( $asked || $changed ) {
 			$this->mark_unanswered_lookup( $order );
 		}
-		$this->delete_order_tax_base_edits( $order );
+		$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
 
 		$notes = array_filter( $notes );
 		if ( $notes && ( $moved || ! ( $was_unanswered && $noted && ! $changed ) ) ) {
@@ -13960,17 +13999,19 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Set or remove the "no tax charged" record on an order. Saved with the order.
 	 *
-	 * An order with tax loses it, unless the tax service did not answer and the order still
-	 * has what it answered with no tax before (see remember_answered_tax_base()).
+	 * An order with tax loses it, unless a REST or app edit taxed only what the tax service
+	 * gave no answer for (see untax_lines_answered_with_no_tax()).
 	 *
 	 * @param WC_Order $order    The order.
 	 * @param bool     $answered Whether a TaxJar answer was applied to it.
 	 */
 	private function update_no_tax_charged( WC_Order $order, $answered ) {
 		if ( $order->get_taxes() ) {
-			$keeps_record = ! $answered && $this->order_records_unanswered_lookup( $order ) && $order->meta_exists( self::TAX_BASE_EDITS_META_KEY );
-			if ( ! $keeps_record && $order->meta_exists( self::NO_TAX_CHARGED_META_KEY ) ) {
+			if ( $order->meta_exists( self::NO_TAX_CHARGED_META_KEY ) && ( $answered || ! isset( $this->no_tax_records_kept_in_request[ (int) $order->get_id() ] ) ) ) {
 				$order->delete_meta_data( self::NO_TAX_CHARGED_META_KEY );
+				if ( $this->order_records_unanswered_lookup( $order ) ) {
+					$order->delete_meta_data( self::TAX_BASE_EDITS_META_KEY );
+				}
 			}
 			return;
 		}

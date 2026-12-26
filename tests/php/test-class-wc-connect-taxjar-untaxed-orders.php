@@ -7813,4 +7813,255 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 			'6%'     => array( 'answer', 12.60 ),
 		);
 	}
+
+	/**
+	 * An order answered with no tax to which a $150 item was added during the outage: the
+	 * saved rates tax only that item, $13.31. Then the next request.
+	 *
+	 * @param array $more Optional: more REST fields of the edit.
+	 * @return WC_Order
+	 */
+	private function order_with_a_taxed_item_added( array $more = array() ) {
+		$order = $this->rest_update_later( $this->order_answered_with_no_tax(), array( 'line_items' => array( self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) ) ) ) + $more );
+		$this->start_new_request();
+
+		return $order;
+	}
+
+	/**
+	 * Save an order's lines on the order screen with a tax typed on one of them, all of it
+	 * in the first tax row.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param int      $item_id The line.
+	 * @param string   $tax     The tax typed.
+	 * @return WC_Order The order read back.
+	 */
+	private function press_save_with_typed_tax( WC_Order $order, $item_id, $tax ) {
+		$form = $this->order_screen_form( $order );
+		foreach ( array( 'line_tax', 'line_subtotal_tax' ) as $field ) {
+			$rate_ids                   = array_keys( $form[ $field ][ $item_id ] );
+			$form[ $field ][ $item_id ] = array( $rate_ids[0] => $tax ) + array_fill_keys( $rate_ids, '' );
+		}
+
+		return $this->press_save( $order, $form );
+	}
+
+	/**
+	 * Order screen edits of an order with a taxed item added during an outage, and the tax
+	 * each gives.
+	 *
+	 * @return array
+	 */
+	public function provide_order_screen_edits_after_an_added_item() {
+		return array(
+			'Save, tax typed'        => array( 'save', 17.75 ),
+			'Update, nothing edited' => array( 'update', 13.31 ),
+			'Recalculate'            => array( 'calc_line_taxes', 18.64 ),
+			'Add item(s)'            => array( 'add_item', 13.31 ),
+			'delete a line'          => array( 'remove_order_item', 5.33 ),
+			// WooCommerce keeps the order's tax total when a row is deleted.
+			'delete a tax row'       => array( 'remove_order_tax', 13.31 ),
+			'Add fee'                => array( 'add_order_fee', 20.42 ),
+			'apply a coupon'         => array( 'add_coupon_discount', 17.75 ),
+			'remove a coupon'        => array( 'remove_order_coupon', 18.64 ),
+		);
+	}
+
+	/**
+	 * @testdox The tax an order screen edit leaves on an order answered with no tax is not changed by a later unanswered edit or by the payment page.
+	 *
+	 * @dataProvider provide_order_screen_edits_after_an_added_item
+	 *
+	 * @param string $edit The order screen edit.
+	 * @param float  $tax  The tax it leaves.
+	 */
+	public function test_order_screen_tax_outlasts_a_no_tax_record( $edit, $tax ) {
+		$this->create_ten_dollar_coupon();
+		$coupon  = array( 'coupon' => 'ten-off' );
+		$order   = $this->order_with_a_taxed_item_added( 'remove_order_coupon' === $edit ? array( 'coupon_lines' => array( array( 'code' => 'ten-off' ) ) ) : array() );
+		$item_id = array_key_first( $order->get_items() );
+		$tax_ids = array_keys( $order->get_taxes() );
+
+		if ( 'save' === $edit ) {
+			$order = $this->press_save_with_typed_tax( $order, $item_id, '4.44' );
+		} elseif ( 'update' === $edit ) {
+			$order = $this->press_update( $order, $this->order_screen_form( $order ) );
+		} elseif ( 'add_item' === $edit ) {
+			$this->press_add_items( $order, $this->create_priced_product( 150, 'reduced-rate' ) );
+			$order = wc_get_order( $order->get_id() );
+		} else {
+			$post  = array(
+				'remove_order_item'   => array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ),
+				'remove_order_tax'    => array( 'rate_id' => $tax_ids[0] ),
+				'add_order_fee'       => array( 'amount' => '20' ),
+				'add_coupon_discount' => $coupon,
+				'remove_order_coupon' => $coupon,
+			);
+			$order = $this->press_button( $edit, $order, $post[ $edit ] ?? array() );
+		}
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The order screen' );
+
+		$this->start_new_request();
+		$order = $this->rest_rename_customer( $order );
+		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'A REST edit' );
+
+		$this->start_new_request();
+		$this->show_pay_page( $order );
+		$this->assertEqualsWithDelta( $tax, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001, 'The payment page' );
+	}
+
+	/**
+	 * @testdox The tax typed on an added item stays when a REST edit during the outage lowers another line.
+	 */
+	public function test_tax_typed_on_an_added_item_stays_when_another_line_is_lowered() {
+		$order = $this->order_with_a_taxed_item_added();
+		$order = $this->press_save_with_typed_tax( $order, array_key_last( $order->get_items() ), '9.00' );
+		$this->assertEqualsWithDelta( 9.0, (float) $order->get_total_tax(), 0.001, 'Typed' );
+
+		$order  = $this->rest_update_later( $order, self::first_line_at( $order, '40.00' ) );
+		$jacket = $order->get_item( array_key_last( $order->get_items() ) );
+		$this->assertEqualsWithDelta( 9.0, (float) $jacket->get_total_tax(), 0.001, 'The typed tax' );
+	}
+
+	/**
+	 * @testdox A renewal made during the outage, and a later edit of it, has the tax of its subscription, whose lines the tax service had answered with no tax.
+	 *
+	 * @dataProvider provide_edits_before_a_renewal
+	 *
+	 * @param bool  $adds_item Whether the edit before it adds a $150 item, or lowers a line.
+	 * @param float $tax       The tax of the subscription.
+	 */
+	public function test_renewal_has_the_tax_of_a_subscription_answered_with_no_tax( $adds_item, $tax ) {
+		$source = $this->order_answered_with_no_tax();
+		$source = $this->rest_update_later(
+			$source,
+			array(
+				'shipping_lines' => array(
+					array(
+						'id'        => array_key_first( $source->get_items( 'shipping' ) ),
+						'method_id' => null,
+					),
+				),
+			)
+		);
+		$source = $this->rest_update_later( $source, $adds_item ? array( 'line_items' => array( self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) ) ) ) : self::first_line_at( $source, '40.00' ) );
+		$this->assertEqualsWithDelta( $tax, (float) $source->get_total_tax(), 0.001, 'The subscription' );
+
+		$this->start_new_request();
+		$renewal = $this->create_renewal( $source );
+		$this->assertEqualsWithDelta( $tax, (float) $renewal->get_total_tax(), 0.001, 'The renewal' );
+		$this->assertEqualsWithDelta( (float) $source->get_total(), (float) $renewal->get_total(), 0.001, 'Its total' );
+		$this->assertEqualsWithDelta( $tax, (float) wc_get_order( $source->get_id() )->get_total_tax(), 0.001, 'The subscription after it' );
+
+		$this->start_new_request();
+		$renewal = $this->rest_rename_customer( $renewal );
+		$this->assertEqualsWithDelta( $tax, (float) $renewal->get_total_tax(), 0.001, 'The renewal, edited' );
+	}
+
+	/**
+	 * Edits before a renewal, and the tax they leave.
+	 *
+	 * @return array
+	 */
+	public function provide_edits_before_a_renewal() {
+		return array(
+			'a line lowered' => array( false, 0.0 ),
+			'an item added'  => array( true, 13.31 ),
+		);
+	}
+
+	/**
+	 * @testdox An order copied without a lookup from one with a taxed item added keeps that tax through its own unanswered edit.
+	 */
+	public function test_copied_no_tax_record_beside_tax_does_not_untax_the_copy() {
+		$source = $this->order_with_a_taxed_item_added();
+		$copy   = wc_create_order();
+		$copy->set_address( self::address(), 'billing' );
+		$copy->set_address( self::address(), 'shipping' );
+		foreach ( $source->get_items( array( 'line_item', 'shipping', 'tax' ) ) as $item ) {
+			$item = clone $item;
+			$item->set_id( 0 );
+			$copy->add_item( $item );
+		}
+		foreach ( $source->get_meta_data() as $meta ) {
+			$copy->update_meta_data( $meta->key, $meta->value );
+		}
+		$copy->set_cart_tax( $source->get_cart_tax() );
+		$copy->set_total( $source->get_total() );
+		$copy->save();
+
+		$copy = $this->rest_update_later(
+			$copy,
+			array(
+				'fee_lines' => array(
+					array(
+						'name'       => 'Gift wrap',
+						'total'      => '20.00',
+						'tax_status' => 'none',
+					),
+				),
+			)
+		);
+		$this->assertEqualsWithDelta( 13.31, (float) $copy->get_total_tax(), 0.001 );
+	}
+
+	/**
+	 * @testdox An address refused after an outage follows the same rule as no answer: the line raised and set back is not taxed, and the record stays with the stored edits.
+	 */
+	public function test_refusal_after_an_outage_compares_with_the_amount_answered_with_no_tax() {
+		$order = $this->order_answered_with_no_tax();
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '60.00' ) );
+		$this->assert_tax_and_total( 5.33, 75.33, $order );
+
+		$this->taxjar = 'zip_not_in_state';
+		foreach ( array(
+			'50.00' => 0.0,
+			'60.00' => 5.33,
+		) as $amount => $tax ) {
+			$order = $this->rest_update_later( $order, self::first_line_at( $order, $amount ) );
+			$this->assert_tax_and_total( $tax, (float) $amount + 10 + $tax, $order );
+			$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ) );
+			$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+		}
+
+		$this->start_new_request();
+		$order = $this->rest_rename_customer( $order );
+		$this->assert_tax_and_total( 5.33, 75.33, $order );
+	}
+
+	/**
+	 * @testdox An address refused for the first edit of an order answered with no tax keeps it at no tax.
+	 */
+	public function test_refusal_without_stored_edits_keeps_no_tax() {
+		$order        = $this->order_answered_with_no_tax();
+		$this->taxjar = 'zip_not_in_state';
+		$order        = $this->rest_update_later( $order, self::first_line_at( $order, '60.00' ) );
+
+		$this->assert_tax_and_total( 0.0, 70.0, $order );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
+
+	/**
+	 * @testdox Recalculate without saved rates keeps the tax of a shipping line added through the REST API during the outage.
+	 */
+	public function test_recalculate_keeps_the_tax_of_shipping_added_to_an_order_answered_with_no_tax() {
+		$order = $this->rest_update_later(
+			$this->order_answered_with_no_tax(),
+			array(
+				'shipping_lines' => array(
+					array(
+						'method_id'    => 'flat_rate',
+						'method_title' => 'Express',
+						'total'        => '20.00',
+					),
+				),
+			)
+		);
+		$this->assert_tax_and_total( 1.78, 81.78, $order );
+
+		$this->reset_rate_table();
+		$order = $this->press_button( 'calc_line_taxes', $order );
+		$this->assert_tax_and_total( 1.78, 81.78, $order );
+	}
 }
