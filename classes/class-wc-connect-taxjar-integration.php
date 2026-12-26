@@ -5399,8 +5399,8 @@ class WC_Connect_TaxJar_Integration {
 	 * is left as it is, so everything that reads it without a lookup still gets what it
 	 * did. A lookup that decides nothing about shipping gives null, and shipping is taxed from
 	 * the rate table: in the cart and on Recalculate WooCommerce's result stands, and an order
-	 * looked up outside them reads the table after the lookup saved its rows (see
-	 * find_saved_shipping_rates()). It decides nothing for:
+	 * looked up outside them reads the table after the lookup saved its rows, when TaxJar
+	 * taxed one of its products (see apply_looked_up_order_taxes()). It decides nothing for:
 	 *
 	 * - A merchant's own shipping tax class, whose rows the merchant chose.
 	 * - A taxable answer without a shipping breakdown, which has no rates to use.
@@ -13214,7 +13214,9 @@ class WC_Connect_TaxJar_Integration {
 		// the lookup then has no rates at all, and the table's tax was kept above.
 		if ( is_array( $lookup['shipping_answer'] ) ) {
 			$shipping_rates = $lookup['shipping_answer']['rates'];
-		} elseif ( $lookup['shipping_saved_rates'] ) {
+		} elseif ( $lookup['shipping_saved_rates'] && array_filter( $line_rates ) ) {
+			// Only when TaxJar taxed a product. The saved rates do not know what is in the
+			// order, and shipping of only exempt products may not be taxable.
 			$shipping_rates = $this->find_saved_shipping_rates( $order, $lookup['address'] );
 		} else {
 			$shipping_rates = empty( $lookup['rate_ids']['shipping'] ) ? array() : $this->get_looked_up_rates( $lookup['rate_ids']['shipping'] );
@@ -13326,7 +13328,8 @@ class WC_Connect_TaxJar_Integration {
 
 	/**
 	 * The rates the rate table has for an order's shipping, in the tax class
-	 * WC_Abstract_Order::calculate_taxes() gives it.
+	 * WC_Abstract_Order::calculate_taxes() gives it. Only for an order with a taxed product:
+	 * WooCommerce's rule for an order without products is not repeated here.
 	 *
 	 * WooCommerce read the table before the lookup saved its rows, so its own result can be
 	 * missing them.
