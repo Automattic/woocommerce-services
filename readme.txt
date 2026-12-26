@@ -86,7 +86,7 @@ This plugin relies on the following external services:
 * Fix   - Remove $0 tax lines from older subscriptions before their next renewal, so renewal orders no longer copy them.
 * Fix   - Take only the tax the order was charged off a discount fee that is not taxable, the same in the cart, at checkout, on Recalculate and through the REST API.
 * Fix   - Keep an unpaid order's tax when Recalculate is pressed while the tax service does not answer.
-* Fix   - Tax an item added to an order the tax service had answered with no tax, or raised in price, at the store's saved tax rates when the order is edited while the tax service does not answer.
+* Fix   - Use the store's saved tax rates for a new item, a raised price or a new address on an order the tax service had answered with no tax, when the order is edited while the tax service does not answer.
 * Fix   - Recalculate taxes each line in its product's current tax class on an order not yet paid or shipped, unless the line was given another class on purpose.
 * Fix   - Stop a line whose tax class changed without a tax recalculation from lending its old rates to its new class.
 * Fix   - Keep the tax an order was charged when it is edited after a refund, also when it has no payment date.

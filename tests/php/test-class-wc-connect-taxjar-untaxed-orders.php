@@ -7848,80 +7848,161 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
-	 * Order screen edits of an order with a taxed item added during an outage, and the tax
-	 * each gives.
+	 * Order screen edits of an order with a taxed item added during an outage. The tax each
+	 * leaves, then the tax after a REST edit of the name, one that lowers the $50 line to
+	 * $40, and one that raises it back.
 	 *
 	 * @return array
 	 */
 	public function provide_order_screen_edits_after_an_added_item() {
 		return array(
-			'Save, tax typed'        => array( 'save', 17.75 ),
-			'Update, nothing edited' => array( 'update', 13.31 ),
-			'Recalculate'            => array( 'calc_line_taxes', 18.64 ),
-			'Add item(s)'            => array( 'add_item', 13.31 ),
-			'delete a line'          => array( 'remove_order_item', 5.33 ),
+			'Save, tax typed on the $50 line'   => array( 'save', array( 17.75, 17.75, 15.26, 15.75 ) ),
+			'Save, tax typed on the added item' => array( 'save_added', array( 9.0, 9.0, 9.0, 9.0 ) ),
+			'Update, nothing edited'            => array( 'update', array( 13.31, 13.31, 13.31, 13.31 ) ),
+			'Update, new address'               => array( 'update_address', array( 13.31, 13.31, 13.31, 13.31 ) ),
+			'Recalculate'                       => array( 'calc_line_taxes', array( 18.64, 18.64, 17.75, 18.64 ) ),
+			'Add item(s)'                       => array( 'add_item', array( 13.31, 13.31, 13.31, 13.31 ) ),
+			'delete a line'                     => array( 'remove_order_item', array( 5.33, 5.33, 4.44, 5.33 ) ),
 			// WooCommerce keeps the order's tax total when a row is deleted.
-			'delete a tax row'       => array( 'remove_order_tax', 13.31 ),
-			'Add fee'                => array( 'add_order_fee', 20.42 ),
-			'apply a coupon'         => array( 'add_coupon_discount', 17.75 ),
-			'remove a coupon'        => array( 'remove_order_coupon', 18.64 ),
+			'delete a tax row'                  => array( 'remove_order_tax', array( 13.31, 13.31, 13.31, 13.31 ) ),
+			'delete all tax rows'               => array( 'remove_all_taxes', array( 13.31, 0.0, 0.0, 0.0 ) ),
+			'Add fee'                           => array( 'add_order_fee', array( 20.42, 20.42, 19.53, 20.42 ) ),
+			'apply a coupon'                    => array( 'add_coupon_discount', array( 17.75, 17.75, 17.31, 18.20 ) ),
+			'remove a coupon'                   => array( 'remove_order_coupon', array( 18.64, 18.64, 17.75, 18.64 ) ),
 		);
 	}
 
 	/**
-	 * @testdox The tax an order screen edit leaves on an order answered with no tax is not changed by a later unanswered edit or by the payment page.
+	 * Edit an order with a taxed item added on the order screen.
 	 *
-	 * @dataProvider provide_order_screen_edits_after_an_added_item
-	 *
-	 * @param string $edit The order screen edit.
-	 * @param float  $tax  The tax it leaves.
+	 * @param WC_Order $order Order.
+	 * @param string   $edit  An edit of provide_order_screen_edits_after_an_added_item().
+	 * @return WC_Order The order read back.
 	 */
-	public function test_order_screen_tax_outlasts_a_no_tax_record( $edit, $tax ) {
-		$this->create_ten_dollar_coupon();
-		$coupon  = array( 'coupon' => 'ten-off' );
-		$order   = $this->order_with_a_taxed_item_added( 'remove_order_coupon' === $edit ? array( 'coupon_lines' => array( array( 'code' => 'ten-off' ) ) ) : array() );
-		$item_id = array_key_first( $order->get_items() );
-		$tax_ids = array_keys( $order->get_taxes() );
+	private function edit_on_the_order_screen( WC_Order $order, $edit ) {
+		$item_ids = array_keys( $order->get_items() );
+		$tax_ids  = array_keys( $order->get_taxes() );
 
-		if ( 'save' === $edit ) {
-			$order = $this->press_save_with_typed_tax( $order, $item_id, '4.44' );
-		} elseif ( 'update' === $edit ) {
-			$order = $this->press_update( $order, $this->order_screen_form( $order ) );
-		} elseif ( 'add_item' === $edit ) {
-			$this->press_add_items( $order, $this->create_priced_product( 150, 'reduced-rate' ) );
-			$order = wc_get_order( $order->get_id() );
-		} else {
-			$post  = array(
-				'remove_order_item'   => array( 'order_item_ids' => array( array_key_last( $order->get_items() ) ) ),
-				'remove_order_tax'    => array( 'rate_id' => $tax_ids[0] ),
-				'add_order_fee'       => array( 'amount' => '20' ),
-				'add_coupon_discount' => $coupon,
-				'remove_order_coupon' => $coupon,
-			);
-			$order = $this->press_button( $edit, $order, $post[ $edit ] ?? array() );
+		switch ( $edit ) {
+			case 'save':
+				return $this->press_save_with_typed_tax( $order, $item_ids[0], '4.44' );
+			case 'save_added':
+				return $this->press_save_with_typed_tax( $order, $item_ids[1], '9.00' );
+			case 'update':
+				return $this->press_update( $order, $this->order_screen_form( $order ) );
+			case 'update_address':
+				$props = array(
+					'billing_postcode'  => '80203',
+					'shipping_postcode' => '80203',
+				);
+				return $this->press_update( $order, $this->order_screen_form( $order ), $props );
+			case 'add_item':
+				$this->press_add_items( $order, $this->create_priced_product( 150, 'reduced-rate' ) );
+				return wc_get_order( $order->get_id() );
+			case 'remove_all_taxes':
+				$this->press_button( 'remove_order_tax', $order, array( 'rate_id' => $tax_ids[0] ) );
+				return $this->press_button( 'remove_order_tax', $order, array( 'rate_id' => $tax_ids[1] ) );
 		}
-		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'The order screen' );
 
-		$this->start_new_request();
-		$order = $this->rest_rename_customer( $order );
-		$this->assertEqualsWithDelta( $tax, (float) $order->get_total_tax(), 0.001, 'A REST edit' );
+		$post = array(
+			'order_item_ids' => array( $item_ids[1] ),
+			'rate_id'        => $tax_ids[0],
+			'amount'         => '20',
+			'coupon'         => 'ten-off',
+		);
 
-		$this->start_new_request();
-		$this->show_pay_page( $order );
-		$this->assertEqualsWithDelta( $tax, (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001, 'The payment page' );
+		return $this->press_button( $edit, $order, $post );
 	}
 
 	/**
-	 * @testdox The tax typed on an added item stays when a REST edit during the outage lowers another line.
+	 * @testdox After an order screen edit, an order answered with no tax is taxed as one without that record, and stays at no tax once all its tax is deleted.
+	 *
+	 * @dataProvider provide_order_screen_edits_after_an_added_item
+	 *
+	 * @param string  $edit  The order screen edit.
+	 * @param float[] $taxes The tax after it, and after each later edit.
 	 */
-	public function test_tax_typed_on_an_added_item_stays_when_another_line_is_lowered() {
-		$order = $this->order_with_a_taxed_item_added();
-		$order = $this->press_save_with_typed_tax( $order, array_key_last( $order->get_items() ), '9.00' );
-		$this->assertEqualsWithDelta( 9.0, (float) $order->get_total_tax(), 0.001, 'Typed' );
+	public function test_order_screen_tax_outlasts_a_no_tax_record( $edit, array $taxes ) {
+		$this->create_ten_dollar_coupon();
+		$order = $this->order_with_a_taxed_item_added( 'remove_order_coupon' === $edit ? array( 'coupon_lines' => array( array( 'code' => 'ten-off' ) ) ) : array() );
+		$order = $this->edit_on_the_order_screen( $order, $edit );
+		$this->assertEqualsWithDelta( $taxes[0], (float) $order->get_total_tax(), 0.001, 'The order screen' );
 
-		$order  = $this->rest_update_later( $order, self::first_line_at( $order, '40.00' ) );
-		$jacket = $order->get_item( array_key_last( $order->get_items() ) );
-		$this->assertEqualsWithDelta( 9.0, (float) $jacket->get_total_tax(), 0.001, 'The typed tax' );
+		$this->start_new_request();
+		$order = $this->rest_rename_customer( $order );
+		$this->assertEqualsWithDelta( $taxes[1], (float) $order->get_total_tax(), 0.001, 'Renamed' );
+
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '40.00' ) );
+		$this->assertEqualsWithDelta( $taxes[2], (float) $order->get_total_tax(), 0.001, 'Lowered' );
+
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '50.00' ) );
+		$this->assertEqualsWithDelta( $taxes[3], (float) $order->get_total_tax(), 0.001, 'Raised back' );
+
+		$this->start_new_request();
+		$this->show_pay_page( $order );
+		$this->assertEqualsWithDelta( $taxes[3], (float) wc_get_order( $order->get_id() )->get_total_tax(), 0.001, 'The payment page' );
+	}
+
+	/**
+	 * @testdox Save or Update with no line, tax or address changed does not count as an edit of an order answered with no tax.
+	 */
+	public function test_save_without_a_change_keeps_what_was_answered_with_no_tax() {
+		$new_address = array_merge( self::address(), array( 'postcode' => '80203' ) );
+		foreach ( array( 'press_save', 'press_update' ) as $press ) {
+			$order = $this->order_answered_with_no_tax( '' );
+			$order = $this->rest_update_later( $order, self::first_line_at( $order, '60.00' ) );
+			$this->assert_tax_and_total( 5.33, 75.33, $order );
+
+			$this->start_new_request();
+			$order = $this->$press( $order, $this->order_screen_form( $order ) );
+			$order = $this->rest_update_later( $order, self::first_line_at( $order, '50.00' ) );
+			$this->assert_tax_and_total( 0.0, 60.0, $order );
+
+			foreach ( array(
+				'5.33' => $new_address,
+				'0.00' => self::address(),
+			) as $tax => $address ) {
+				$order = $this->$press( $order, $this->order_screen_form( $order ) );
+				$order = $this->rest_update_later(
+					$order,
+					array(
+						'billing'  => $address,
+						'shipping' => $address,
+					)
+				);
+				$this->assert_tax_and_total( (float) $tax, 60 + (float) $tax, $order );
+			}
+		}
+	}
+
+	/**
+	 * @testdox A fee added to a renewal while it is created is taxed on top of the tax copied with it, and the order tax is the sum of its lines.
+	 */
+	public function test_fee_added_to_a_new_renewal_is_taxed_beside_the_copied_tax() {
+		$source = $this->order_with_a_taxed_item_added();
+		$add    = static function ( WC_Order $renewal ) {
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_props(
+				array(
+					'name'      => 'Gift wrap',
+					'total'     => '20',
+					'tax_class' => 'reduced-rate',
+				)
+			);
+			$renewal->add_item( $fee );
+			$renewal->calculate_totals();
+			return $renewal;
+		};
+		add_filter( 'wcs_renewal_order_created', $add, 5 );
+		$renewal = $this->create_renewal( $source );
+		remove_filter( 'wcs_renewal_order_created', $add, 5 );
+
+		$line_taxes = 0.0;
+		foreach ( $renewal->get_items( array( 'line_item', 'fee' ) ) as $item ) {
+			$line_taxes += (float) $item->get_total_tax();
+		}
+		$this->assertEqualsWithDelta( 15.09, $line_taxes, 0.01, 'The lines' );
+		$this->assert_tax_and_total( 15.09, 235.09, $renewal );
 	}
 
 	/**
