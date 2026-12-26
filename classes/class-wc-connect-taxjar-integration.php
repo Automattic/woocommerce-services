@@ -11570,9 +11570,10 @@ class WC_Connect_TaxJar_Integration {
 	/**
 	 * Whether a line is one TaxJar answered with no tax.
 	 *
-	 * It is one the order had then, in the same tax class and with the same tax status, that
-	 * costs no more. None is while the order is taxed in another country, state, ZIP code or
-	 * city: another street alone changes nothing.
+	 * It is one the order had then, in the same tax class and with the same tax status, whose
+	 * price for one item is no higher: some classes are exempt up to a price per item, as
+	 * clothing is in New York. None is while the order is taxed in another country, state,
+	 * ZIP code or city: another street alone changes nothing.
 	 *
 	 * @param WC_Order      $order The order, with the changes of this request.
 	 * @param WC_Order_Item $item  The line.
@@ -11584,7 +11585,7 @@ class WC_Connect_TaxJar_Integration {
 		$base  = self::get_order_item_tax_base( $edits['items'][ $item->get_id() ] ?? $now );
 		$moved = self::diff_order_item_tax_base( $base, $now );
 
-		return ! ( isset( $moved['total'] ) && $now['total'] > $base['total'] )
+		return ! self::costs_more_per_unit( $now, $base )
 			&& ! isset( $moved['tax_class'] )
 			&& ! isset( $moved['tax_status'] )
 			&& ! in_array( (int) $item->get_id(), $edits['added'], true )
@@ -11988,9 +11989,7 @@ class WC_Connect_TaxJar_Integration {
 	 * that asked nothing, on an order that is not marked: otherwise the $0 can be missing tax.
 	 *
 	 * Some classes are exempt up to a price, as clothing is in New York, so the other product
-	 * must cost at least as much per unit. WooCommerce stores a line's total, which can be
-	 * rounded by up to half of the smallest currency unit. A difference that such rounding
-	 * of the two totals explains does not count.
+	 * must cost at least as much per unit (see costs_more_per_unit()).
 	 *
 	 * @param WC_Order      $order    The recalculated order.
 	 * @param array         $snapshot Its taxes before, with base_changes and lookup.
@@ -12002,9 +12001,7 @@ class WC_Connect_TaxJar_Integration {
 			return false;
 		}
 
-		$total    = (float) $item->get_total();
-		$quantity = (float) $item->get_quantity();
-		$rounding = 0.5 * 10 ** -wc_get_price_decimals();
+		$now = self::get_order_item_current_base( $item );
 		foreach ( $order->get_items() as $item_id => $other ) {
 			if ( ! in_array( (int) $item_id, $snapshot['base_changes']['known_ids'], true ) || isset( $snapshot['base_changes']['reclassed'][ (int) $item_id ] ) || 'taxable' !== $other->get_tax_status() || $other->get_tax_class() !== $item->get_tax_class() ) {
 				continue;
@@ -12015,14 +12012,35 @@ class WC_Connect_TaxJar_Integration {
 				continue;
 			}
 
-			// The unit prices, each multiplied by both quantities, as the roundings are.
-			$dearer_by = $total * $base['quantity'] - $base['total'] * $quantity;
-			if ( 0.0 < round( $rounding * ( $quantity + $base['quantity'] ) - $dearer_by, WC_ROUNDING_PRECISION ) ) {
+			if ( ! self::costs_more_per_unit( $now, $base ) ) {
 				return true;
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether one unit of a line costs more than one unit of another, or of the same line
+	 * before.
+	 *
+	 * WooCommerce stores a line's total, which can be rounded by up to half of the smallest
+	 * currency unit. A difference that such rounding of the two totals explains does not
+	 * count. A line without a quantity, as a fee or shipping, counts as one unit.
+	 *
+	 * @param array $now  What get_order_item_tax_base() gives for the line.
+	 * @param array $base What it gives for the line to compare with.
+	 * @return bool
+	 */
+	private static function costs_more_per_unit( array $now, array $base ) {
+		$quantity      = $now['quantity'] ? $now['quantity'] : 1.0;
+		$base_quantity = $base['quantity'] ? $base['quantity'] : 1.0;
+		$rounding      = 0.5 * 10 ** -wc_get_price_decimals();
+
+		// The unit prices, each multiplied by both quantities, as the roundings are.
+		$dearer_by = $now['total'] * $base_quantity - $base['total'] * $quantity;
+
+		return 0.0 >= round( $rounding * ( $quantity + $base_quantity ) - $dearer_by, WC_ROUNDING_PRECISION );
 	}
 
 	/**

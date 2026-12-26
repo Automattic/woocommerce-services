@@ -8409,4 +8409,40 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->rest_update_later( $order, $body );
 		$this->assert_tax_and_total( 13.31 + $tax, 223.31 + $tax, $order );
 	}
+
+	/**
+	 * Edits of the quantity and amount of a line TaxJar answered with no tax as one item at
+	 * $50, or as four at $200, each a list of quantity, amount and the tax expected.
+	 *
+	 * @return array
+	 */
+	public function provide_quantity_edits() {
+		return array(
+			'second one, same price'        => array( array( array( 2, '100.00', 0.0 ) ) ),
+			'second one, one cent dearer'   => array( array( array( 2, '100.02', 8.88 ) ) ),
+			'one cent dearer'               => array( array( array( 1, '50.01', 4.44 ) ) ),
+			'three, rounded total'          => array( array( array( 3, '150.01', 0.0 ) ) ),
+			'four, then one that is dearer' => array( array( array( 4, '200.00', 0.0 ), array( 1, '150.00', 13.31 ) ) ),
+			'cheaper, then half as many'    => array( array( array( 2, '80.00', 0.0 ), array( 1, '80.00', 7.1 ) ) ),
+		);
+	}
+
+	/**
+	 * @testdox While the tax service does not answer, a line answered with no tax is taxed when one item costs more than it did then, whatever the quantity.
+	 *
+	 * @dataProvider provide_quantity_edits
+	 *
+	 * @param array $steps Quantity, amount and tax of each edit.
+	 */
+	public function test_line_answered_with_no_tax_is_compared_by_the_price_of_one_item( array $steps ) {
+		$order = $this->order_answered_with_no_tax();
+
+		foreach ( $steps as list( $quantity, $amount, $tax ) ) {
+			$body                              = self::first_line_at( $order, $amount );
+			$body['line_items'][0]['quantity'] = $quantity;
+
+			$order = $this->rest_update_later( $order, $body );
+			$this->assert_tax_and_total( $tax, (float) $amount + 10 + $tax, $order );
+		}
+	}
 }
