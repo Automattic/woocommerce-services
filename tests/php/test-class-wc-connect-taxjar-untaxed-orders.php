@@ -8557,4 +8557,87 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
 		$this->assertStringNotContainsString( 'The store\'s saved tax rates', $this->tax_notes( $order )[0], 'Only the rates on the order were used.' );
 	}
+
+	/**
+	 * An order answered with no tax with only the $50 T-shirt on it, no shipping.
+	 *
+	 * @return WC_Order
+	 */
+	private function unshipped_order_answered_with_no_tax() {
+		$order  = $this->order_answered_with_no_tax( '' );
+		$remove = array(
+			'shipping_lines' => array(
+				array(
+					'id'        => array_key_first( $order->get_shipping_methods() ),
+					'method_id' => null,
+				),
+			),
+		);
+		// The service still answers for this edit.
+		$this->taxjar = 'no_tax';
+		$order        = $this->rest_update_later( $order, $remove );
+		$this->forget_cached_answers();
+		$this->taxjar = 503;
+		$this->assert_tax_and_total( 0.0, 50.0, $order );
+		$this->assertSame( 'yes', $order->get_meta( '_wc_connect_taxjar_no_tax_charged' ), 'Test setup' );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ), 'Test setup' );
+
+		return $order;
+	}
+
+	/**
+	 * @testdox The only line of an order answered with no tax is not taxed when it is taken off and added again, or set to $0 and back, during an outage; an item added then is.
+	 */
+	public function test_order_that_goes_to_nothing_and_back_during_an_outage_is_not_taxed() {
+		$order = $this->unshipped_order_answered_with_no_tax();
+		foreach ( array(
+			'0.00'  => 0.0,
+			'50.00' => 50.0,
+		) as $amount => $total ) {
+			$order = $this->rest_update_later( $order, self::first_line_at( $order, $amount ) );
+			$this->assert_tax_and_total( 0.0, $total, $order );
+		}
+
+		$order  = $this->unshipped_order_answered_with_no_tax();
+		$shirt  = self::one_of( current( $order->get_items() )->get_product() );
+		$jacket = self::one_of( $this->create_priced_product( 150, 'reduced-rate' ) );
+		foreach ( array( 'nothing stored yet', 'after an edit without an answer' ) as $step ) {
+			$lines = array();
+			foreach ( array_keys( $order->get_items() ) as $item_id ) {
+				$lines[] = array(
+					'id'       => $item_id,
+					'quantity' => 0,
+				);
+			}
+			$order = $this->rest_update_later( $order, array( 'line_items' => $lines ) );
+			$this->assertCount( 0, $order->get_items(), $step );
+			$this->assert_tax_and_total( 0.0, 0.0, $order );
+
+			$order = $this->rest_update_later( $order, array( 'line_items' => array( $shirt ) ) );
+			$this->assert_tax_and_total( 0.0, 50.0, $order );
+
+			$order = $this->rest_update_later( $order, array( 'line_items' => array( $jacket ) ) );
+			$this->assert_tax_and_total( 13.31, 213.31, $order );
+		}
+	}
+
+	/**
+	 * @testdox What was taken off an order answered with no tax while the service works is forgotten with the next answer.
+	 */
+	public function test_order_that_goes_to_nothing_stores_the_edit_until_the_next_answer() {
+		$order        = $this->unshipped_order_answered_with_no_tax();
+		$this->taxjar = 'no_tax';
+		$lookups      = $this->lookups;
+
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '0.00' ) );
+		$this->assertSame( $lookups, $this->lookups, 'There is nothing to ask about.' );
+		$this->assert_tax_and_total( 0.0, 0.0, $order );
+		$this->assertTrue( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+		$this->assert_marked( false, $order );
+
+		$order = $this->rest_update_later( $order, self::first_line_at( $order, '50.00' ) );
+		$this->assertSame( $lookups + 1, $this->lookups );
+		$this->assert_tax_and_total( 0.0, 50.0, $order );
+		$this->assertFalse( $order->meta_exists( '_wc_connect_taxjar_tax_base_edits' ) );
+	}
 }

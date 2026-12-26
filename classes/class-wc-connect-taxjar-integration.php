@@ -841,7 +841,9 @@ class WC_Connect_TaxJar_Integration {
 	 * update_answered_tax_base()), and 'taxes', the tax that edit left on each line and tax
 	 * row. While the order still has that tax, the lines TaxJar answered for stay untaxed.
 	 * Once the order screen changed the tax or a line, it is the merchant's: see
-	 * get_answered_tax_base(). An order without 'answered' is read as before.
+	 * get_answered_tax_base(). An order without 'answered' is read as before. A REST or app
+	 * edit that leaves nothing to ask about, as one that takes off the only item, is stored
+	 * as an order screen edit is, also while the tax service works.
 	 *
 	 * An array: 'order_id', so a copy on another order does not count; 'items', the tax
 	 * base each changed line was taxed on (see get_order_item_tax_base()), by item id;
@@ -8487,12 +8489,20 @@ class WC_Connect_TaxJar_Integration {
 		// page can be shown many times. See look_up_order_before_payment().
 		$quiet = ! is_array( $lookup ) && isset( $this->quiet_order_lookups[ $order_id ] );
 		// What TaxJar answered with no tax, on an order it gives no tax for now. A refused
-		// address counts only once an earlier edit got no answer.
+		// address, or an order with nothing to ask about, counts only once an earlier edit got
+		// no answer.
 		$answered_base = null;
-		if ( null !== $snapshot['answered_base'] && null !== $lookup && ! is_array( $lookup ) && ( isset( $snapshot['answered_base']['taxes'] ) || $this->unanswered_lookups > $unanswered_before ) ) {
+		if ( null !== $snapshot['answered_base'] && $snapshot['lookup'] && ! is_array( $lookup ) && ( isset( $snapshot['answered_base']['taxes'] ) || $this->unanswered_lookups > $unanswered_before ) ) {
 			$answered_base = $this->update_answered_tax_base( $order, $snapshot );
 			if ( $snapshot['tax_lines'] && ( $snapshot['base_changes']['has_changes'] || null !== $snapshot['address_before'] ) ) {
 				$snapshot = $this->plan_answered_order_taxes( $order, $snapshot, $answered_base );
+			}
+		} elseif ( null !== $snapshot['answered_base'] && $snapshot['lookup'] && null === $lookup ) {
+			// Nothing to ask about, as when the only item is taken off: the tax stays as it is.
+			// The edit is stored as an order screen edit is, in case a later one takes it back.
+			$edits = $this->update_answered_tax_base( $order, $snapshot );
+			if ( array_filter( $edits ) ) {
+				$this->save_order_tax_base_edits( $order, $edits );
 			}
 		}
 
