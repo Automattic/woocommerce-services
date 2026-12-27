@@ -220,8 +220,8 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 		$rate  = round( array_sum( $rates ), 6 );
 		$lines = array();
 		foreach ( $body['line_items'] ?? array() as $line_item ) {
-			// A product with a tax code is exempt.
-			$exempt  = '' !== (string) ( $line_item['product_tax_code'] ?? '' );
+			// A product with a tax code is exempt below $110, as clothing in New York.
+			$exempt  = '' !== (string) ( $line_item['product_tax_code'] ?? '' ) && $line_item['unit_price'] < 110;
 			$amount  = $line_item['unit_price'] * $line_item['quantity'] - $line_item['discount'];
 			$lines[] = array_merge(
 				$exempt ? array_fill_keys( array_keys( $rates ), 0.0 ) : $rates,
@@ -887,6 +887,81 @@ class WP_Test_WC_Connect_TaxJar_Order_Shipping_Setting extends WC_Unit_Test_Case
 			array_values( $this->row_ids() )
 		);
 		$this->assertSame( array( 'reduced-rate' ), array_values( array_unique( $classes ) ) );
+	}
+
+	/**
+	 * Tax classes of an order's products, and the tax on $10 shipping.
+	 *
+	 * @return array[]
+	 */
+	public function provide_tax_classes_of_products() {
+		return array(
+			'Standard after another class'          => array( array( 'reduced-rate', '' ), 0.75 ),
+			'two others, not in the settings order' => array( array( 'special-rate', 'reduced-rate' ), 0.85 ),
+		);
+	}
+
+	/**
+	 * @testdox Shipping based on the cart items uses Standard, or the first class in the settings that a product has.
+	 *
+	 * @dataProvider provide_tax_classes_of_products
+	 *
+	 * @param string[] $classes Tax class of each product.
+	 * @param float    $tax     Shipping tax.
+	 */
+	public function test_florida_shipping_with_products_in_several_classes( array $classes, $tax ) {
+		$this->sell_in_florida();
+		add_filter(
+			'pre_option_woocommerce_shipping_tax_class',
+			static function () {
+				return 'inherit';
+			}
+		);
+		WC_Tax::create_tax_class( 'Special rate', 'special-rate' );
+
+		// The merchant's own rate on top of 6.5%, another one in each class.
+		foreach ( array(
+			''             => '1.0000',
+			'reduced-rate' => '2.0000',
+			'special-rate' => '3.0000',
+		) as $class => $rate ) {
+			$rate_id = WC_Tax::_insert_tax_rate(
+				array(
+					'tax_rate_country'  => 'US',
+					'tax_rate_state'    => 'FL',
+					'tax_rate'          => $rate,
+					'tax_rate_name'     => 'Own',
+					'tax_rate_priority' => 9,
+					'tax_rate_shipping' => 1,
+					'tax_rate_class'    => $class,
+				)
+			);
+			WC_Tax::_update_tax_rate_postcodes( $rate_id, '32801' );
+		}
+
+		$products = array();
+		foreach ( $classes as $class ) {
+			$product = wc_get_product( $this->product() );
+			$product->set_tax_class( $class );
+			$products[] = $product->save();
+		}
+
+		$this->assert_shipping_tax( array_fill_keys( array( 'Checkout', 'REST create', 'Recalculate' ), $tax ), $products );
+	}
+
+	/**
+	 * @testdox Florida shipping is taxed when an exempt product comes before a taxed one in the same tax class.
+	 */
+	public function test_florida_shipping_with_an_exempt_product_before_a_taxed_one_in_its_class() {
+		$this->sell_in_florida();
+		// Saves the rates.
+		$this->rest_create();
+
+		$taxed = wc_get_product( $this->exempt_product() );
+		$taxed->set_regular_price( '150' );
+		$taxed->save();
+
+		$this->assert_shipping_tax( array_fill_keys( array( 'Checkout', 'REST create', 'Recalculate' ), 0.65 ), array( $this->exempt_product(), $taxed->get_id() ) );
 	}
 
 	/**
