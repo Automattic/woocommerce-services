@@ -8507,6 +8507,24 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox An order with an item taxed during an outage keeps the names of the rates saved on it when the store renames and changes them.
+	 */
+	public function test_edits_keep_the_names_of_the_rates_saved_on_the_order() {
+		$order  = $this->order_with_a_taxed_item_added();
+		$labels = array( 'City Tax', 'State Tax' );
+		$this->assertSame( $labels, array_keys( self::tax_row_percents( $order ) ), 'Test setup' );
+
+		$this->raise_saved_city_rate();
+		foreach ( WC_Tax::get_rates_for_tax_class( 'reduced-rate' ) as $rate ) {
+			WC_Tax::_update_tax_rate( $rate->tax_rate_id, array( 'tax_rate_name' => 'New ' . $rate->tax_rate_name ) );
+		}
+
+		$order = $this->rest_rename_customer( $order );
+		$this->assert_tax_and_total( 13.31, 223.31, $order );
+		$this->assertSame( $labels, array_keys( self::tax_row_percents( $order ) ) );
+	}
+
+	/**
 	 * @testdox A renewal of a subscription with an item taxed during an outage keeps the rates saved on the subscription.
 	 */
 	public function test_renewal_keeps_the_rates_saved_on_the_subscription() {
@@ -8556,6 +8574,17 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		);
 		$order = $this->rest_update_later( $order, array( 'line_items' => array( $line ) ) );
 		$this->assertStringNotContainsString( 'The store\'s saved tax rates', $this->tax_notes( $order )[0], 'Only the rates on the order were used.' );
+	}
+
+	/**
+	 * @testdox The note names only the item added at the store's saved rates, not the lines answered with no tax.
+	 */
+	public function test_note_does_not_name_the_lines_answered_with_no_tax() {
+		$order = $this->order_with_a_taxed_item_added();
+		$order = $this->rest_update_later( $order, array( 'line_items' => array( array( 'name' => 'Cap' ) + self::one_of( $this->create_priced_product( 20, 'reduced-rate' ) ) ) ) );
+
+		$this->assert_tax_and_total( 15.09, 245.09, $order );
+		$this->assertStringEndsWith( 'The store\'s saved tax rates were used for Cap.', $this->tax_notes( $order )[0] );
 	}
 
 	/**
