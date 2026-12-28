@@ -94,7 +94,11 @@ This plugin relies on the following external services:
 * Fix   - Ask the tax service again before an order is paid through a Store API batch request, when the order's last tax lookup failed.
 * Fix   - Only reuse a shipping service the same carrier offers for the current package, and clear the old error when retrying a label purchase.
 * Fix   - Charge the rate the woocommerce_services_override_tax_rate filter returns in place of the tax service's rates, not on top of them, the same at checkout, on Recalculate and through the REST API.
+* Fix   - Tax an order picked up at a Block checkout pickup location at that location, not at the store.
+* Fix   - Keep an unpaid order's tax when the tax service refuses a Recalculate, or when a line, fee or coupon is changed on the order screen and the store has no saved tax rates for it.
+* Fix   - Tax a line added or changed after Save at its own tax class's rates only, when the order's recorded rates are used.
 * Fix   - Stop an order placed while the tax service does not answer from paying an address's tax twice after an update to 3.7.8, where an older version saved the address's rates under other names.
+* Fix   - Keep a tax rate whose Shipping box is unticked off the shipping of orders created or edited through the REST API, as at checkout.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 
 = 3.7.8 - 2026-12-10 =
