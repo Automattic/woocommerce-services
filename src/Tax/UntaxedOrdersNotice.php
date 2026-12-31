@@ -49,6 +49,9 @@ final class UntaxedOrdersNotice {
 	public function init() {
 		add_action( 'admin_notices', array( $this, 'render' ) );
 		add_action( 'admin_post_' . self::DISMISS_ACTION, array( $this, 'handle_dismiss' ) );
+		// WooCommerce Subscriptions deletes an order's subscriptions and creates them again
+		// when its checkout is retried, such as after a declined payment.
+		add_action( 'woocommerce_subscription_deleted', array( $this, 'forget' ), 10, 1 );
 	}
 
 	/**
@@ -76,7 +79,7 @@ final class UntaxedOrdersNotice {
 	}
 
 	/**
-	 * Take an order off the notice, as it now has tax.
+	 * Take an order off the notice, as it now has tax, or a subscription that was deleted.
 	 *
 	 * The option is written only when the order is listed. An order past the kept list
 	 * cannot be told apart, so the count stays.

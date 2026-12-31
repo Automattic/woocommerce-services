@@ -1372,6 +1372,7 @@ class WC_Connect_TaxJar_Integration {
 		add_action( 'woocommerce_checkout_create_order', array( $this, 'record_no_tax_charged_at_checkout' ), 10, 1 );
 		// A subscription records its own recurring cart's lookup, not the main cart's.
 		add_action( 'woocommerce_checkout_create_subscription', Closure::fromCallable( array( $this, 'record_subscription_lookup_at_checkout' ) ), 10, 4 );
+		add_action( 'woocommerce_checkout_subscription_created', Closure::fromCallable( array( $this, 'note_untaxed_checkout_subscription' ) ), 10, 1 );
 		add_filter( 'wcs_renewal_order_created', Closure::fromCallable( array( $this, 'look_up_renewal_of_unanswered_subscription' ) ), 10, 2 );
 		// Take the $0 tax lines earlier lookups left on a subscription off it before it
 		// renews, so its renewal orders don't copy them. Guarded like the store address
@@ -8535,7 +8536,7 @@ class WC_Connect_TaxJar_Integration {
 			if ( $untaxed ) {
 				// The order has no tax because the tax service did not answer.
 				if ( ! $quiet && ! $this->untaxed_order_is_noted( $order ) ) {
-					$notes[] = $this->get_untaxed_order_note();
+					$notes[] = $this->get_untaxed_order_note( $order );
 					$this->record_untaxed_order( $order );
 				}
 			} else {
@@ -11767,7 +11768,7 @@ class WC_Connect_TaxJar_Integration {
 				$untaxed = ! $this->untaxed_order_is_noted( $order );
 			}//end if
 			if ( $untaxed ) {
-				$notes[] = $this->get_untaxed_order_note();
+				$notes[] = $this->get_untaxed_order_note( $order );
 			}
 		}//end if
 
@@ -12200,11 +12201,19 @@ class WC_Connect_TaxJar_Integration {
 	}
 
 	/**
-	 * The note for an order that got no tax because the tax service did not answer.
+	 * The note for an order, or a subscription, that got no tax because the tax service did not answer.
 	 *
+	 * A subscription's says that its tax is asked for again when it renews (see
+	 * look_up_renewal_of_unanswered_subscription()).
+	 *
+	 * @param WC_Order $order The order or subscription.
 	 * @return string
 	 */
-	private function get_untaxed_order_note() {
+	private function get_untaxed_order_note( WC_Order $order ) {
+		if ( function_exists( 'wcs_is_subscription' ) && wcs_is_subscription( $order ) ) {
+			return __( 'Sales tax could not be calculated for this subscription, because the sales tax service did not answer and the store has no saved tax rates for the subscription\'s address. The tax will be looked up again when the subscription renews.', 'woocommerce-services' );
+		}
+
 		return __( 'Sales tax could not be calculated for this order, because the sales tax service did not answer and the store has no saved tax rates for the order\'s address.', 'woocommerce-services' );
 	}
 
@@ -12222,7 +12231,7 @@ class WC_Connect_TaxJar_Integration {
 			return;
 		}
 
-		$this->add_order_tax_note( $order, $this->get_untaxed_order_note() );
+		$this->add_order_tax_note( $order, $this->get_untaxed_order_note( $order ) );
 		$this->record_untaxed_order( $order );
 	}
 
@@ -13802,6 +13811,25 @@ class WC_Connect_TaxJar_Integration {
 			// A mark copied from the order holds the order's id.
 			$this->unmark_unanswered_lookup( $subscription );
 		}
+	}
+
+	/**
+	 * Note a subscription created at checkout with no tax, because the tax service did not
+	 * answer for its recurring cart and no saved rate applied.
+	 *
+	 * The order's note does not cover it: with a free trial the order is $0 and has none.
+	 *
+	 * Hooked to woocommerce_checkout_subscription_created by init(), once Subscriptions
+	 * has saved the subscription with its mark (see record_subscription_lookup_at_checkout()).
+	 *
+	 * @param WC_Order|mixed $subscription The subscription created.
+	 */
+	private function note_untaxed_checkout_subscription( $subscription ) {
+		if ( ! $subscription instanceof WC_Order || ! $this->order_records_unanswered_lookup( $subscription ) || ! $this->order_got_no_tax( $subscription ) ) {
+			return;
+		}
+
+		$this->note_untaxed_order( $subscription );
 	}
 
 	/**

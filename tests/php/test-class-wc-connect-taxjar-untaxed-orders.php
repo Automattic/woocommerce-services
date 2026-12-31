@@ -5113,12 +5113,22 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	 * @return WC_Cart The recurring cart Subscriptions keeps.
 	 */
 	private function fill_cart_with_a_free_trial() {
+		return $this->fill_cart_with_a_subscription( true );
+	}
+
+	/**
+	 * Fill the cart at checkout with a $100 monthly product, as described above.
+	 *
+	 * @param bool $free_trial Whether it has a free trial, so that it costs $0 in the initial cart.
+	 * @return WC_Cart The recurring cart Subscriptions keeps.
+	 */
+	private function fill_cart_with_a_subscription( $free_trial = false ) {
 		require_once __DIR__ . '/class-wc-subscription-test-double.php';
 		require_once __DIR__ . '/wcs-functions-test-double.php';
 		require_once __DIR__ . '/class-wc-subscriptions-cart-test-double.php';
 		require_once __DIR__ . '/class-wc-subscriptions-synchroniser-test-double.php';
 
-		WC_Subscriptions_Synchroniser::$deferred_first_payment = true;
+		WC_Subscriptions_Synchroniser::$deferred_first_payment = $free_trial;
 		WC_Subscriptions_Cart::$calculation_type               = 'none';
 
 		$product        = $this->create_product();
@@ -5139,8 +5149,8 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		);
 		$this->add_subscriptions_hook(
 			'woocommerce_product_get_price',
-			static function ( $price, $priced ) use ( &$pricing, $product ) {
-				return $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && $priced->get_id() === $product->get_id() ? '0' : $price;
+			static function ( $price, $priced ) use ( &$pricing, $product, $free_trial ) {
+				return $free_trial && $pricing && 'none' === WC_Subscriptions_Cart::$calculation_type && $priced->get_id() === $product->get_id() ? '0' : $price;
 			},
 			100,
 			2
@@ -5215,7 +5225,28 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		do_action( 'woocommerce_checkout_create_subscription', $subscription, array(), $order, $recurring_cart );
 		$subscription->save();
 
-		return $subscription;
+		// WC_Subscriptions_Checkout::process_checkout() fires this with the subscription read back.
+		$this->load_as_subscription( $subscription->get_id() );
+		$created = wc_get_order( $subscription->get_id() );
+		do_action( 'woocommerce_checkout_subscription_created', $created, $order, $recurring_cart );
+
+		return $created;
+	}
+
+	/**
+	 * Load an order as a subscription from now on, as WooCommerce Subscriptions does.
+	 *
+	 * @param int $order_id The subscription's id.
+	 */
+	private function load_as_subscription( $order_id ) {
+		$this->add_subscriptions_hook(
+			'woocommerce_order_class',
+			static function ( $class_name, $type, $id ) use ( $order_id ) {
+				return (int) $id === $order_id ? 'WC_Subscription' : $class_name;
+			},
+			10,
+			3
+		);
 	}
 
 	/**
@@ -5421,6 +5452,141 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 		$this->assertSame( (string) $renewal->get_id(), $renewal->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The renewal is marked' );
 		$this->assertStringContainsString( 'Tax not calculated:', $this->order_totals_after_tax( $renewal ) );
 		$this->assertSame( (string) $subscription->get_id(), wc_get_order( $subscription->get_id() )->get_meta( '_wc_connect_taxjar_lookup_unanswered' ), 'The subscription stays marked' );
+	}
+
+	/**
+	 * The notes that say a subscription got no tax because the tax service did not answer.
+	 *
+	 * @param WC_Order $subscription Subscription.
+	 * @return string[]
+	 */
+	private function untaxed_subscription_notes( WC_Order $subscription ) {
+		return array_values(
+			array_filter(
+				$this->notes( $subscription ),
+				static function ( $note ) {
+					return 'Sales tax could not be calculated for this subscription, because the sales tax service did not answer and the store has no saved tax rates for the subscription\'s address. The tax will be looked up again when the subscription renews.' === $note;
+				}
+			)
+		);
+	}
+
+	/**
+	 * @testdox A free-trial subscription created with no answer and no saved rates has a note and a place in the notice, although its $0 trial order has neither.
+	 */
+	public function test_untaxed_free_trial_subscription_is_told() {
+		$this->taxjar   = 503;
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$subscription   = $this->create_subscription( $order, $recurring_cart );
+
+		$this->assertEqualsWithDelta( 0.0, (float) $subscription->get_total_tax(), 0.001, 'The subscription has no tax' );
+		$this->assertSame( array(), $this->untaxed_notes( $order ), 'Nothing to tax on the trial order' );
+		$this->assertCount( 1, $this->untaxed_subscription_notes( $subscription ), 'One note says why. Notes: ' . wp_json_encode( $this->notes( $subscription ) ) );
+		$this->assertSame( array( $subscription->get_id() ), $this->noticed_order_ids(), 'The admin notice lists the subscription' );
+	}
+
+	/**
+	 * @testdox A subscription bought without a trial is noted beside its order: the order's mark, copied to it with the order's meta, does not count.
+	 */
+	public function test_untaxed_subscription_is_told_beside_its_order() {
+		$this->taxjar   = 503;
+		$recurring_cart = $this->fill_cart_with_a_subscription();
+		$order          = $this->checkout_order();
+		$this->assert_untaxed_and_told( $order );
+
+		$subscription = $this->create_subscription( $order, $recurring_cart );
+
+		$this->assertCount( 1, $this->untaxed_subscription_notes( $subscription ), 'Notes: ' . wp_json_encode( $this->notes( $subscription ) ) );
+		$this->assertSame( array( $order->get_id(), $subscription->get_id() ), $this->noticed_order_ids(), 'Both are listed' );
+	}
+
+	/**
+	 * @testdox A subscription the saved rates taxed, or TaxJar answered for with tax or with none, is not noted.
+	 *
+	 * @dataProvider provide_subscriptions_that_are_not_noted
+	 *
+	 * @param string|int $taxjar     How the fake tax service answers.
+	 * @param bool       $saved_rate Whether the store has a saved rate for the address.
+	 * @param float      $tax        The subscription's tax.
+	 */
+	public function test_subscription_with_a_known_tax_is_not_noted( $taxjar, $saved_rate, $tax ) {
+		if ( $saved_rate ) {
+			$this->save_colorado_rate();
+		}
+		$this->taxjar   = $taxjar;
+		$recurring_cart = $this->fill_cart_with_a_subscription();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->assertEqualsWithDelta( $tax, (float) $subscription->get_total_tax(), 0.001 );
+		$this->assertSame( array(), $this->untaxed_subscription_notes( $subscription ) );
+		$this->assertSame( array(), $this->noticed_order_ids() );
+	}
+
+	/**
+	 * Lookups that leave nothing to tell the merchant.
+	 *
+	 * @return array[]
+	 */
+	public function provide_subscriptions_that_are_not_noted() {
+		return array(
+			'outage, saved rate'          => array( 503, true, 6.0 ),
+			'answered with tax'           => array( 'answer', false, 6.0 ),
+			'answered with no tax'        => array( 'no_tax', false, 0.0 ),
+			'address the service refused' => array( 'zip_not_in_state', false, 0.0 ),
+		);
+	}
+
+	/**
+	 * @testdox A renewal after the outage taxes a noted subscription and takes it off the notice.
+	 */
+	public function test_renewal_after_the_outage_takes_the_subscription_off_the_notice() {
+		$this->taxjar   = 503;
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+		$this->assertSame( array( $subscription->get_id() ), $this->noticed_order_ids(), 'Listed' );
+
+		$this->start_new_request();
+		$this->taxjar = 'answer';
+		$renewal      = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertEqualsWithDelta( 6.0, (float) $renewal->get_total_tax(), 0.001, 'The renewal is taxed' );
+		$this->assertEqualsWithDelta( 6.0, (float) wc_get_order( $subscription->get_id() )->get_total_tax(), 0.001, 'The subscription is taxed' );
+		$this->assertSame( array(), $this->noticed_order_ids(), 'Nothing is listed any more' );
+	}
+
+	/**
+	 * @testdox A renewal while the outage goes on adds no second note to the subscription, and its own note to the renewal.
+	 */
+	public function test_renewal_during_the_outage_notes_the_subscription_once() {
+		$this->taxjar   = 503;
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$subscription   = $this->create_subscription( $this->checkout_order(), $recurring_cart );
+
+		$this->start_new_request();
+		$renewal = $this->create_renewal( wc_get_order( $subscription->get_id() ) );
+
+		$this->assertCount( 1, $this->untaxed_subscription_notes( $subscription ), 'Noted once' );
+		$this->assertCount( 1, $this->untaxed_notes( $renewal ), 'The renewal has its own note' );
+		$this->assertSame( array( $subscription->get_id(), $renewal->get_id() ), $this->noticed_order_ids() );
+	}
+
+	/**
+	 * @testdox A subscription Subscriptions deletes, as it does when a checkout is retried after a declined payment, is taken off the notice.
+	 */
+	public function test_deleted_subscription_is_taken_off_the_notice() {
+		$this->taxjar   = 503;
+		$recurring_cart = $this->fill_cart_with_a_free_trial();
+		$order          = $this->checkout_order();
+		$first          = $this->create_subscription( $order, $recurring_cart );
+
+		$id = $first->get_id();
+		$first->delete( true );
+		do_action( 'woocommerce_subscription_deleted', $id );
+		$second = $this->create_subscription( $order, $recurring_cart );
+
+		$this->assertSame( array( $second->get_id() ), $this->noticed_order_ids(), 'Only the subscription that exists is listed' );
+		$this->assertSame( 1, ( new UntaxedOrdersNotice() )->get_stored()['count'], 'And counted' );
 	}
 
 	// -------------------------------------------------------------------------
