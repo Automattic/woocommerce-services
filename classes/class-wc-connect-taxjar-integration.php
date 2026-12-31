@@ -2579,16 +2579,31 @@ class WC_Connect_TaxJar_Integration {
 			array( 'legacy_local_pickup', 'local_pickup' )
 		);
 
+		return count( array_intersect( $this->get_chosen_shipping_method_ids(), $local_pickup_methods ) ) > 0;
+	}
+
+	/**
+	 * Shipping methods chosen in the session, or none when the request has no session.
+	 *
+	 * WooCommerce loads wc_get_chosen_shipping_method_ids() for front-end and REST requests and
+	 * the post editor. It does not on its own order screen or in WP-Cron, and there is no session
+	 * there either. AvaTax filters the taxable address in both, when an order is saved or a
+	 * subscription renews.
+	 *
+	 * @return array
+	 */
+	private function get_chosen_shipping_method_ids() {
 		if ( function_exists( 'wc_get_chosen_shipping_method_ids' ) ) {
-			return count( array_intersect( wc_get_chosen_shipping_method_ids(), $local_pickup_methods ) ) > 0;
+			return wc_get_chosen_shipping_method_ids();
 		}
 
-		return count(
-			array_intersect(
-				WC()->session->get( 'chosen_shipping_methods', array() ),
-				$local_pickup_methods
-			)
-		) > 0;
+		if ( ! is_callable( array( WC()->session, 'get' ) ) ) {
+			return array();
+		}
+
+		$chosen_methods = WC()->session->get( 'chosen_shipping_methods', array() );
+
+		return is_array( $chosen_methods ) ? $chosen_methods : array();
 	}
 
 	/**
@@ -3898,23 +3913,13 @@ class WC_Connect_TaxJar_Integration {
 		list( $country, $state, $postcode, $city, $street ) = array_pad( $address, 5, '' );
 
 		// See WC_Customer get_taxable_address().
-		// wc_get_chosen_shipping_method_ids() available since Woo 2.6.2+.
-		if ( function_exists( 'wc_get_chosen_shipping_method_ids' ) ) {
-			/**
-			 * This filter is documented in is_local_pickup()
-			 *
-			 * @since 1.8.0
-			 */
-			if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( wc_get_chosen_shipping_method_ids(), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
-				$tax_based_on = 'base';
-			}
-			/**
-			 * This filter is documented in is_local_pickup()
-			 *
-			 * @since 1.8.0
-			 */
-		} elseif ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( WC()->session->get( 'chosen_shipping_methods', array() ), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
-				$tax_based_on = 'base';
+		/**
+		 * This filter is documented in is_local_pickup()
+		 *
+		 * @since 1.8.0
+		 */
+		if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) && count( array_intersect( $this->get_chosen_shipping_method_ids(), apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) ) ) ) > 0 ) {
+			$tax_based_on = 'base';
 		}
 
 		if ( 'base' == $tax_based_on && ! $this->is_chosen_pickup_location_address( $address ) ) {
