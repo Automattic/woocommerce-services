@@ -100,6 +100,7 @@ This plugin relies on the following external services:
 * Fix   - Stop an order placed while the tax service does not answer from paying an address's tax twice after an update to 3.7.8, where an older version saved the address's rates under other names.
 * Fix   - Keep a tax rate whose Shipping box is unticked off the shipping of orders created or edited through the REST API, as at checkout.
 * Fix   - Orders with a taxable product that are created or edited through the REST API now get the same shipping tax as at checkout when it comes from the store's tax rates, such as for shipping within Florida.
+* Fix   - Add an order note and a place in the admin notice for a subscription that gets no tax at checkout because the tax service does not answer.
 * Tweak - Refresh connection notices and open policy links in new tabs.
 
 = 3.7.8 - 2026-12-10 =
