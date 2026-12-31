@@ -11041,7 +11041,9 @@ class WC_Connect_TaxJar_Integration {
 	 * WooCommerce recalculates the order before this. When WordPress was asked for a route
 	 * that is_store_api_call() does not know (WordPress's own /batch/v1, or
 	 * /wc/store/checkout/<id>), that recalculation already asked TaxJar. Its new total
-	 * stops the payment as well.
+	 * stops the payment as well. On the routes it knows, the recalculation asks nothing: a
+	 * total remembered there can be from before a recalculation that ran earlier in the
+	 * same process, and does not stop the payment.
 	 *
 	 * Hooked to woocommerce_store_api_checkout_order_processed by init(). WooCommerce
 	 * fires it on the checkout route too, for the order a cart places: only the route that
@@ -11058,7 +11060,7 @@ class WC_Connect_TaxJar_Integration {
 		$order_id      = (int) $order->get_id();
 		$total_before  = $this->order_totals_before_payment[ $order_id ] ?? null;
 		$total_changed = $this->ask_again_before_payment( $order );
-		if ( ! $total_changed && null !== $total_before ) {
+		if ( ! $total_changed && null !== $total_before && ! WC_Connect_Functions::is_store_api_call() ) {
 			$total_changed = wc_format_decimal( $order->get_total(), wc_get_price_decimals() ) !== $total_before;
 			unset( $this->order_totals_before_payment[ $order_id ] );
 		}

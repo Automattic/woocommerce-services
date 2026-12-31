@@ -3775,6 +3775,27 @@ class WP_Test_WC_Connect_TaxJar_Untaxed_Orders extends WC_Unit_Test_Case {
 	}
 
 	/**
+	 * @testdox A payment through the Store API goes through at once when code recalculated the order earlier in the same process and TaxJar answered then: the payment itself changes no total (WOOTAX-528, iyut).
+	 *
+	 * @dataProvider provide_batched_or_not
+	 *
+	 * @param bool $batched Whether the payment is sent in a batch request.
+	 */
+	public function test_store_api_payment_is_not_stopped_for_a_total_changed_before_it_in_the_same_process( $batched ) {
+		$order        = $this->order_placed_during_an_outage( false );
+		$this->taxjar = 'answer';
+		$order->calculate_totals( true );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001, 'Recalculated before the payment' );
+		$lookups = $this->lookups;
+
+		$status = $batched ? $this->pay_through_store_api_batch( array( $order ) )[0]['status'] : $this->pay_through_store_api( $order )->get_status();
+
+		$this->assertSame( 200, $status, 'Paid' );
+		$this->assertSame( $lookups, $this->lookups, 'TaxJar is not asked again' );
+		$this->assertEqualsWithDelta( 106.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+	}
+
+	/**
 	 * @testdox A payment sent in a Store API batch request while TaxJar still does not answer goes ahead with the order's tax, keeps the mark, and the note says so (WOOTAX-528).
 	 */
 	public function test_batched_store_api_payment_while_the_tax_service_does_not_answer_goes_ahead_with_a_note() {
